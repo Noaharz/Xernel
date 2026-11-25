@@ -65,13 +65,19 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
   libs/
     xabi/          die ABI-KONSTANTEN, von Kernel UND Userland geteilt
                    (z. B. CapType lebt in xabi/src/cap.rs)
-    xstd, xdriver, xlibc   weitere User-Libs (teils Skelett)
+                   + xabi/src/nr.rs: ALLE Syscall-Nummern (Kernel prüft per
+                     const-assert dagegen), syscall.rs::raw: die `syscall`-Instr.
+    xstd/          native Rust-API über xabi (io, process, mem, env)
+    xlibc/         die C-Bibliothek (seit 0.30): Rust-Staticlib mit C-ABI,
+                   eigene Header in include/. Siehe docs/book/src/xlibc.md
+    xdriver        weitere User-Lib (Skelett)
   userland/
     init/src/main.rs   DAS GROSSE USERLAND-PROGRAMM (~1500 Zeilen).
                        Enthält ALLES: virtio-blk-Treiber, XernelFS, Datei-Service,
                        virtio-net + TCP/IP-Stack, IPC-Client, Shared-Memory-Demo.
                        Ein Binary; per PID nimmt es eine Rolle ein
                        (pid 0 = Root/Treiber/Service, pid != 0 = Client).
+    libctest/main.c    das erste C-Programm: Boot-Image 1, prüft xlibc
     xsh/           Shell-Skelett
   xtask/src/main.rs    der Build/Run-Treiber (QEMU-Argumente, Disk-Image)
   servers/  drivers/   14-Zeilen-STUBS (rootserver, vfs, netstack, disp, pm,
@@ -112,6 +118,11 @@ Hinweise:
   hänge kein `timeout` davor.
 - Pipe durch `| tail -60` oder `| grep`, die Ausgabe ist lang.
 - Ohne `--test` läuft QEMU interaktiv weiter (für manuelles Ausprobieren).
+- **`PASSED` heißt seit 0.30:** alle Prozesse haben geendet **und** der Root
+  (pid 0) hat mit Exit-Code 0 beendet. Eine Selbstprüfung im Root, die
+  fehlschlägt, soll den Root mit ≠ 0 beenden lassen — dann wird der Test rot.
+  Mach nach einem neuen Test eine Gegenprobe (absichtlich brechen → muss rot werden).
+- Der Build braucht **clang** (für das C-Programm `userland/libctest`).
 - Es gibt KEINE Linux-`std` im Kernel/Userland — `#![no_std]`, `alloc` nur über
   eigene Allokatoren.
 
@@ -165,7 +176,10 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 24).
+     Nimm die nächste freie Nummer (heute zuletzt 31).
+   - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
+     direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
+     `xstd`/`xlibc` den Syscall nicht benutzen.
    - Im `match nr` in `dispatch()` einen Arm `SYS_NAME => sys_name(args[…]),`.
    - Die Handler-Funktion `fn sys_name(...) -> u64` schreiben. Gib bei Fehler
      `u64::MAX` zurück (Konvention). User-Puffer nur über `user_slice` /
@@ -244,7 +258,8 @@ Die schweren *Konzepte* sind erledigt; das hier ist überwiegend Muster-Arbeit.
 | 2 | **Socket-Protokoll**: OPs `connect/send/recv/close` über das Endpoint-Paar; Bulk-Daten über eine geteilte Frame-Seite (0.22), Aufwachen über Notification (0.21) | mittel-hoch | init/main.rs | ein Client schickt/empfängt Bytes über den Service, ohne zu pollen |
 | 3 | **Readiness-Set**: bei vielen Sockets eine Bitmaske im Notification-Wort ODER ein Shared-Memory-Ready-Ring; ein `WAIT` deckt N Sockets ab | hoch | syscall.rs, init/main.rs | `WAIT` liefert, welche von mehreren Verbindungen lesbar sind |
 | ~~4~~ | ~~Echte Wait-Queues statt busy-yield~~ **ERLEDIGT (0.23.0)**: `Blocked`-State + `block_on`/`wake`, `RECV`/`WAIT` schlafen wirklich | — | — | — |
-| 5 | **Server-Crates füllen**: Datei-Service nach `servers/vfs`, Netz nach `servers/netstack` ziehen; mehrere Programm-Images für `SPAWN` (heute nur Index 0) | mittel | servers/*, elf.rs, process.rs | `SPAWN(1)` lädt ein anderes ELF |
+| 5 | **Server-Crates füllen**: Datei-Service nach `servers/vfs`, Netz nach `servers/netstack` ziehen. Mehrere Images gehen seit 0.30 (`SPAWN(1)` lädt `libctest.elf`); es fehlt ein Namens-Lookup für Images | mittel | servers/*, xtask, process.rs | ein Server läuft als eigenes Image und bedient init |
+| 9 | **xlibc ausbauen**: `open/read/close` über einen Datei-Server mit fd-Protokoll, argv-Transport in `SPAWN`, dann Gleitkomma | mittel | libs/xlibc, servers/vfs | ein C-Programm liest eine Datei aus XernelFS per `fopen` |
 | 6 | **Cap-Revocation + Unmap**: `Frame`-Caps zurücknehmen, geteilte VAs freigeben (heute nur monoton hoch) | hoch (Kernel) | syscall.rs, cap.rs, paging | ein freigegebener Frame ist nicht mehr mappbar |
 | 7 | **`SPAWN` ausbauen**: Eltern/Kind, `wait`/Exit-Status, Caps gezielt mitgeben | mittel | process.rs, syscall.rs | Root erfährt den Exit-Code eines Kindes |
 | 8 | **Andere Arch**: `arch/aarch64` oder `arch/riscv64` aus dem Stub füllen | sehr hoch | arch/* | bootet auf QEMU-virt |

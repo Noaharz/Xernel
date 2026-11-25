@@ -8,6 +8,11 @@ description = "Xernel POSIX compatibility layer (own implementation, not Linux-d
 
 [lib]
 path = "src/lib.rs"
+# A C program links `libxlibc.a`; it carries core, compiler_builtins (which
+# supplies memcpy/memmove/memset/memcmp) and xstd along with it.
+crate-type = ["staticlib"]
+test = false
+bench = false
 
 [dependencies]
 xabi = { path = "../xabi" }

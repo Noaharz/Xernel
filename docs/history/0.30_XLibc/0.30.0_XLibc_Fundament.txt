@@ -1,0 +1,205 @@
+================================================================================
+0.30.0 — XLIBC: DAS ERSTE C-PROGRAMM AUF XERNEL
+================================================================================
+
+Zeitraum:      2026-11-25
+Ergebnis:      Xernel hat eine eigene C-Bibliothek. xlibc (libs/xlibc) ist eine
+               in Rust geschriebene Staticlib mit C-ABI und eigenen Headern:
+               string.h, ctype.h, stdlib.h (malloc/free/realloc/calloc, strtol-
+               Familie, qsort, getenv, atexit), stdio.h (printf-Familie ohne
+               Gleitkomma, Standard-Streams), unistd.h, errno.h. Ein echtes,
+               mit clang freestanding übersetztes C-Programm (userland/libctest)
+               wird als ZWEITES Boot-Image geladen, vom Root per SPAWN_ENV(1)
+               gestartet, prüft 52 Zusagen von ISO C/POSIX und meldet das
+               Ergebnis über seinen Exit-Code. Nebenbei: SPAWN lädt damit zum
+               ersten Mal ein anderes ELF als init, und der Boot-Test wertet
+               jetzt den Exit-Code des Root aus, statt nur "nichts hing".
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Fast jede Software, die man auf ein neues System holen will — Shells, Editoren,
+coreutils, Compiler, Interpreter — ist C oder setzt eine libc voraus. Solange
+Xernel nur Rust-Programme kennt, die ihre Syscalls von Hand als Inline-Assembly
+schreiben, kann es nichts übernehmen, was es nicht selbst neu schreibt.
+
+Die universelle Form davon ist keine Linux-Emulation (Xernel ist bewusst nicht
+Linux-ABI-kompatibel), sondern eine eigene POSIX-Schicht im User-Space, die auf
+Xernels eigenen Syscalls steht. Genau dafür war libs/xlibc seit Phase 0.1 als
+leeres Skelett reserviert.
+
+Dabei fiel auf, dass das Fundament darunter auch leer war: xabi::invoke() ist
+ein Platzhalter, der -1 liefert, xstd war eine leere Datei, und jede Syscall-
+Nummer stand doppelt da — einmal im Kernel, einmal in init. Eine libc oben drauf
+hätte eine dritte Kopie erzeugt. Also wurde zuerst die Schichtung echt gemacht:
+
+    C-Programm  ->  xlibc (C-ABI, POSIX-Semantik, errno)
+                ->  xstd  (native, sichere Rust-Wrapper, Result)
+                ->  xabi  (Syscall-Nummern + die eine `syscall`-Instruktion)
+                ->  Kernel
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. xabi — eine Quelle der Wahrheit für Syscall-Nummern
+   libs/xabi/src/nr.rs: WRITE = 1 ... CAP_GRANT = 31, dazu ERR = u64::MAX.
+   libs/xabi/src/syscall.rs: modul `raw` mit syscall6/syscall3 — die einzige
+   Stelle außerhalb des Kernels, an der die `syscall`-Instruktion steht.
+   kernel/src/syscall.rs: ein const-Block vergleicht jede SYS_*-Konstante mit
+   xabi::nr. Driften die beiden auseinander, baut der Kernel nicht mehr —
+   statt dass ein Programm zur Laufzeit den falschen Syscall trifft.
+
+2. xstd — die native API
+   io::write/read/read_nb, process::exit/getpid/yield_now/ticks, mem::sbrk,
+   env::block/vars/get. Fehler sind `Result<T, xstd::Error>`. Error ist bewusst
+   ein leerer Typ: der Kernel liefert nur u64::MAX, keinen Grund — xstd sagt
+   ehrlich "abgelehnt", nicht ein erfundenes "warum".
+
+3. xlibc — die C-Schicht (crate-type = staticlib, #![no_builtins])
+   - crt0.rs: `_start` baut envp aus dem SPAWN_ENV-Block (die Strings bleiben,
+     wo der Kernel sie hingelegt hat, nur das Zeiger-Array kommt auf den Heap),
+     setzt `environ`, ruft main(1, {"", NULL}, envp) und dann exit(Rückgabe).
+     Xernel hat noch keinen argv-Transport; argv[0] ist leer (POSIX erlaubt das).
+   - malloc.rs: First-Fit mit adress-sortierter Freiliste und Verschmelzen
+     benachbarter Blöcke beim free. 16-Byte-Header, 16-Byte-Ausrichtung, wächst
+     in Schritten von >= 64 KiB per SBRK. Ein belegter Block trägt eine
+     nicht-kanonische Magic statt eines Listenzeigers — free() auf etwas, das
+     keine lebende Allokation ist (doppeltes free, Stack-Adresse), bricht mit
+     Meldung ab, statt den Heap still zu zerstören.
+   - stdio.rs: printf/fprintf/snprintf/sprintf + v-Varianten über Rusts
+     c_variadic (VaList ist ABI-gleich mit C's va_list). Flags - + space # 0,
+     Breite/Präzision inkl. *, Längen hh h l ll z j t, Konvertierungen
+     d i u o x X c s p n %. Ausgabe über einen 128-Byte-Stack-Puffer, also
+     wenige WRITE-Aufrufe pro printf. Streams sind ungepuffert.
+   - string.rs, ctype.rs, stdlib.rs, unistd.rs, errno.rs: wie die Header sagen.
+     memcpy/memmove/memset/memcmp kommen aus compiler_builtins (mem-Feature,
+     schwache Symbole) und werden deshalb NICHT doppelt definiert.
+   - #![no_builtins]: sonst darf LLVM eine Schleife in strlen() zu einem Aufruf
+     von strlen() "optimieren" — Endlosrekursion.
+   - include/: eigene Header. stddef.h/stdint.h/stdarg.h/limits.h kommen von
+     clang selbst (freestanding-Header).
+   - errno: xlibc setzt einen präzisen Wert nur, wo es den Grund selbst kennt
+     (EBADF für fd != 0/1/2, EINVAL für Basis 1, ERANGE, ENOMEM), und EIO, wenn
+     der Kernel abgelehnt hat.
+
+4. Exit-Status: exit() gibt nur die unteren 8 Bit weiter (wie POSIX). Damit
+   liegt jeder reguläre Exit unter EXIT_FAULT (256); WAIT_PID unterscheidet
+   "abgestürzt" weiterhin sicher von "mit Code beendet".
+
+5. Build (xtask/src/main.rs)
+   - build_user(): init und xlibc in EINEM cargo-Aufruf (ein gemeinsamer
+     build-std von core).
+   - build_c_program(): clang --target=x86_64-unknown-none-elf -ffreestanding
+     -mgeneral-regs-only -mno-red-zone -fno-pic -O2 -Wall -Wextra -Werror
+     gegen libs/xlibc/include; gelinkt mit dem rust-lld aus dem Toolchain-
+     Sysroot (kein System-LLVM nötig), demselben linker.ld wie init und
+     libxlibc.a. Die Flags spiegeln das User-Target (soft-float, keine SSE).
+   - boot/limine.cfg: zweites MODULE_PATH für libctest.elf. Der Kernel sortiert
+     init.elf zuerst, dann nach Namen (0.29) -> libctest.elf ist Index 1.
+
+6. Der Test (userland/libctest/main.c, reines ISO C)
+   52 Prüfungen: printf-Formate gegen erwartete Strings (inkl. LLONG_MIN,
+   ULLONG_MAX, %hhd-Abschneiden, *-Breite, Präzision, snprintf-Abschneiden mit
+   korrektem Rückgabewert, %f wird gezeigt statt geraten), String-Funktionen
+   (memmove in beide Überlapp-Richtungen), strtol (Basis 0, Überlauf -> ERANGE,
+   Basis 1 -> EINVAL, keine Ziffern -> end == s), malloc (64 Blöcke ohne
+   Überlappung, Ausrichtung, realloc behält Inhalt, calloc nullt recycelten
+   Speicher, nach free-all passt ein 40-KB-Block OHNE dass der Break wandert ->
+   Verschmelzen funktioniert, 300 KiB wachsen per SBRK, malloc(SIZE_MAX) ->
+   NULL+ENOMEM), qsort/bsearch, getenv/environ/argv, write(7) -> EBADF.
+   atexit: zwei Handler; der zuerst registrierte prüft, dass der zweite schon
+   lief, sonst _exit(99) — die Reihenfolge ist am Exit-Code ablesbar.
+   Exit-Code = Anzahl der Fehlschläge.
+
+7. Der Boot-Test bekommt ein Urteil (kernel/src/process.rs)
+   Bisher hieß "boot-test PASSED" nur: alle Prozesse haben irgendwann geendet.
+   Die Gegenprobe (falsche Env-Variable -> libctest meldet 1 Fehler) zeigte:
+   der Test blieb trotzdem grün. Jetzt merkt sich exit_inner den Exit-Code von
+   pid 0; im boot-test-Build endet QEMU nur mit Erfolg, wenn der Root 0
+   geliefert hat. init gibt einen fehlgeschlagenen xlibc-Test als Exit 1
+   weiter. Das ist allgemein: jede künftige Selbstprüfung im Root kann den
+   Boot-Test jetzt rot machen.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+limine: Loading module `boot:///boot/libctest.elf`...
+[xernel] image 0: init.elf (4393552 bytes)
+[xernel] image 1: libctest.elf (4442520 bytes)
+...
+ xlibc-Demo: C-Programm (Image 1) per SPAWN_ENV starten
+   [libctest] C-Programm laeuft auf Xernel (pid 3)
+   [libctest] 52/52 Pruefungen bestanden
+   [libctest] atexit-Handler in richtiger Reihenfolge gelaufen
+   libctest (pid 3) beendet, Exit-Code 0 — xlibc-Test BESTANDEN
+...
+[user pid 0] exit(0)
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+Dasselbe mit `--release` (Images je ~45 KB; die 4 MB oben sind Debug-Info des
+Dev-Profils — init war auf dem Stand vor dieser Phase im Dev-Profil ebenso groß).
+
+Gegenprobe (Env absichtlich auf "falsch" gesetzt, danach zurückgesetzt):
+   [libctest] FEHLER: getenv
+   [libctest] 51/52 Pruefungen bestanden
+   libctest (pid 3) beendet, Exit-Code 1 — xlibc-Test FEHLGESCHLAGEN
+[user pid 0] exit(1)
+[xernel] boot-test: root exited with Some(1) — FAILED
+Error: boot-test FAILED (qemu exit code Some(35))
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Ein Fundament, keine vollständige libc. Es fehlen u. a.: Gleitkomma in printf
+  (und überhaupt: C-Code wird mit -mgeneral-regs-only gebaut, double geht nicht),
+  scanf, fopen & echte Dateien (Xernel hat keine fds; xlibc kennt nur 0/1/2),
+  time.h, signal.h, setjmp/longjmp, Locale, wchar, Threads, math.h.
+- Dateien: XernelFS existiert, aber nur als Service in init. Echtes open/read
+  braucht erst einen eigenen Datei-Server (Ticket #5) mit einem fd-Protokoll.
+- Kein argv-Transport im Kernel; argc ist immer 1, argv[0] leer.
+- errno ist grob, wo der Kernel ablehnt (EIO), weil das ABI keine Fehlergründe
+  liefert. Das löst sich erst mit Fehlercodes im ABI.
+- malloc gibt nie Speicher ans System zurück und ist nicht thread-sicher (Xernel
+  hat einen Thread pro Prozess — wenn das sich ändert, muss hier ein Lock hin).
+- Die Doppel-free-Erkennung ist eine Heuristik (Magic im Header), kein Schutz.
+- Image-Index 1 ist im Root hartkodiert. Sobald ein drittes Image dazukommt,
+  braucht es einen Namens-Lookup (SYS_IMAGE_NAME, schon in 0.29 als nächster
+  Schritt notiert).
+- Zum Bauen ist jetzt clang nötig (auf macOS mit den Xcode-Tools vorhanden).
+- xabi::invoke() ist weiterhin ein Platzhalter; der generische Cap-Aufruf ist
+  ein eigenes Thema. Der Kernel und init behalten ihre eigenen SYS_*-Konstanten,
+  der Kernel ist aber jetzt per const-assert an xabi::nr gebunden.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/libs/xabi/src/nr.rs           -> NEU: Syscall-Nummern 1..31, ERR
+Xernel/libs/xabi/src/syscall.rs      -> raw::syscall6/syscall3 (x86_64)
+Xernel/libs/xabi/src/lib.rs          -> mod nr
+Xernel/libs/xstd/src/lib.rs          -> io/process/mem/env-Wrapper, Error/Result
+Xernel/libs/xlibc/Cargo.toml         -> crate-type staticlib
+Xernel/libs/xlibc/src/*.rs           -> NEU: crt0, malloc, stdio, stdlib, string,
+                                        ctype, unistd, errno, types; lib.rs
+Xernel/libs/xlibc/include/*.h        -> NEU: stdio, stdlib, string, ctype, errno,
+                                        unistd, sched, sys/types
+Xernel/userland/libctest/main.c      -> NEU: das C-Testprogramm (52 Prüfungen)
+Xernel/userland/init/src/main.rs     -> libc_demo(): SPAWN_ENV(1) + WAIT_PID,
+                                        Root-Exit-Status = Testurteil
+Xernel/kernel/src/syscall.rs         -> const-assert SYS_* == xabi::nr::*
+Xernel/kernel/src/process.rs         -> boot-test wertet Exit-Code von pid 0 aus
+Xernel/xtask/src/main.rs             -> build_user(), build_c_program(),
+                                        find_rust_lld(), libctest.elf auf die ISO
+Xernel/boot/limine.cfg               -> zweites Modul libctest.elf
+docs/book/src/xlibc.md               -> NEU: Was xlibc kann, wie man C baut
+docs/book/src/status.md, syscalls.md, SUMMARY.md, AGENTS.md -> nachgezogen

@@ -12,4 +12,5 @@
 
 pub mod cap;
 pub mod errno;
+pub mod nr;
 pub mod syscall;

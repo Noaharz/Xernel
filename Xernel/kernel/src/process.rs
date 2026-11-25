@@ -623,7 +623,7 @@ pub fn fault_exit(what: &str) -> ! {
 }
 
 fn exit_inner(code: u64, fault: Option<&str>) -> ! {
-    let next_ksp = {
+    let (next_ksp, root_code) = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
         let pid = s.procs[s.current].pid;
@@ -633,7 +633,8 @@ fn exit_inner(code: u64, fault: Option<&str>) -> ! {
             Some(what) => println!("[user pid {pid}] killed by {what}"),
             None => println!("[user pid {pid}] exit({code})"),
         }
-        pick_next(s).map(|i| activate(s, i))
+        let root_code = s.procs.iter().find(|p| p.pid == 0).map(|p| p.exit_code);
+        (pick_next(s).map(|i| activate(s, i)), root_code)
     };
     if let Some(ksp) = next_ksp {
         let mut discard = 0u64;
@@ -643,13 +644,22 @@ fn exit_inner(code: u64, fault: Option<&str>) -> ! {
         unreachable!("returned to an exited process");
     }
     println!("[xernel] all processes exited.");
+    // The root is the test driver: its exit status is the verdict. Without
+    // this, a boot test only proved "nothing hung", not "everything worked".
     #[cfg(feature = "boot-test")]
     {
-        println!("[xernel] boot-test: ok");
-        arch::exit(true);
+        if root_code == Some(0) {
+            println!("[xernel] boot-test: ok");
+            arch::exit(true);
+        }
+        println!("[xernel] boot-test: root exited with {root_code:?} — FAILED");
+        arch::exit(false);
     }
     #[cfg(not(feature = "boot-test"))]
-    arch::halt_forever();
+    {
+        let _ = root_code;
+        arch::halt_forever();
+    }
 }
 
 /// PID of the currently running process.

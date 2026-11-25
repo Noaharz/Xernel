@@ -40,7 +40,7 @@ diese Schnittstelle — der Kernel wird **nie** von Hand verändert.
 | 17 | `CAP_IDENTIFY` | slot, out_ptr | 0 / `u64::MAX` | Beschreibt die Capability im eigenen CNode-Slot; schreibt `[type, a, b]` (3×u64, normalisiert) nach `out_ptr`. |
 | 18 | `SEND` | ep_slot, word, cap_slot | 0 / `u64::MAX` | Sendet `word` (+ optional die Cap in `cap_slot`, sonst `u64::MAX`) über den Endpoint in `ep_slot`. Nicht blockierend. |
 | 19 | `RECV` | ep_slot, out_ptr, dst_slot | 0 / `u64::MAX` | Blockiert bis eine Nachricht da ist; schreibt das Wort nach `out_ptr`, installiert eine mitgeschickte Cap in `dst_slot` (`u64::MAX` = verwerfen). |
-| 20 | `SPAWN` | module, cap_slot | pid / `u64::MAX` | Erzeugt einen neuen Prozess aus Programm-Image `module` (heute nur 0 = init-Image): eigener Adressraum, frisch gesäte Caps, als bereit eingehängt. Legt eine **`Process`-Capability** für das Kind in `cap_slot` des Aufrufers (`u64::MAX` = kein Handle) — ohne dieses Handle kann der Elternprozess sein Kind später nicht anfassen. |
+| 20 | `SPAWN` | module, cap_slot | pid / `u64::MAX` | Erzeugt einen neuen Prozess aus Programm-Image `module` (Boot-Modul-Index: 0 = `init.elf`, danach nach Dateiname sortiert; heute 1 = `libctest.elf`): eigener Adressraum, frisch gesäte Caps, als bereit eingehängt. Legt eine **`Process`-Capability** für das Kind in `cap_slot` des Aufrufers (`u64::MAX` = kein Handle) — ohne dieses Handle kann der Elternprozess sein Kind später nicht anfassen. |
 | 21 | `SIGNAL` | notif_slot, bits | 0 / `u64::MAX` | Signalisiert eine Notification: ODER-t `bits` in ihr Signal-Wort (nicht blockierend, akkumuliert). Braucht eine `Notification`-Capability in `notif_slot`. |
 | 22 | `WAIT` | notif_slot | bits (≠0) / 0 | Blockiert, bis die Notification in `notif_slot` Bits ≠ 0 hat, gibt sie zurück und löscht sie. Das Readiness-Primitiv (epoll/kqueue-Form): ein `WAIT` deckt viele Quellen ab. `0` = keine Cap. |
 | 23 | `FRAME_ALLOC` | pages, cap_slot, out_ptr | 0 / `u64::MAX` | Allokiert `pages` physisch-zusammenhängende, genullte Seiten, mappt sie in den Aufrufer, legt eine `Frame`-Capability in `cap_slot` und schreibt die User-Adresse nach `out_ptr`. **Gated:** verrechnet gegen das `Untyped`-Budget. Die Frame-Cap lässt sich per `SEND` granten → geteilter Speicher. |
@@ -80,6 +80,15 @@ sodass `WAIT_PID` "abgestürzt" von "regulär beendet" unterscheidet.
 > Jeder Prozess läuft in seinem **eigenen Adressraum** (eigene Page-Table) —
 > Speicher ist zwischen Prozessen isoliert. Prozesse laufen **verzahnt**
 > (kooperatives Multitasking über `YIELD`).
+
+## Bibliotheken statt Handarbeit
+
+Die Nummern oben stehen maschinenlesbar in `libs/xabi/src/nr.rs`; der Kernel
+prüft beim Bauen per `const`-Assert, dass seine eigenen Konstanten damit
+übereinstimmen. `xabi::syscall::raw` enthält die `syscall`-Instruktion,
+`xstd` sichere Rust-Wrapper darüber, `xlibc` die C-Schicht (siehe
+[xlibc](xlibc.md)). Wer ein Programm schreibt, nimmt eine dieser Schichten; die
+Vorlage unten zeigt, was darunter passiert.
 
 ## Minimaler Rust-Wrapper (Kopiervorlage)
 

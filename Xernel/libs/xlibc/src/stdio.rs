@@ -1,0 +1,571 @@
+//! `stdio.h`: the three standard streams and the `printf` family.
+//!
+//! Streams are **unbuffered** and bound to fixed descriptors (0 keyboard,
+//! 1/2 console) — there are no files to open yet. `printf` formats into a small
+//! stack buffer and writes it in chunks, so one call costs a handful of
+//! syscalls, not one per character.
+//!
+//! Format support: flags `- + space # 0`, width and precision (also `*`),
+//! length modifiers `hh h l ll z j t`, conversions `d i u o x X c s p n %`.
+//! **No floating point** (`%f %e %g %a`): Xernel user code is built soft-float
+//! with general-purpose registers only, so C cannot pass a `double` here yet.
+//! An unsupported conversion is printed verbatim instead of guessed at.
+
+use core::ffi::VaList;
+
+use crate::errno;
+use crate::types::{c_char, c_int, c_void, cstr_len, size_t};
+
+pub const EOF: c_int = -1;
+
+/// A stream. Opaque to C (`include/stdio.h` only names the type).
+#[repr(C)]
+pub struct FILE {
+    fd: c_int,
+}
+
+/// `FILE *const` as an exported data symbol; C reads it through `extern`.
+#[repr(transparent)]
+pub struct Stream(*const FILE);
+// SAFETY: points at an immutable static; Xernel processes are single-threaded.
+unsafe impl Sync for Stream {}
+
+static STDIN_FILE: FILE = FILE { fd: 0 };
+static STDOUT_FILE: FILE = FILE { fd: 1 };
+static STDERR_FILE: FILE = FILE { fd: 2 };
+
+#[no_mangle]
+pub static stdin: Stream = Stream(&raw const STDIN_FILE);
+#[no_mangle]
+pub static stdout: Stream = Stream(&raw const STDOUT_FILE);
+#[no_mangle]
+pub static stderr: Stream = Stream(&raw const STDERR_FILE);
+
+unsafe fn fd_of(f: *mut FILE) -> c_int {
+    if f.is_null() {
+        -1
+    } else {
+        // SAFETY: C contract — `f` is one of our streams.
+        unsafe { (*f).fd }
+    }
+}
+
+fn put_fd(fd: c_int, bytes: &[u8]) -> bool {
+    // SAFETY: slice is live for the call.
+    unsafe { crate::unistd::write(fd, bytes.as_ptr().cast(), bytes.len()) == bytes.len() as isize }
+}
+
+// ---------------------------------------------------------------- output sinks
+
+trait Sink {
+    fn put(&mut self, bytes: &[u8]);
+}
+
+/// Collects output for a descriptor in a 128-byte buffer.
+struct FdSink {
+    fd: c_int,
+    buf: [u8; 128],
+    len: usize,
+    failed: bool,
+}
+
+impl FdSink {
+    const fn new(fd: c_int) -> Self {
+        Self { fd, buf: [0; 128], len: 0, failed: false }
+    }
+
+    fn flush(&mut self) {
+        if self.len > 0 && !put_fd(self.fd, &self.buf[..self.len]) {
+            self.failed = true;
+        }
+        self.len = 0;
+    }
+}
+
+impl Sink for FdSink {
+    fn put(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.len == self.buf.len() {
+                self.flush();
+            }
+            let n = bytes.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+            bytes = &bytes[n..];
+        }
+    }
+}
+
+/// `snprintf` target: keeps at most `cap - 1` bytes, always terminates when
+/// `cap > 0`, counts everything (the return value ISO C specifies).
+struct BufSink {
+    dst: *mut u8,
+    cap: usize,
+    len: usize,
+}
+
+impl Sink for BufSink {
+    fn put(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len + 1 < self.cap {
+                // SAFETY: index < cap - 1, inside the caller's buffer.
+                unsafe { *self.dst.add(self.len) = b };
+            }
+            self.len += 1;
+        }
+    }
+}
+
+impl BufSink {
+    fn terminate(&self) {
+        if self.cap > 0 {
+            // SAFETY: min(len, cap - 1) < cap.
+            unsafe { *self.dst.add(self.len.min(self.cap - 1)) = 0 };
+        }
+    }
+}
+
+// ------------------------------------------------------------------ formatting
+
+#[derive(Default)]
+struct Spec {
+    left: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+    width: usize,
+    prec: Option<usize>,
+}
+
+fn pad<S: Sink>(out: &mut S, c: u8, n: usize) {
+    for _ in 0..n {
+        out.put(&[c]);
+    }
+}
+
+/// Emit `body` with sign/prefix and padding according to `spec`.
+fn emit<S: Sink>(out: &mut S, spec: &Spec, prefix: &[u8], zeros: usize, body: &[u8]) -> usize {
+    let len = prefix.len() + zeros + body.len();
+    let fill = spec.width.saturating_sub(len);
+    // '0' pads between prefix and digits; ignored with '-' or a precision.
+    let zero_fill = spec.zero && !spec.left && spec.prec.is_none();
+    if !spec.left && !zero_fill {
+        pad(out, b' ', fill);
+    }
+    out.put(prefix);
+    if zero_fill {
+        pad(out, b'0', fill);
+    }
+    pad(out, b'0', zeros);
+    out.put(body);
+    if spec.left {
+        pad(out, b' ', fill);
+    }
+    len + fill
+}
+
+fn digits(mut v: u64, base: u64, upper: bool, buf: &mut [u8; 24]) -> usize {
+    let set: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = set[(v % base) as usize];
+        v /= base;
+        if v == 0 {
+            return i;
+        }
+    }
+}
+
+fn int<S: Sink>(out: &mut S, spec: &Spec, neg: bool, mag: u64, base: u64, upper: bool, conv: u8) -> usize {
+    let mut buf = [0u8; 24];
+    let start = digits(mag, base, upper, &mut buf);
+    let mut body = &buf[start..];
+    // ISO C: precision 0 with value 0 prints no digits.
+    if spec.prec == Some(0) && mag == 0 {
+        body = &[];
+    }
+    let mut zeros = spec.prec.unwrap_or(0).saturating_sub(body.len());
+    let prefix: &[u8] = match conv {
+        b'd' | b'i' if neg => b"-",
+        b'd' | b'i' if spec.plus => b"+",
+        b'd' | b'i' if spec.space => b" ",
+        b'x' if spec.alt && mag != 0 => b"0x",
+        b'X' if spec.alt && mag != 0 => b"0X",
+        b'p' => b"0x",
+        _ => b"",
+    };
+    if conv == b'o' && spec.alt && zeros == 0 && body.first() != Some(&b'0') {
+        zeros = 1;
+    }
+    emit(out, spec, prefix, zeros, body)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Len {
+    Hh,
+    H,
+    Int,
+    L,
+    Ll,
+    Size,
+}
+
+/// Core of every `printf`: returns the number of bytes produced.
+///
+/// # Safety
+/// `fmt` is NUL-terminated and `ap` holds arguments matching it (C contract).
+unsafe fn format<S: Sink>(out: &mut S, fmt: *const c_char, ap: &mut VaList<'_>) -> usize {
+    // SAFETY: C contract — `fmt` is NUL-terminated.
+    let f = unsafe { core::slice::from_raw_parts(fmt.cast::<u8>(), cstr_len(fmt)) };
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < f.len() {
+        // Literal run up to the next '%'.
+        let run = f[i..].iter().position(|&b| b == b'%').unwrap_or(f.len() - i);
+        if run > 0 {
+            out.put(&f[i..i + run]);
+            total += run;
+            i += run;
+            continue;
+        }
+        let conv_start = i;
+        i += 1; // skip '%'
+        let mut spec = Spec::default();
+        while i < f.len() {
+            match f[i] {
+                b'-' => spec.left = true,
+                b'+' => spec.plus = true,
+                b' ' => spec.space = true,
+                b'#' => spec.alt = true,
+                b'0' => spec.zero = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        if i < f.len() && f[i] == b'*' {
+            // SAFETY: C contract — a `*` width is an int argument.
+            let w: c_int = unsafe { ap.next_arg() };
+            if w < 0 {
+                spec.left = true;
+            }
+            spec.width = w.unsigned_abs() as usize;
+            i += 1;
+        } else {
+            while i < f.len() && f[i].is_ascii_digit() {
+                spec.width = spec.width.saturating_mul(10).saturating_add(usize::from(f[i] - b'0'));
+                i += 1;
+            }
+        }
+        if i < f.len() && f[i] == b'.' {
+            i += 1;
+            if i < f.len() && f[i] == b'*' {
+                // SAFETY: C contract — a `*` precision is an int argument.
+                let p: c_int = unsafe { ap.next_arg() };
+                spec.prec = usize::try_from(p).ok(); // negative = as if omitted
+                i += 1;
+            } else {
+                let mut p = 0usize;
+                while i < f.len() && f[i].is_ascii_digit() {
+                    p = p.saturating_mul(10).saturating_add(usize::from(f[i] - b'0'));
+                    i += 1;
+                }
+                spec.prec = Some(p);
+            }
+        }
+        let mut len = Len::Int;
+        while i < f.len() {
+            len = match (f[i], len) {
+                (b'h', Len::H) => Len::Hh,
+                (b'h', _) => Len::H,
+                (b'l', Len::L) => Len::Ll,
+                (b'l', _) => Len::L,
+                (b'z' | b'j' | b't', _) => Len::Size,
+                _ => break,
+            };
+            i += 1;
+        }
+        if i >= f.len() {
+            // Dangling '%' at the end: print it as written.
+            out.put(&f[conv_start..]);
+            total += f.len() - conv_start;
+            break;
+        }
+        let conv = f[i];
+        i += 1;
+        // SAFETY (all next_arg calls below): C contract — the argument for this
+        // conversion has the type the length modifier names (after promotion).
+        total += match conv {
+            b'd' | b'i' => {
+                let v: i64 = match len {
+                    Len::Hh => i64::from(unsafe { ap.next_arg::<c_int>() } as i8),
+                    Len::H => i64::from(unsafe { ap.next_arg::<c_int>() } as i16),
+                    Len::Int => i64::from(unsafe { ap.next_arg::<c_int>() }),
+                    Len::L | Len::Ll | Len::Size => unsafe { ap.next_arg::<i64>() },
+                };
+                int(out, &spec, v < 0, v.unsigned_abs(), 10, false, conv)
+            }
+            b'u' | b'o' | b'x' | b'X' => {
+                let v: u64 = match len {
+                    Len::Hh => u64::from(unsafe { ap.next_arg::<u32>() } as u8),
+                    Len::H => u64::from(unsafe { ap.next_arg::<u32>() } as u16),
+                    Len::Int => u64::from(unsafe { ap.next_arg::<u32>() }),
+                    Len::L | Len::Ll | Len::Size => unsafe { ap.next_arg::<u64>() },
+                };
+                let base = match conv {
+                    b'o' => 8,
+                    b'u' => 10,
+                    _ => 16,
+                };
+                int(out, &spec, false, v, base, conv == b'X', conv)
+            }
+            b'p' => {
+                let p: *const c_void = unsafe { ap.next_arg() };
+                int(out, &spec, false, p as u64, 16, false, b'p')
+            }
+            b'c' => {
+                let c = unsafe { ap.next_arg::<c_int>() } as u8;
+                emit(out, &spec, b"", 0, &[c])
+            }
+            b's' => {
+                let s: *const c_char = unsafe { ap.next_arg() };
+                let bytes: &[u8] = if s.is_null() {
+                    b"(null)"
+                } else {
+                    // Honour the precision without reading past it: a %.*s
+                    // argument need not be NUL-terminated.
+                    let n = unsafe { crate::string::strnlen(s, spec.prec.unwrap_or(usize::MAX)) };
+                    unsafe { core::slice::from_raw_parts(s.cast::<u8>(), n) }
+                };
+                let body = &bytes[..bytes.len().min(spec.prec.unwrap_or(usize::MAX))];
+                emit(out, &Spec { zero: false, prec: None, ..spec }, b"", 0, body)
+            }
+            b'n' => {
+                let p: *mut c_int = unsafe { ap.next_arg() };
+                if !p.is_null() {
+                    unsafe { *p = total as c_int };
+                }
+                0
+            }
+            b'%' => {
+                out.put(b"%");
+                1
+            }
+            _ => {
+                // Unsupported (e.g. %f): show the directive, consume nothing.
+                out.put(&f[conv_start..i]);
+                i - conv_start
+            }
+        };
+    }
+    total
+}
+
+fn ret(n: usize) -> c_int {
+    c_int::try_from(n).unwrap_or_else(|_| {
+        errno::set(errno::ERANGE);
+        -1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vfprintf(f: *mut FILE, fmt: *const c_char, mut ap: VaList<'_>) -> c_int {
+    // SAFETY: forwarded C contract.
+    let mut sink = FdSink::new(unsafe { fd_of(f) });
+    let n = unsafe { format(&mut sink, fmt, &mut ap) };
+    sink.flush();
+    if sink.failed {
+        return -1; // errno set by write()
+    }
+    ret(n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char, ap: ...) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { vfprintf(f, fmt, ap) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: VaList<'_>) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { vfprintf(stdout.0.cast_mut(), fmt, ap) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn printf(fmt: *const c_char, ap: ...) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { vfprintf(stdout.0.cast_mut(), fmt, ap) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vsnprintf(dst: *mut c_char, cap: size_t, fmt: *const c_char, mut ap: VaList<'_>) -> c_int {
+    let mut sink = BufSink { dst: dst.cast(), cap, len: 0 };
+    // SAFETY: forwarded C contract — `dst` is writable for `cap` bytes.
+    let n = unsafe { format(&mut sink, fmt, &mut ap) };
+    sink.terminate();
+    ret(n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn snprintf(dst: *mut c_char, cap: size_t, fmt: *const c_char, ap: ...) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { vsnprintf(dst, cap, fmt, ap) }
+}
+
+/// Unbounded, as ISO C defines it. Prefer `snprintf`.
+#[no_mangle]
+pub unsafe extern "C" fn vsprintf(dst: *mut c_char, fmt: *const c_char, ap: VaList<'_>) -> c_int {
+    // SAFETY: forwarded C contract — the caller guarantees enough room.
+    unsafe { vsnprintf(dst, usize::MAX, fmt, ap) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sprintf(dst: *mut c_char, fmt: *const c_char, ap: ...) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { vsnprintf(dst, usize::MAX, fmt, ap) }
+}
+
+// ------------------------------------------------------------ character output
+
+#[no_mangle]
+pub unsafe extern "C" fn fputc(c: c_int, f: *mut FILE) -> c_int {
+    // SAFETY: forwarded C contract.
+    if put_fd(unsafe { fd_of(f) }, &[c as u8]) {
+        c_int::from(c as u8)
+    } else {
+        EOF
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putc(c: c_int, f: *mut FILE) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { fputc(c, f) }
+}
+
+#[no_mangle]
+pub extern "C" fn putchar(c: c_int) -> c_int {
+    // SAFETY: stdout is a valid stream.
+    unsafe { fputc(c, stdout.0.cast_mut()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut FILE) -> c_int {
+    // SAFETY: C contract — `s` is NUL-terminated.
+    let bytes = unsafe { core::slice::from_raw_parts(s.cast::<u8>(), cstr_len(s)) };
+    if put_fd(unsafe { fd_of(f) }, bytes) {
+        0
+    } else {
+        EOF
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe {
+        if fputs(s, stdout.0.cast_mut()) == EOF || fputc(c_int::from(b'\n'), stdout.0.cast_mut()) == EOF {
+            return EOF;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fwrite(p: *const c_void, size: size_t, n: size_t, f: *mut FILE) -> size_t {
+    let Some(total) = size.checked_mul(n) else {
+        errno::set(errno::EINVAL);
+        return 0;
+    };
+    if total == 0 {
+        return 0;
+    }
+    // SAFETY: C contract — `p` is readable for size*n bytes.
+    let w = unsafe { crate::unistd::write(fd_of(f), p, total) };
+    if w < 0 {
+        0
+    } else {
+        w as usize / size
+    }
+}
+
+/// Streams are unbuffered: nothing is ever pending.
+#[no_mangle]
+pub extern "C" fn fflush(_f: *mut FILE) -> c_int {
+    0
+}
+
+// ------------------------------------------------------------- character input
+
+#[no_mangle]
+pub unsafe extern "C" fn fgetc(f: *mut FILE) -> c_int {
+    let mut b = 0u8;
+    // SAFETY: one writable byte.
+    let r = unsafe { crate::unistd::read(fd_of(f), (&raw mut b).cast(), 1) };
+    if r == 1 {
+        c_int::from(b)
+    } else {
+        EOF
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getc(f: *mut FILE) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { fgetc(f) }
+}
+
+#[no_mangle]
+pub extern "C" fn getchar() -> c_int {
+    // SAFETY: stdin is a valid stream.
+    unsafe { fgetc(stdin.0.cast_mut()) }
+}
+
+/// Reads up to `n - 1` bytes, stopping after a newline; always terminates.
+#[no_mangle]
+pub unsafe extern "C" fn fgets(s: *mut c_char, n: c_int, f: *mut FILE) -> *mut c_char {
+    let Ok(n) = usize::try_from(n) else {
+        return core::ptr::null_mut();
+    };
+    if n == 0 {
+        return core::ptr::null_mut();
+    }
+    let mut i = 0;
+    // SAFETY: C contract — `s` is writable for `n` bytes; i < n - 1 inside.
+    unsafe {
+        while i + 1 < n {
+            let c = fgetc(f);
+            if c == EOF {
+                break;
+            }
+            *s.add(i) = c as c_char;
+            i += 1;
+            if c == c_int::from(b'\n') {
+                break;
+            }
+        }
+        if i == 0 {
+            return core::ptr::null_mut();
+        }
+        *s.add(i) = 0;
+    }
+    s
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn perror(msg: *const c_char) {
+    // SAFETY: errno cell is always valid; `msg` NUL-terminated or null.
+    let e = unsafe { *errno::__errno_location() };
+    let text = errno::message(e);
+    let err = stderr.0.cast_mut();
+    unsafe {
+        if !msg.is_null() && *msg != 0 {
+            fputs(msg, err);
+            fputs(c": ".as_ptr(), err);
+        }
+        fputs(text.as_ptr().cast(), err);
+        fputc(c_int::from(b'\n'), err);
+    }
+}

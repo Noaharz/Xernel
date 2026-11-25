@@ -2523,6 +2523,39 @@ fn fb_demo() {
     print(" ok\n");
 }
 
+/// Boot-module index of the C test program. The kernel orders modules
+/// `init.elf` first and the rest by file name, so `libctest.elf` is 1.
+const LIBCTEST_IMAGE: u64 = 1;
+/// Root's slot for the `Process` cap of the C test program.
+const LIBC_PROC_SLOT: u64 = PROC_SLOT_BASE + 3;
+
+/// xlibc demo: start a *different* program — a C binary linked against xlibc —
+/// and judge it by its exit status (0 = all of its checks passed). Returns
+/// whether it passed; the root turns a failure into its own exit status, which
+/// the kernel's boot test reports.
+fn libc_demo() -> bool {
+    print(" xlibc-Demo: C-Programm (Image ");
+    print_u64(LIBCTEST_IMAGE);
+    print(") per SPAWN_ENV starten\n");
+    let env = b"XLIBC_GREETING=hallo aus init\0\0";
+    let pid = spawn_env(LIBCTEST_IMAGE, env.as_ptr(), env.len() as u64, LIBC_PROC_SLOT);
+    if pid == u64::MAX {
+        print("   spawn_env(libctest): FEHLER (Image fehlt?)\n");
+        return false;
+    }
+    let ec = wait_pid(LIBC_PROC_SLOT);
+    print("   libctest (pid ");
+    print_u64(pid);
+    print(") beendet, Exit-Code ");
+    print_u64(ec);
+    match ec {
+        0 => print(" — xlibc-Test BESTANDEN\n"),
+        EXIT_FAULT => print(" — xlibc-Test ABGESTUERZT (CPU-Exception)\n"),
+        _ => print(" — xlibc-Test FEHLGESCHLAGEN\n"),
+    }
+    ec == 0
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // The kernel boots only ONE copy of this binary: the root (pid 0).
@@ -2561,6 +2594,9 @@ pub extern "C" fn _start() -> ! {
     dma_demo();
     cap_list();
     cap_demo();
+
+    // Exit status of the root = verdict of the boot test (see kernel exit path).
+    let mut root_status = 0;
 
     // Become the combined service host.
     if let (Some(mut blk), Some(mut net)) = (service_blk, service_net) {
@@ -2616,6 +2652,10 @@ pub extern "C" fn _start() -> ! {
                 print("   frame_alloc fuer Grant-Test: FEHLER\n");
             }
 
+            if !libc_demo() {
+                root_status = 1;
+            }
+
             // Signal readiness for both services.
             notify(NOTIF_SLOT, READY_BIT | NET_READY_BIT);
             print(" Service-Host: Bereitschaft signalisiert (notify)\n");
@@ -2625,7 +2665,7 @@ pub extern "C" fn _start() -> ! {
         print(" Hardware fehlt — Service-Host kann nicht starten\n");
     }
 
-    exit(0);
+    exit(root_status);
 }
 
 #[panic_handler]

@@ -1,7 +1,8 @@
 # Status & Entwicklungsstand
 
-Stand: 2026-08-25. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --test`
-→ `boot-test PASSED`).
+Stand: 2026-11-25. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --test`
+→ `boot-test PASSED`; seit 0.30 heißt das: alle Prozesse haben geendet **und**
+der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 
 ## Was funktioniert
 
@@ -136,6 +137,14 @@ Stand: 2026-08-25. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --te
   Aufspaltung des kombinierten Service-Hosts (FS+Net) in eigene Server-Crates
   (Ticket #5).
 
+- **C-Programme (xlibc, seit 0.30):** eine eigene C-Bibliothek im User-Space
+  (`string.h`, `ctype.h`, `stdlib.h` mit `malloc`, `stdio.h` mit `printf` ohne
+  Gleitkomma, `unistd.h`, `errno.h`) auf Xernels eigenen Syscalls. Ein mit clang
+  übersetztes C-Programm wird als **zweites Boot-Image** geladen, vom Root per
+  `SPAWN_ENV(1)` gestartet und prüft 52 Zusagen von ISO C/POSIX — Ergebnis über
+  den Exit-Code. Damit lädt `SPAWN` erstmals ein anderes ELF als init. Grenzen
+  (keine Dateien, kein argv, kein Gleitkomma) in [xlibc](xlibc.md).
+
 ## Phasen-Überblick (Details im `history/`-Protokoll)
 
 | Phase | Inhalt |
@@ -171,6 +180,7 @@ Stand: 2026-08-25. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --te
 | 0.27.0 Fehlerisolation | **Ein Prozess stirbt, der Kernel lebt:** CPU-Exceptions unterscheiden Ring 3 von Ring 0 (`EXIT_FAULT`), User-Zeiger werden gegen die Page-Tables geprüft statt nur gegen einen Bereich; nebenbei repariert: `SPAWN_ENV` schrieb den Env-Block an eine virtuelle Adresse, als wäre sie physisch, und übertrug nie Daten |
 | 0.28.0 ProzessCaps | **Prozesse als Capabilities** (Ticket #7): `SPAWN` gibt eine `Process`-Cap zurück, `KILL`/`WAIT_PID`/`GET_STATUS`/`LOG_READ` sind darauf gegated statt auf eine PID; neu `CAP_GRANT` (31) — ein Elternprozess legt einem Kind Autorität in die CSpace, bevor es läuft |
 | 0.29.0 MultiImage | **Multi-Image-Loader** (Ticket #5): die HAL liefert `module_count()`, `module_by_index()`, `module_name()` mit stabil sortierter Reihenfolge (init.elf ist immer Index 0); `SPAWN` nutzt den `module_index` statt immer init.elf zu laden — Fundament für mehrere Program-Images |
+| 0.30.0 XLibc | **xlibc + erstes C-Programm:** eigene C-Bibliothek (Rust, C-ABI, eigene Header) über `xstd`/`xabi`; Syscall-Nummern zentral in `xabi::nr` (Kernel per const-assert gebunden); ein C-Programm als zweites Boot-Image, per `SPAWN_ENV(1)` gestartet, 52/52 Prüfungen; der Boot-Test wertet jetzt den Exit-Code des Root aus |
 
 ## XOS — das erste OS auf Xernel
 
@@ -196,10 +206,11 @@ Aussage in diesem Dokument ausschließlich für x86_64.
   Prozessen läuft seit 0.17
 - XMM-Save im Context-Switch (Adressraum-Trennung selbst läuft seit 0.11)
 - Timer-Frequenz in Hz (LAPIC kalibrieren)
-- **Nur ein Programm-Image.** `SPAWN` nimmt einen Image-Index entgegen, aber es
-  existiert nur Index 0 (das Boot-Init). Solange das so ist, kann Xernel kein
-  fremdes Programm starten — das ist der größte offene Punkt, alles andere hängt
-  daran. Nötig: mehrere Boot-Module und ein Loader, der einen Index auflöst
+- **Image-Auswahl per Index.** Es gibt jetzt zwei Images (`init.elf`,
+  `libctest.elf`), aber der Root kodiert den Index hart. Ab dem dritten Image
+  braucht es einen Namens-Lookup (`SYS_IMAGE_NAME`)
+- **Kein argv-Transport** in `SPAWN` (nur Environment) — C-Programme sehen
+  `argc == 1`
 - **Spawn ohne Suspend.** Xernel preemptet, also kann ein Kind laufen, bevor der
   Elternprozess `CAP_GRANT` aufgerufen hat. Heute wartet das Kind in einer
   Schleife; ein Spawn-suspended/Resume-Paar wäre die saubere Form

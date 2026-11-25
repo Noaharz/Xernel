@@ -152,18 +152,18 @@ fn build_kernel(workspace: &Path, arch: Arch, release: bool, test: bool) -> Resu
     Ok(elf)
 }
 
-/// Build the `init` user program into a static ELF for the user target. The
-/// linker script (placing it at a fixed base) is passed via RUSTFLAGS so the
-/// crate needs no build.rs and the path stays unambiguous.
-fn build_init(workspace: &Path, release: bool) -> Result<PathBuf> {
+/// Build the Rust user programs (`init`) and `xlibc` into the user target. The
+/// linker script (placing programs at a fixed base) is passed via RUSTFLAGS so
+/// the crates need no build.rs and the path stays unambiguous. Both packages go
+/// through ONE cargo invocation so they share a single build-std of `core`.
+fn build_user(workspace: &Path, release: bool) -> Result<PathBuf> {
     let target_json = workspace.join("targets").join("x86_64-xernel-user.json");
     let linker = workspace.join("userland").join("init").join("linker.ld");
     let mut cmd = Command::new("cargo");
     cmd.current_dir(workspace)
         .env("RUSTFLAGS", format!("-C link-arg=-T{}", linker.display()))
         .arg("build")
-        .arg("--package")
-        .arg("init")
+        .args(["--package", "init", "--package", "xlibc"])
         .arg("--target")
         .arg(&target_json)
         .arg("-Z")
@@ -175,16 +175,86 @@ fn build_init(workspace: &Path, release: bool) -> Result<PathBuf> {
     if release {
         cmd.arg("--release");
     }
-    let status = cmd.status().context("invoke cargo (init)")?;
+    let status = cmd.status().context("invoke cargo (init, xlibc)")?;
     if !status.success() {
-        bail!("init build failed");
+        bail!("user-space build failed");
     }
     let profile = if release { "release" } else { "debug" };
-    Ok(workspace
-        .join("target")
-        .join("x86_64-xernel-user")
-        .join(profile)
-        .join("init"))
+    Ok(workspace.join("target").join("x86_64-xernel-user").join(profile))
+}
+
+/// `rust-lld` ships with the toolchain (component `llvm-tools`/default). Find
+/// it in the active sysroot so linking C needs no system-wide LLVM.
+fn find_rust_lld() -> Result<PathBuf> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .context("invoke rustc --print sysroot")?;
+    let sysroot = PathBuf::from(String::from_utf8(out.stdout)?.trim());
+    for entry in fs_err::read_dir(sysroot.join("lib").join("rustlib"))? {
+        let candidate = entry?.path().join("bin").join("rust-lld");
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    bail!("rust-lld not found in {}", sysroot.display())
+}
+
+/// Compile a C program freestanding against xlibc's headers and link it with
+/// `libxlibc.a` into a static Xernel ELF. The flags mirror the Rust user target
+/// (`x86_64-xernel-user.json`): no red zone, no SSE/x87 (soft-float), static,
+/// non-PIC, linked by the same linker script as `init`.
+fn build_c_program(workspace: &Path, user_dir: &Path, name: &str) -> Result<PathBuf> {
+    let clang = which::which("clang")
+        .context("clang not found in PATH — needed to build the C test program for xlibc")?;
+    let src = workspace.join("userland").join(name).join("main.c");
+    let include = workspace.join("libs").join("xlibc").join("include");
+    let obj_dir = user_dir.join(name);
+    fs_err::create_dir_all(&obj_dir)?;
+    let obj = obj_dir.join("main.o");
+    let status = Command::new(clang)
+        .args([
+            "--target=x86_64-unknown-none-elf",
+            "-std=c11",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-mgeneral-regs-only",
+            "-mno-red-zone",
+            "-fno-pic",
+            "-fno-stack-protector",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg("-I")
+        .arg(&include)
+        .arg("-c")
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .context("invoke clang")?;
+    if !status.success() {
+        bail!("compiling {} failed", src.display());
+    }
+    let elf = obj_dir.join(format!("{name}.elf"));
+    let linker_script = workspace.join("userland").join("init").join("linker.ld");
+    let status = Command::new(find_rust_lld()?)
+        .args(["-flavor", "gnu", "-static", "-nostdlib", "--gc-sections"])
+        .arg("-T")
+        .arg(&linker_script)
+        .arg(&obj)
+        .arg(user_dir.join("libxlibc.a"))
+        .arg("-o")
+        .arg(&elf)
+        .status()
+        .context("invoke rust-lld")?;
+    if !status.success() {
+        bail!("linking {name} against libxlibc.a failed");
+    }
+    Ok(elf)
 }
 
 fn build_iso(
@@ -195,7 +265,10 @@ fn build_iso(
     init_override: Option<&Path>,
 ) -> Result<PathBuf> {
     let elf = build_kernel(workspace, arch, release, test)?;
-    // Either use the caller-supplied external init ELF, or build `userland/init`.
+    // Always build the user-space crates: xlibc is needed for the C program
+    // even when an external init replaces `userland/init`.
+    let user_dir = build_user(workspace, release)?;
+    // Either use the caller-supplied external init ELF, or the one just built.
     let init_elf = match init_override {
         Some(path) => {
             if !path.exists() {
@@ -204,8 +277,11 @@ fn build_iso(
             println!("xtask: using external init module: {}", path.display());
             path.to_path_buf()
         }
-        None => build_init(workspace, release)?,
+        None => user_dir.join("init"),
     };
+    // The first C program: proves xlibc end to end. Booted as a second module;
+    // init spawns it by image index and checks its exit status.
+    let libctest_elf = build_c_program(workspace, &user_dir, "libctest")?;
     let limine_dir = workspace.join("boot").join("limine");
     if !limine_dir.exists() {
         bail!(
@@ -218,6 +294,7 @@ fn build_iso(
     fs_err::create_dir_all(iso_root.join("boot"))?;
     fs_err::copy(&elf, iso_root.join("boot").join("xernel.elf"))?;
     fs_err::copy(&init_elf, iso_root.join("boot").join("init.elf"))?;
+    fs_err::copy(&libctest_elf, iso_root.join("boot").join("libctest.elf"))?;
     fs_err::copy(
         workspace.join("boot").join("limine.cfg"),
         iso_root.join("limine.cfg"),

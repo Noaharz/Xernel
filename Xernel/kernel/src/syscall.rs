@@ -164,6 +164,27 @@ pub const SYS_WAIT_PID: u64 = 30;
 /// this is the delegation that does not require the child to be running yet.
 pub const SYS_CAP_GRANT: u64 = 31;
 
+// The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
+// (`xstd`, `xlibc`) build against; this block makes the two impossible to let
+// drift apart — a mismatch is a compile error, not a wrong syscall at runtime.
+const _: () = {
+    use xabi::nr;
+    assert!(SYS_WRITE == nr::WRITE && SYS_EXIT == nr::EXIT && SYS_DEBUG == nr::DEBUG);
+    assert!(SYS_GET_TICKS == nr::GET_TICKS && SYS_SYSINFO == nr::SYSINFO);
+    assert!(SYS_READ == nr::READ && SYS_READ_NB == nr::READ_NB && SYS_SBRK == nr::SBRK);
+    assert!(SYS_FB_INFO == nr::FB_INFO && SYS_GETPID == nr::GETPID && SYS_YIELD == nr::YIELD);
+    assert!(SYS_PCI_READ == nr::PCI_READ && SYS_IOMAP == nr::IOMAP);
+    assert!(SYS_DMA_ALLOC == nr::DMA_ALLOC && SYS_PORT_IN == nr::PORT_IN);
+    assert!(SYS_PORT_OUT == nr::PORT_OUT && SYS_CAP_IDENTIFY == nr::CAP_IDENTIFY);
+    assert!(SYS_SEND == nr::SEND && SYS_RECV == nr::RECV && SYS_SPAWN == nr::SPAWN);
+    assert!(SYS_SIGNAL == nr::SIGNAL && SYS_WAIT == nr::WAIT);
+    assert!(SYS_FRAME_ALLOC == nr::FRAME_ALLOC && SYS_MAP_FRAME == nr::MAP_FRAME);
+    assert!(SYS_SPAWN_ENV == nr::SPAWN_ENV && SYS_GET_STATUS == nr::GET_STATUS);
+    assert!(SYS_GETENVP == nr::GETENVP && SYS_LOG_READ == nr::LOG_READ);
+    assert!(SYS_KILL == nr::KILL && SYS_WAIT_PID == nr::WAIT_PID);
+    assert!(SYS_CAP_GRANT == nr::CAP_GRANT);
+};
+
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
 static NEXT_DMA_VA: Mutex<u64> = Mutex::new(0x6000_0000);
 const DMA_REGION_END: u64 = 0x7000_0000;

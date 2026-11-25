@@ -1,0 +1,241 @@
+/* libctest — the first C program on Xernel.
+ *
+ * Built freestanding against xlibc's headers, linked with libxlibc.a, booted as
+ * its own image and started by init via SPAWN_ENV. It checks xlibc against what
+ * ISO C / POSIX promise and reports through its exit status: 0 = every check
+ * passed, otherwise the number of failed checks. init reaps it with WAIT_PID.
+ *
+ * Plain ISO C only: whatever compiles here would compile against any libc. */
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int failures;
+static int checks;
+
+static void check(int ok, const char *what) {
+    checks++;
+    if (!ok) {
+        failures++;
+        printf("   [libctest] FEHLER: %s\n", what);
+    }
+}
+
+/* snprintf into a buffer and compare with the expected text. */
+#define FMT(expect, ...)                                                        \
+    do {                                                                        \
+        char b_[96];                                                            \
+        int n_ = snprintf(b_, sizeof b_, __VA_ARGS__);                          \
+        int ok_ = strcmp(b_, expect) == 0 && n_ == (int)strlen(expect);         \
+        if (!ok_) printf("   [libctest] printf: erwartet \"%s\", bekam \"%s\"\n", \
+                         expect, b_);                                           \
+        check(ok_, "printf " #__VA_ARGS__);                                     \
+    } while (0)
+
+static void test_printf(void) {
+    FMT("42|   42|42   |00042", "%d|%5d|%-5d|%05d", 42, 42, 42, 42);
+    FMT("-42|+7| 7|-0042", "%d|%+d|% d|%05d", -42, 7, 7, -42);
+    FMT("ff FF 0xff 17 017", "%x %X %#x %o %#o", 255, 255, 255, 15, 15);
+    FMT("-9223372036854775808", "%lld", LLONG_MIN);
+    FMT("18446744073709551615", "%llu", ULLONG_MAX);
+    FMT("4294967295", "%u", UINT_MAX);
+    FMT("44 -1", "%hhd %hd", 300, 65535);
+    FMT("xer|  xernel|xernel  |", "%.3s|%8s|%-8s|", "xernel", "xernel", "xernel");
+    FMT("  7|ab", "%*d|%.*s", 3, 7, 2, "abc");
+    FMT("0042|  0042", "%.4d|%6.4d", 42, 42);
+    FMT("Z 100% (null)", "%c %d%% %s", 'Z', 100, (char *)0);
+    FMT("sz=123", "sz=%zu", (size_t)123);
+    FMT("0x1000", "%p", (void *)0x1000);
+
+    /* Truncation: ISO C returns the length that WOULD have been written. */
+    char small[5];
+    int n = snprintf(small, sizeof small, "%s", "abcdefgh");
+    check(n == 8 && strcmp(small, "abcd") == 0, "snprintf truncation");
+
+    /* Unsupported conversions are shown, not guessed (no float yet). The
+     * format deliberately lacks its argument; xlibc must not read one. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat"
+    FMT("[%f]", "[%f]");
+#pragma clang diagnostic pop
+}
+
+static void test_string(void) {
+    char buf[64];
+    check(strlen("") == 0 && strlen("xernel") == 6, "strlen");
+    check(strcmp("abc", "abd") < 0 && strcmp("b", "a") > 0 && strcmp("x", "x") == 0, "strcmp");
+    check(strncmp("abcX", "abcY", 3) == 0, "strncmp");
+    strcpy(buf, "Xer");
+    strcat(buf, "nel");
+    check(strcmp(buf, "Xernel") == 0, "strcpy/strcat");
+    check(strchr(buf, 'n') == buf + 3 && strrchr("a/b/c", '/') != 0 &&
+              *strrchr("a/b/c", '/') == '/' && strchr(buf, 0) == buf + 6,
+          "strchr/strrchr");
+    check(strstr("micro kernel", "kern") != 0 && strstr("abc", "zz") == 0, "strstr");
+    check(strspn("aaab", "a") == 3 && strcspn("abc:d", ":") == 3, "strspn/strcspn");
+
+    char *d = strdup("kopie");
+    check(d != 0 && strcmp(d, "kopie") == 0 && d != buf, "strdup");
+    free(d);
+
+    /* memmove must handle overlap in both directions. */
+    char m[] = "1234567890";
+    memmove(m + 2, m, 5);
+    check(memcmp(m, "1212345890", 10) == 0, "memmove (overlap forward)");
+    memmove(m, m + 2, 5);
+    check(memcmp(m, "1234545890", 10) == 0, "memmove (overlap backward)");
+    memset(buf, 'z', 4);
+    buf[4] = 0;
+    check(strcmp(buf, "zzzz") == 0, "memset");
+
+    check(isspace('\v') && isspace(' ') && !isspace('x'), "isspace");
+    check(toupper('q') == 'Q' && tolower('Q') == 'q' && isxdigit('F') && !isdigit('a'),
+          "ctype");
+}
+
+static void test_strtol(void) {
+    char *end;
+    const char *s = "  -0x1Frest";
+    long v = strtol(s, &end, 0);
+    check(v == -31 && strcmp(end, "rest") == 0, "strtol base 0 hex");
+    check(strtol("0777", 0, 0) == 511, "strtol base 0 octal");
+    check(strtoul("zz", 0, 36) == 1295, "strtoul base 36");
+
+    errno = 0;
+    v = strtol("99999999999999999999", 0, 10);
+    check(v == LONG_MAX && errno == ERANGE, "strtol overflow -> ERANGE");
+
+    errno = 0;
+    strtol("12", 0, 1);
+    check(errno == EINVAL, "strtol base 1 -> EINVAL");
+
+    const char *none = "abc";
+    check(strtol(none, &end, 10) == 0 && end == none, "strtol no digits");
+    check(atoi("-17") == -17, "atoi");
+}
+
+static int cmp_int(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+static void test_malloc(void) {
+    enum { N = 64 };
+    unsigned char *p[N];
+    int ok = 1;
+    for (int i = 0; i < N; i++) {
+        size_t sz = (size_t)(i * 37 % 500 + 1);
+        p[i] = malloc(sz);
+        if (!p[i] || ((uintptr_t)p[i] & 15) != 0) ok = 0;
+        else memset(p[i], i, sz);
+    }
+    check(ok, "malloc 64 Bloecke, 16-Byte-ausgerichtet");
+
+    /* Every block still holds its own pattern: no two overlap. */
+    for (int i = 0; i < N && ok; i++) {
+        size_t sz = (size_t)(i * 37 % 500 + 1);
+        for (size_t j = 0; j < sz; j++)
+            if (p[i][j] != (unsigned char)i) { ok = 0; break; }
+    }
+    check(ok, "malloc-Bloecke ueberlappen nicht");
+
+    /* realloc grows and keeps the contents. */
+    unsigned char *r = realloc(p[10], 4000);
+    size_t old = (size_t)(10 * 37 % 500 + 1);
+    ok = r != 0;
+    for (size_t j = 0; ok && j < old; j++)
+        if (r[j] != 10) ok = 0;
+    check(ok, "realloc behaelt den Inhalt");
+    p[10] = r;
+
+    /* Recycled memory must come back zeroed from calloc. */
+    unsigned char *dirty = malloc(256);
+    memset(dirty, 0xAA, 256);
+    free(dirty);
+    unsigned char *z = calloc(64, 4);
+    ok = z != 0;
+    for (int j = 0; ok && j < 256; j++)
+        if (z[j] != 0) ok = 0;
+    check(ok, "calloc nullt wiederverwendeten Speicher");
+    free(z);
+
+    for (int i = 0; i < N; i++) free(p[i]);
+
+    /* After freeing everything, coalescing must let one large block fit into
+     * the memory we already own — the break must not move. */
+    void *brk_before = sbrk(0);
+    void *big = malloc(40000);
+    check(big != 0 && sbrk(0) == brk_before, "free verschmilzt Nachbarbloecke");
+    free(big);
+
+    /* Larger than one growth step: the heap has to grow via SBRK. */
+    unsigned char *huge = malloc(300 * 1024);
+    check(huge != 0, "malloc 300 KiB (Heap waechst per SBRK)");
+    if (huge) {
+        huge[0] = 1;
+        huge[300 * 1024 - 1] = 2;
+        check(huge[0] == 1 && huge[300 * 1024 - 1] == 2, "300-KiB-Block beschreibbar");
+    }
+    free(huge);
+
+    errno = 0;
+    check(malloc(SIZE_MAX) == 0 && errno == ENOMEM, "malloc(SIZE_MAX) -> NULL, ENOMEM");
+
+    int a[50];
+    unsigned seed = 12345;
+    for (int i = 0; i < 50; i++) {
+        seed = seed * 1103515245u + 12345u;
+        a[i] = (int)(seed >> 16) % 1000 - 500;
+    }
+    qsort(a, 50, sizeof a[0], cmp_int);
+    ok = 1;
+    for (int i = 1; i < 50; i++)
+        if (a[i - 1] > a[i]) ok = 0;
+    check(ok, "qsort sortiert");
+    int key = a[17];
+    int *hit = bsearch(&key, a, 50, sizeof a[0], cmp_int);
+    check(hit != 0 && *hit == key, "bsearch findet");
+}
+
+static void test_env_and_io(int argc, char **argv, char **envp) {
+    check(argc == 1 && argv[0] != 0 && argv[0][0] == 0 && argv[1] == 0, "argc/argv");
+    const char *g = getenv("XLIBC_GREETING");
+    check(g != 0 && strcmp(g, "hallo aus init") == 0, "getenv");
+    check(getenv("GIBT_ES_NICHT") == 0, "getenv (fehlt) -> NULL");
+    check(envp != 0 && envp[0] != 0 && environ == envp, "envp/environ");
+
+    errno = 0;
+    check(write(7, "x", 1) == -1 && errno == EBADF, "write(fd 7) -> EBADF");
+    check(strcmp(strerror(EBADF), "Bad file descriptor") == 0, "strerror");
+    check(getpid() > 0, "getpid");
+}
+
+/* atexit handlers run last-registered-first. The second one sets a flag the
+ * first one checks; a wrong order turns into exit status 99. */
+static int second_ran;
+static void first_registered(void) {
+    if (!second_ran) _exit(99);
+    printf("   [libctest] atexit-Handler in richtiger Reihenfolge gelaufen\n");
+}
+static void second_registered(void) { second_ran = 1; }
+
+int main(int argc, char **argv, char **envp) {
+    printf("   [libctest] C-Programm laeuft auf Xernel (pid %d)\n", getpid());
+    atexit(first_registered);
+    atexit(second_registered);
+
+    test_printf();
+    test_string();
+    test_strtol();
+    test_malloc();
+    test_env_and_io(argc, argv, envp);
+
+    printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
+    return failures;
+}
