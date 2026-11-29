@@ -39,7 +39,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 37 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 41 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -137,6 +137,14 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   Aufspaltung des kombinierten Service-Hosts (FS+Net) in eigene Server-Crates
   (Ticket #5).
 
+- **Dateien (seit 0.33):** der VFS-Server (`servers/vfs`) läuft als **eigenes
+  Programm-Image** und bedient eine Ramdisk mit Verzeichnisbaum (`/bin /home
+  /tmp /etc`). Clients unterscheidet er über **badged Endpoint-Caps**
+  (`CAP_MINT`/`RECV_BADGED`, fälschungssicher), Daten laufen über eine geteilte
+  Seite pro Client. xlibc bietet darauf `open/read/write/pread/pwrite/lseek/
+  close/stat/fstat/mkdir/unlink/rmdir/opendir/readdir` und `fopen/fread/
+  fwrite/fseek/fclose` mit POSIX-errno. Ein C-Programm prüft 30 Datei-Zusagen.
+  Inhalt ist flüchtig (Ramdisk); XernelFS auf der Disk liegt weiter in init.
 - **Fehlerkanal und angehaltener Start (seit 0.32):** ein Elternprozess
   erzeugt ein Kind mit `SPAWN_SUSPENDED`, setzt per `FAULT_SET` einen
   Fault-Endpoint (neu: `ENDPOINT_NEW` legt Endpoints zur Laufzeit an, gegen
@@ -194,6 +202,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.30.0 XLibc | **xlibc + erstes C-Programm:** eigene C-Bibliothek (Rust, C-ABI, eigene Header) über `xstd`/`xabi`; Syscall-Nummern zentral in `xabi::nr` (Kernel per const-assert gebunden); ein C-Programm als zweites Boot-Image, per `SPAWN_ENV(1)` gestartet, 52/52 Prüfungen; der Boot-Test wertet jetzt den Exit-Code des Root aus |
 | 0.31.0 Zeit | **Kalibrierte Zeit + Systeminfo:** LAPIC gegen PIT gemessen, `CLOCK_NS` (32) monoton in ns, `SYSINFO_STR` (33) für Version und CPU-Name, `SYSINFO` 3–5 (CPUs, Tick-ns, Auflösung); xlibc `clock_gettime`/`clock_getres`/`sysconf`/`uname` |
 | 0.32.0 Fehlerkanal | **Supervisor erfährt, warum ein Kind starb:** `ENDPOINT_NEW` (34, Untyped-gated), `FAULT_SET` (35), `FAULT_INFO` (36), `RESUME` (37) + `SPAWN_SUSPENDED`; die Fault-Meldung trägt eine `Process`-Cap; Endpoint-Tabelle dynamisch (max. 256); xlibc `sysconf(_SC_PHYS_PAGES/_SC_AVPHYS_PAGES)` |
+| 0.33.0 VFS | **Dateien + erster Server als eigenes Image:** `servers/vfs` (Ramdisk, Verzeichnisse, per-Client-fd-Tabelle) als Boot-Image 2; badged Endpoints (`CAP_MINT` 38, `RECV_BADGED` 39), `CAP_MOVE` (40), `CAP_DELETE` (41); Heap nach `xstd::heap` (eine Implementierung für Rust und C); xlibc-Dateien mit glibc-Layout für `stat`/`dirent` und glibc-Werten für `O_*`/errno |
 
 ## XOS — das erste OS auf Xernel
 

@@ -29,6 +29,8 @@
 mod crt0;
 pub mod ctype;
 pub mod errno;
+#[allow(non_camel_case_types)] // C names: stat, dirent, DIR
+pub mod fs;
 pub mod malloc;
 pub mod stdio;
 pub mod stdlib;

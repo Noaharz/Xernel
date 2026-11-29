@@ -163,19 +163,19 @@ fn build_user(workspace: &Path, release: bool) -> Result<PathBuf> {
     cmd.current_dir(workspace)
         .env("RUSTFLAGS", format!("-C link-arg=-T{}", linker.display()))
         .arg("build")
-        .args(["--package", "init", "--package", "xlibc"])
+        .args(["--package", "init", "--package", "xlibc", "--package", "vfs"])
         .arg("--target")
         .arg(&target_json)
         .arg("-Z")
         .arg("json-target-spec")
         .arg("-Z")
-        .arg("build-std=core,compiler_builtins")
+        .arg("build-std=core,compiler_builtins,alloc")
         .arg("-Z")
         .arg("build-std-features=compiler-builtins-mem");
     if release {
         cmd.arg("--release");
     }
-    let status = cmd.status().context("invoke cargo (init, xlibc)")?;
+    let status = cmd.status().context("invoke cargo (init, xlibc, vfs)")?;
     if !status.success() {
         bail!("user-space build failed");
     }
@@ -295,6 +295,8 @@ fn build_iso(
     fs_err::copy(&elf, iso_root.join("boot").join("xernel.elf"))?;
     fs_err::copy(&init_elf, iso_root.join("boot").join("init.elf"))?;
     fs_err::copy(&libctest_elf, iso_root.join("boot").join("libctest.elf"))?;
+    // The file server: its own image since 0.33 (servers/vfs).
+    fs_err::copy(user_dir.join("vfs"), iso_root.join("boot").join("vfs.elf"))?;
     fs_err::copy(
         workspace.join("boot").join("limine.cfg"),
         iso_root.join("limine.cfg"),

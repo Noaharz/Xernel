@@ -8,6 +8,9 @@
  * Plain ISO C only: whatever compiles here would compile against any libc. */
 
 #include <ctype.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -258,6 +261,88 @@ static void test_time_and_sysinfo(void) {
            u.sysname, u.release, u.machine, cpus, u.version, (long)ns_of(&res));
 }
 
+static int fails_with(int r, int e) { return r == -1 && errno == e; }
+
+static void test_files(void) {
+    char buf[64];
+    struct stat st;
+
+    /* Seeded content from the server. */
+    FILE *motd = fopen("/etc/motd", "r");
+    check(motd && fgets(buf, sizeof buf, motd) && strcmp(buf, "Willkommen auf Xernel.\n") == 0,
+          "fopen/fgets /etc/motd");
+    if (motd) fclose(motd);
+
+    check(mkdir("/tmp/t", 0755) == 0, "mkdir");
+    errno = 0;
+    check(fails_with(mkdir("/tmp/t", 0755), EEXIST), "mkdir doppelt -> EEXIST");
+
+    int fd = open("/tmp/t/a.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    check(fd >= 3, "open O_CREAT");
+    check(write(fd, "hallo welt\n", 11) == 11, "write");
+    check(close(fd) == 0, "close");
+
+    check(stat("/tmp/t/a.txt", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 11, "stat Datei");
+    check(stat("/tmp/t", &st) == 0 && S_ISDIR(st.st_mode), "stat Verzeichnis");
+
+    fd = open("/tmp/t/a.txt", O_RDWR);
+    check(pwrite(fd, "WELT", 4, 6) == 4, "pwrite");
+    memset(buf, 0, sizeof buf);
+    check(pread(fd, buf, sizeof buf, 0) == 11 && strcmp(buf, "hallo WELT\n") == 0, "pread");
+    check(lseek(fd, 0, SEEK_END) == 11, "lseek SEEK_END");
+    check(read(fd, buf, 8) == 0, "read am Dateiende -> 0");
+    close(fd);
+
+    FILE *f = fopen("/tmp/t/a.txt", "a");
+    check(f && fprintf(f, "%d\n", 42) == 3, "fopen \"a\" + fprintf");
+    if (f) fclose(f);
+    check(stat("/tmp/t/a.txt", &st) == 0 && st.st_size == 14, "Anhaengen vergroessert die Datei");
+
+    /* Bigger than one shared frame: xlibc must split the transfer. */
+    enum { BIG = 20000 };
+    unsigned char *big = malloc(BIG), *back = malloc(BIG);
+    for (int i = 0; i < BIG; i++) big[i] = (unsigned char)(i * 7);
+    fd = open("/tmp/t/big.bin", O_CREAT | O_RDWR, 0644);
+    check(write(fd, big, BIG) == BIG, "write 20000 B (mehrere Rahmen)");
+    check(lseek(fd, 0, SEEK_SET) == 0 && read(fd, back, BIG) == BIG && memcmp(big, back, BIG) == 0,
+          "read 20000 B zurueck, identisch");
+    check(ftruncate(fd, 100) == 0 && fstat(fd, &st) == 0 && st.st_size == 100, "ftruncate");
+    close(fd);
+    free(big);
+    free(back);
+
+    DIR *d = opendir("/tmp/t");
+    int seen_a = 0, seen_big = 0, entries = 0;
+    struct dirent *e;
+    while (d && (e = readdir(d)) != 0) {
+        entries++;
+        if (strcmp(e->d_name, "a.txt") == 0 && e->d_type == DT_REG) seen_a = 1;
+        if (strcmp(e->d_name, "big.bin") == 0) seen_big = 1;
+    }
+    check(d && entries == 2 && seen_a && seen_big, "opendir/readdir");
+    if (d) closedir(d);
+
+    errno = 0;
+    check(fails_with(open("/gibt/es/nicht", O_RDONLY), ENOENT), "open fehlt -> ENOENT");
+    check(fails_with(open("/tmp/t", O_WRONLY), EISDIR), "Verzeichnis schreiben -> EISDIR");
+    check(fails_with(open("/tmp/t/a.txt/x", O_CREAT | O_WRONLY, 0644), ENOTDIR), "Datei als Verzeichnis -> ENOTDIR");
+    check(fails_with(open("/tmp/t/a.txt", O_CREAT | O_EXCL | O_WRONLY, 0644), EEXIST), "O_EXCL -> EEXIST");
+    check(fails_with(rmdir("/tmp/t"), ENOTEMPTY), "rmdir nicht leer -> ENOTEMPTY");
+    check(fails_with(unlink("/tmp/t"), EISDIR), "unlink Verzeichnis -> EISDIR");
+    check(fails_with(write(50, "x", 1), EBADF), "write auf fd 50 -> EBADF");
+
+    /* POSIX: an unlinked file stays readable through an open descriptor. */
+    fd = open("/tmp/t/a.txt", O_RDONLY);
+    check(unlink("/tmp/t/a.txt") == 0, "unlink");
+    check(fails_with(stat("/tmp/t/a.txt", &st), ENOENT), "nach unlink -> ENOENT");
+    memset(buf, 0, sizeof buf);
+    check(read(fd, buf, 5) == 5 && memcmp(buf, "hallo", 5) == 0, "offener fd ueberlebt unlink");
+    close(fd);
+
+    check(remove("/tmp/t/big.bin") == 0 && remove("/tmp/t") == 0, "remove Datei + Verzeichnis");
+    check(fails_with(stat("/tmp/t", &st), ENOENT), "Verzeichnis weg");
+}
+
 /* atexit handlers run last-registered-first. The second one sets a flag the
  * first one checks; a wrong order turns into exit status 99. */
 static int second_ran;
@@ -278,6 +363,7 @@ int main(int argc, char **argv, char **envp) {
     test_malloc();
     test_env_and_io(argc, argv, envp);
     test_time_and_sysinfo();
+    test_files();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

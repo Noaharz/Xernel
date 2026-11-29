@@ -187,6 +187,21 @@ pub const SYS_FAULT_INFO: u64 = 36;
 /// `RESUME(proc_slot) -> 0` — start a child created with `SPAWN_SUSPENDED`.
 /// **Gated** on the `Process` cap.
 pub const SYS_RESUME: u64 = 37;
+/// `CAP_MINT(src_slot, dst_slot, badge) -> 0` — copy the **unbadged**
+/// `Endpoint` cap in `src_slot` into `dst_slot` with a fixed, non-zero badge.
+/// Whoever sends through the copy is identified by that badge on the receiving
+/// side; the holder cannot change it. A badged cap cannot be re-minted.
+pub const SYS_CAP_MINT: u64 = 38;
+/// `RECV_BADGED(ep_slot, out_ptr, dst_slot) -> 0` — like `RECV`, but writes
+/// `[word, badge]` (2×u64): the badge of the cap the sender used (0 = unbadged).
+pub const SYS_RECV_BADGED: u64 = 39;
+/// `CAP_MOVE(src_slot, dst_slot) -> 0` — move a capability within the caller's
+/// own CSpace (`dst_slot` must be free). Lets a server receive a cap into a
+/// scratch slot first and file it once it knows whose it is.
+pub const SYS_CAP_MOVE: u64 = 40;
+/// `CAP_DELETE(slot) -> 0` — drop the capability in one of the caller's slots.
+/// Only this copy goes; copies elsewhere are untouched (no revocation yet).
+pub const SYS_CAP_DELETE: u64 = 41;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -209,7 +224,9 @@ const _: () = {
     assert!(SYS_CAP_GRANT == nr::CAP_GRANT && SYS_CLOCK_NS == nr::CLOCK_NS);
     assert!(SYS_SYSINFO_STR == nr::SYSINFO_STR && SYS_ENDPOINT_NEW == nr::ENDPOINT_NEW);
     assert!(SYS_FAULT_SET == nr::FAULT_SET && SYS_FAULT_INFO == nr::FAULT_INFO);
-    assert!(SYS_RESUME == nr::RESUME);
+    assert!(SYS_RESUME == nr::RESUME && SYS_CAP_MINT == nr::CAP_MINT);
+    assert!(SYS_RECV_BADGED == nr::RECV_BADGED && SYS_CAP_MOVE == nr::CAP_MOVE);
+    assert!(SYS_CAP_DELETE == nr::CAP_DELETE);
 };
 
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
@@ -240,7 +257,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.31.0";
+const KERNEL_VERSION: &str = "0.33.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -302,6 +319,13 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         },
         SYS_SYSINFO_STR => sys_sysinfo_str(args[0], args[1], args[2]),
         SYS_ENDPOINT_NEW => sys_endpoint_new(args[0]),
+        SYS_CAP_MINT => sys_cap_mint(args[0], args[1], args[2]),
+        SYS_CAP_MOVE => sys_cap_move(args[0], args[1]),
+        SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
+            Some(_) => 0,
+            None => u64::MAX,
+        },
+        SYS_RECV_BADGED => sys_recv_inner(args[0], args[1], args[2], true),
         SYS_FAULT_SET => sys_fault_set(args[0], args[1]),
         SYS_FAULT_INFO => sys_fault_info(args[0], args[1]),
         SYS_RESUME => match process_target(args[0], "resume") {
@@ -547,7 +571,7 @@ fn sys_cap_identify(slot: u64, out_ptr: u64) -> u64 {
 /// named by the `Endpoint` cap in `ep_slot`. Non-blocking — the message waits in
 /// the endpoint queue for a receiver.
 fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
-    let Some(id) = crate::process::current_endpoint_id(ep_slot as usize) else {
+    let Some((id, badge)) = crate::process::current_endpoint(ep_slot as usize) else {
         println!("[cap] DENY send (no Endpoint capability in slot {ep_slot})");
         return u64::MAX;
     };
@@ -559,7 +583,7 @@ fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
             None => return u64::MAX, // nothing to grant from that slot
         }
     };
-    if crate::endpoint::send(id as usize, word, cap) {
+    if crate::endpoint::send(id as usize, word, cap, badge) {
         // Wake any process parked in RECV on this endpoint — the message is now
         // waiting for it.
         crate::process::wake(crate::process::BlockReason::Endpoint(id as usize));
@@ -574,22 +598,29 @@ fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
 /// message word to `out_ptr` and installs any granted capability into
 /// `dst_slot` (or discards it if `dst_slot == u64::MAX`).
 fn sys_recv(ep_slot: u64, out_ptr: u64, dst_slot: u64) -> u64 {
+    sys_recv_inner(ep_slot, out_ptr, dst_slot, false)
+}
+
+fn sys_recv_inner(ep_slot: u64, out_ptr: u64, dst_slot: u64, badged: bool) -> u64 {
     let Some(id) = crate::process::current_endpoint_id(ep_slot as usize) else {
         println!("[cap] DENY recv (no Endpoint capability in slot {ep_slot})");
         return u64::MAX;
     };
     loop {
-        if let Some((word, cap)) = crate::endpoint::try_recv(id as usize) {
+        if let Some((word, cap, badge)) = crate::endpoint::try_recv(id as usize) {
             if let Some(c) = cap {
                 if dst_slot != u64::MAX && !crate::process::current_cap_install(dst_slot as usize, c)
                 {
                     return u64::MAX; // destination slot occupied/invalid
                 }
             }
-            let Some(buf) = user_slice_mut(out_ptr, 8) else {
+            let Some(buf) = user_slice_mut(out_ptr, if badged { 16 } else { 8 }) else {
                 return u64::MAX;
             };
-            buf.copy_from_slice(&word.to_le_bytes());
+            buf[..8].copy_from_slice(&word.to_le_bytes());
+            if badged {
+                buf[8..].copy_from_slice(&badge.to_le_bytes());
+            }
             return 0;
         }
         // Nothing yet — really block (no busy-yield). We wake and re-check when a
@@ -892,6 +923,36 @@ fn sys_fault_info(proc_slot: u64, out_ptr: u64) -> u64 {
         out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
     }
     0
+}
+
+fn sys_cap_move(src_slot: u64, dst_slot: u64) -> u64 {
+    if src_slot == dst_slot {
+        return u64::MAX;
+    }
+    let Some(cap) = crate::process::current_cap_get(src_slot as usize) else {
+        return u64::MAX;
+    };
+    if !crate::process::current_cap_install(dst_slot as usize, cap) {
+        return u64::MAX; // destination occupied/invalid: source left intact
+    }
+    let _ = crate::process::current_cap_delete(src_slot as usize);
+    0
+}
+
+fn sys_cap_mint(src_slot: u64, dst_slot: u64, badge: u64) -> u64 {
+    let Some(src) = crate::process::current_cap_get(src_slot as usize) else {
+        return u64::MAX;
+    };
+    if src.cap_type != xabi::cap::CapType::Endpoint || src.badge != 0 || badge == 0 {
+        println!("[cap] DENY cap_mint (needs an unbadged Endpoint cap and a non-zero badge)");
+        return u64::MAX;
+    }
+    let minted = crate::cap::CapEntry { badge, ..src };
+    if crate::process::current_cap_install(dst_slot as usize, minted) {
+        0
+    } else {
+        u64::MAX
+    }
 }
 
 fn sys_cap_grant(proc_slot: u64, src_slot: u64, dst_slot: u64) -> u64 {

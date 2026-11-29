@@ -44,6 +44,7 @@ const SYS_ENDPOINT_NEW: u64 = 34;
 const SYS_FAULT_SET: u64 = 35;
 const SYS_FAULT_INFO: u64 = 36;
 const SYS_RESUME: u64 = 37;
+const SYS_CAP_MINT: u64 = 38;
 /// OR into SPAWN's module index: create the child suspended (xabi::nr).
 const SPAWN_SUSPENDED: u64 = 1 << 63;
 const FAULT_TAG: u64 = 0xFA17 << 48;
@@ -2658,11 +2659,31 @@ const LIBC_PROC_SLOT: u64 = PROC_SLOT_BASE + 3;
 fn libc_demo() -> bool {
     print(" xlibc-Demo: C-Programm (Image ");
     print_u64(LIBCTEST_IMAGE);
-    print(") per SPAWN_ENV starten\n");
-    let env = b"XLIBC_GREETING=hallo aus init\0\0";
-    let pid = spawn_env(LIBCTEST_IMAGE, env.as_ptr(), env.len() as u64, LIBC_PROC_SLOT);
+    print(") angehalten starten, Datei-Sitzung zum VFS einrichten\n");
+    // Session = badged request cap + own reply endpoint + shared frame, all
+    // made by the root (it holds the Untyped budget) and granted to the child.
+    let mut frame_va = 0u64;
+    let setup = syscall3(SYS_CAP_MINT, VFS_EP_SLOT, VFS_CLIENT_SLOT, VFS_CLIENT_BADGE) == 0
+        && syscall3(SYS_ENDPOINT_NEW, VFS_REPLY_SLOT, 0, 0) == 0
+        && frame_alloc(VFS_FRAME_PAGES, VFS_FRAME_SLOT, &mut frame_va) == 0
+        && ipc_send(VFS_CLIENT_SLOT, VFS_OP_ATTACH_FRAME, VFS_FRAME_SLOT) == 0
+        && ipc_send(VFS_CLIENT_SLOT, VFS_OP_ATTACH_REPLY, VFS_REPLY_SLOT) == 0;
+    if !setup {
+        print("   VFS-Sitzung: FEHLER\n");
+        return false;
+    }
+    let env = b"XLIBC_GREETING=hallo aus init\0XERNEL_VFS=6,7,8\0\0";
+    let pid = spawn_env(LIBCTEST_IMAGE | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, LIBC_PROC_SLOT);
     if pid == u64::MAX {
         print("   spawn_env(libctest): FEHLER (Image fehlt?)\n");
+        return false;
+    }
+    let granted = cap_grant(LIBC_PROC_SLOT, VFS_CLIENT_SLOT, 6) == 0
+        && cap_grant(LIBC_PROC_SLOT, VFS_REPLY_SLOT, 7) == 0
+        && cap_grant(LIBC_PROC_SLOT, VFS_FRAME_SLOT, 8) == 0
+        && syscall3(SYS_RESUME, LIBC_PROC_SLOT, 0, 0) == 0;
+    if !granted {
+        print("   Caps an libctest: FEHLER\n");
         return false;
     }
     let ec = wait_pid(LIBC_PROC_SLOT);
@@ -2675,6 +2696,52 @@ fn libc_demo() -> bool {
         EXIT_FAULT => print(" — xlibc-Test ABGESTUERZT (CPU-Exception)\n"),
         _ => print(" — xlibc-Test FEHLGESCHLAGEN\n"),
     }
+    ec == 0
+}
+
+/// Boot-module index of the file server (init.elf, libctest.elf, vfs.elf).
+const VFS_IMAGE: u64 = 2;
+/// Root's slots for the file service.
+const VFS_EP_SLOT: u64 = PROC_SLOT_BASE + 7;
+const VFS_PROC_SLOT: u64 = PROC_SLOT_BASE + 8;
+const VFS_CLIENT_SLOT: u64 = PROC_SLOT_BASE + 9;
+const VFS_ADMIN_SLOT: u64 = PROC_SLOT_BASE + 10;
+const VFS_REPLY_SLOT: u64 = PROC_SLOT_BASE + 11;
+const VFS_FRAME_SLOT: u64 = PROC_SLOT_BASE + 12;
+/// Protocol constants (xstd::vfs).
+const VFS_FRAME_PAGES: u64 = 4;
+const VFS_ADMIN_BADGE: u64 = 1;
+const VFS_CLIENT_BADGE: u64 = 2;
+const VFS_OP_ATTACH_FRAME: u64 = 100;
+const VFS_OP_ATTACH_REPLY: u64 = 101;
+const VFS_OP_SHUTDOWN: u64 = 99;
+
+/// Start the file server as its own program image, suspended, hand it its
+/// request endpoint, then let it run. Keeps an admin-badged cap to stop it.
+fn vfs_start() -> bool {
+    print(" VFS-Server (Image ");
+    print_u64(VFS_IMAGE);
+    print(") starten\n");
+    let ok = syscall3(SYS_ENDPOINT_NEW, VFS_EP_SLOT, 0, 0) == 0
+        && spawn(VFS_IMAGE | SPAWN_SUSPENDED, VFS_PROC_SLOT) != u64::MAX
+        && cap_grant(VFS_PROC_SLOT, VFS_EP_SLOT, 6) == 0
+        && syscall3(SYS_CAP_MINT, VFS_EP_SLOT, VFS_ADMIN_SLOT, VFS_ADMIN_BADGE) == 0
+        && syscall3(SYS_RESUME, VFS_PROC_SLOT, 0, 0) == 0;
+    if !ok {
+        print("   VFS-Start: FEHLER\n");
+    }
+    ok
+}
+
+/// Ask the file server to exit (admin badge only) and check that it did.
+fn vfs_stop() -> bool {
+    if ipc_send(VFS_ADMIN_SLOT, VFS_OP_SHUTDOWN, NO_CAP) != 0 {
+        return false;
+    }
+    let ec = wait_pid(VFS_PROC_SLOT);
+    print(" VFS-Server beendet, Exit-Code ");
+    print_u64(ec);
+    print("\n");
     ec == 0
 }
 
@@ -2780,7 +2847,12 @@ pub extern "C" fn _start() -> ! {
             if !fault_demo() {
                 root_status = 1;
             }
-            if !libc_demo() {
+            // Always stop a started server, even if the test failed — a
+            // server left running would hang the boot test instead of failing it.
+            let vfs_up = vfs_start();
+            let libc_ok = vfs_up && libc_demo();
+            let vfs_down = vfs_up && vfs_stop();
+            if !(vfs_up && libc_ok && vfs_down) {
                 root_status = 1;
             }
 

@@ -1,22 +1,52 @@
-//! `errno`. POSIX fixes the names, not the numbers; these are the values
-//! `include/errno.h` publishes, and the only ones xlibc ever sets.
+//! `errno`. POSIX fixes the names, not the numbers. The numbers live once, in
+//! `xstd::vfs::err` — servers return them negated, xlibc publishes them in
+//! `include/errno.h` — so a server's error and the C program's `errno` can
+//! never disagree.
 //!
 //! The kernel returns `u64::MAX` without a reason, so xlibc sets a precise
-//! errno only where *it* knows the reason (bad fd, bad base, overflow, out of
-//! memory) and `EIO` when the kernel itself refused.
+//! errno only where *it* or a server knows the reason, and `EIO` when the
+//! kernel itself refused.
 
 use crate::types::c_int;
 use crate::Global;
+use xstd::vfs::err;
 
-pub const EPERM: c_int = 1;
-pub const ENOENT: c_int = 2;
-pub const EIO: c_int = 5;
-pub const EBADF: c_int = 9;
-pub const ENOMEM: c_int = 12;
-pub const EFAULT: c_int = 14;
-pub const EINVAL: c_int = 22;
-pub const ERANGE: c_int = 34;
-pub const ENOSYS: c_int = 38;
+macro_rules! errnos {
+    ($($name:ident = $msg:literal),* $(,)?) => {
+        $(pub const $name: c_int = err::$name as c_int;)*
+
+        pub(crate) fn message(e: c_int) -> &'static [u8] {
+            match e {
+                0 => b"Success\0",
+                $($name => concat!($msg, "\0").as_bytes(),)*
+                _ => b"Unknown error\0",
+            }
+        }
+    };
+}
+
+errnos! {
+    EPERM = "Operation not permitted",
+    ENOENT = "No such file or directory",
+    EIO = "I/O error",
+    EBADF = "Bad file descriptor",
+    ENOMEM = "Out of memory",
+    EACCES = "Permission denied",
+    EFAULT = "Bad address",
+    EBUSY = "Device or resource busy",
+    EEXIST = "File exists",
+    ENOTDIR = "Not a directory",
+    EISDIR = "Is a directory",
+    EINVAL = "Invalid argument",
+    EMFILE = "Too many open files",
+    EFBIG = "File too large",
+    ENOSPC = "No space left on device",
+    ESPIPE = "Illegal seek",
+    ERANGE = "Result out of range",
+    ENAMETOOLONG = "File name too long",
+    ENOSYS = "Function not implemented",
+    ENOTEMPTY = "Directory not empty",
+}
 
 static ERRNO: Global<c_int> = Global::new(0);
 
@@ -30,20 +60,4 @@ pub extern "C" fn __errno_location() -> *mut c_int {
 pub(crate) fn set(e: c_int) {
     // SAFETY: single-threaded process; the cell is always valid.
     unsafe { *ERRNO.get() = e };
-}
-
-pub(crate) fn message(e: c_int) -> &'static [u8] {
-    match e {
-        0 => b"Success\0",
-        EPERM => b"Operation not permitted\0",
-        ENOENT => b"No such file or directory\0",
-        EIO => b"I/O error\0",
-        EBADF => b"Bad file descriptor\0",
-        ENOMEM => b"Out of memory\0",
-        EFAULT => b"Bad address\0",
-        EINVAL => b"Invalid argument\0",
-        ERANGE => b"Result out of range\0",
-        ENOSYS => b"Function not implemented\0",
-        _ => b"Unknown error\0",
-    }
 }

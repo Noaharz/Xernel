@@ -1,9 +1,9 @@
 //! `stdio.h`: the three standard streams and the `printf` family.
 //!
-//! Streams are **unbuffered** and bound to fixed descriptors (0 keyboard,
-//! 1/2 console) — there are no files to open yet. `printf` formats into a small
-//! stack buffer and writes it in chunks, so one call costs a handful of
-//! syscalls, not one per character.
+//! Streams are **unbuffered**: `stdin`/`stdout`/`stderr` sit on the console
+//! descriptors, `fopen` streams on file descriptors from `crate::fs`. `printf`
+//! formats into a small stack buffer and writes it in chunks, so one call costs
+//! a handful of writes, not one per character.
 //!
 //! Format support: flags `- + space # 0`, width and precision (also `*`),
 //! length modifiers `hh h l ll z j t`, conversions `d i u o x X c s p n %`.
@@ -14,7 +14,7 @@
 use core::ffi::VaList;
 
 use crate::errno;
-use crate::types::{c_char, c_int, c_void, cstr_len, size_t};
+use crate::types::{c_char, c_int, c_long, c_void, cstr_len, size_t};
 
 pub const EOF: c_int = -1;
 
@@ -22,24 +22,29 @@ pub const EOF: c_int = -1;
 #[repr(C)]
 pub struct FILE {
     fd: c_int,
+    eof: bool,
+    err: bool,
+    /// Allocated by `fopen` (freed by `fclose`), as opposed to the static
+    /// standard streams.
+    owned: bool,
 }
 
 /// `FILE *const` as an exported data symbol; C reads it through `extern`.
 #[repr(transparent)]
-pub struct Stream(*const FILE);
+pub struct Stream(*mut FILE);
 // SAFETY: points at an immutable static; Xernel processes are single-threaded.
 unsafe impl Sync for Stream {}
 
-static STDIN_FILE: FILE = FILE { fd: 0 };
-static STDOUT_FILE: FILE = FILE { fd: 1 };
-static STDERR_FILE: FILE = FILE { fd: 2 };
+static STDIN_FILE: crate::Global<FILE> = crate::Global::new(FILE { fd: 0, eof: false, err: false, owned: false });
+static STDOUT_FILE: crate::Global<FILE> = crate::Global::new(FILE { fd: 1, eof: false, err: false, owned: false });
+static STDERR_FILE: crate::Global<FILE> = crate::Global::new(FILE { fd: 2, eof: false, err: false, owned: false });
 
 #[no_mangle]
-pub static stdin: Stream = Stream(&raw const STDIN_FILE);
+pub static stdin: Stream = Stream(STDIN_FILE.get());
 #[no_mangle]
-pub static stdout: Stream = Stream(&raw const STDOUT_FILE);
+pub static stdout: Stream = Stream(STDOUT_FILE.get());
 #[no_mangle]
-pub static stderr: Stream = Stream(&raw const STDERR_FILE);
+pub static stderr: Stream = Stream(STDERR_FILE.get());
 
 unsafe fn fd_of(f: *mut FILE) -> c_int {
     if f.is_null() {
@@ -390,13 +395,13 @@ pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char, ap: ...) -> c
 #[no_mangle]
 pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: VaList<'_>) -> c_int {
     // SAFETY: forwarded C contract.
-    unsafe { vfprintf(stdout.0.cast_mut(), fmt, ap) }
+    unsafe { vfprintf(stdout.0, fmt, ap) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn printf(fmt: *const c_char, ap: ...) -> c_int {
     // SAFETY: forwarded C contract.
-    unsafe { vfprintf(stdout.0.cast_mut(), fmt, ap) }
+    unsafe { vfprintf(stdout.0, fmt, ap) }
 }
 
 #[no_mangle]
@@ -435,6 +440,7 @@ pub unsafe extern "C" fn fputc(c: c_int, f: *mut FILE) -> c_int {
     if put_fd(unsafe { fd_of(f) }, &[c as u8]) {
         c_int::from(c as u8)
     } else {
+        unsafe { mark_err(f) };
         EOF
     }
 }
@@ -448,7 +454,7 @@ pub unsafe extern "C" fn putc(c: c_int, f: *mut FILE) -> c_int {
 #[no_mangle]
 pub extern "C" fn putchar(c: c_int) -> c_int {
     // SAFETY: stdout is a valid stream.
-    unsafe { fputc(c, stdout.0.cast_mut()) }
+    unsafe { fputc(c, stdout.0) }
 }
 
 #[no_mangle]
@@ -466,7 +472,7 @@ pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut FILE) -> c_int {
 pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
     // SAFETY: forwarded C contract.
     unsafe {
-        if fputs(s, stdout.0.cast_mut()) == EOF || fputc(c_int::from(b'\n'), stdout.0.cast_mut()) == EOF {
+        if fputs(s, stdout.0) == EOF || fputc(c_int::from(b'\n'), stdout.0) == EOF {
             return EOF;
         }
     }
@@ -507,6 +513,14 @@ pub unsafe extern "C" fn fgetc(f: *mut FILE) -> c_int {
     if r == 1 {
         c_int::from(b)
     } else {
+        // SAFETY: `f` is a valid stream (C contract).
+        unsafe {
+            if r == 0 {
+                mark_eof(f);
+            } else {
+                mark_err(f);
+            }
+        }
         EOF
     }
 }
@@ -520,7 +534,7 @@ pub unsafe extern "C" fn getc(f: *mut FILE) -> c_int {
 #[no_mangle]
 pub extern "C" fn getchar() -> c_int {
     // SAFETY: stdin is a valid stream.
-    unsafe { fgetc(stdin.0.cast_mut()) }
+    unsafe { fgetc(stdin.0) }
 }
 
 /// Reads up to `n - 1` bytes, stopping after a newline; always terminates.
@@ -559,7 +573,7 @@ pub unsafe extern "C" fn perror(msg: *const c_char) {
     // SAFETY: errno cell is always valid; `msg` NUL-terminated or null.
     let e = unsafe { *errno::__errno_location() };
     let text = errno::message(e);
-    let err = stderr.0.cast_mut();
+    let err = stderr.0;
     unsafe {
         if !msg.is_null() && *msg != 0 {
             fputs(msg, err);
@@ -568,4 +582,162 @@ pub unsafe extern "C" fn perror(msg: *const c_char) {
         fputs(text.as_ptr().cast(), err);
         fputc(c_int::from(b'\n'), err);
     }
+}
+
+// ------------------------------------------------------------- file streams
+
+unsafe fn mark_eof(f: *mut FILE) {
+    if !f.is_null() {
+        // SAFETY: C contract — `f` is a valid stream.
+        unsafe { (*f).eof = true };
+    }
+}
+
+unsafe fn mark_err(f: *mut FILE) {
+    if !f.is_null() {
+        // SAFETY: C contract — `f` is a valid stream.
+        unsafe { (*f).err = true };
+    }
+}
+
+/// `fopen` modes: r, w, a, with optional `+` (and `b`, which means nothing here).
+#[no_mangle]
+pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut FILE {
+    use xstd::vfs::flags::*;
+    if mode.is_null() {
+        errno::set(errno::EINVAL);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: C contract — `mode` is NUL-terminated.
+    let m = unsafe { core::slice::from_raw_parts(mode.cast::<u8>(), cstr_len(mode)) };
+    let plus = m.contains(&b'+');
+    let fl = match (m.first(), plus) {
+        (Some(b'r'), false) => O_RDONLY,
+        (Some(b'r'), true) => O_RDWR,
+        (Some(b'w'), p) => (if p { O_RDWR } else { O_WRONLY }) | O_CREAT | O_TRUNC,
+        (Some(b'a'), p) => (if p { O_RDWR } else { O_WRONLY }) | O_CREAT | O_APPEND,
+        _ => {
+            errno::set(errno::EINVAL);
+            return core::ptr::null_mut();
+        }
+    };
+    // SAFETY: forwarded C contract.
+    let fd = unsafe { crate::fs::open(path, fl as c_int) };
+    if fd < 0 {
+        return core::ptr::null_mut();
+    }
+    let f = crate::malloc::malloc(core::mem::size_of::<FILE>()).cast::<FILE>();
+    if f.is_null() {
+        crate::fs::close(fd);
+        return f;
+    }
+    // SAFETY: freshly allocated, properly sized.
+    unsafe { f.write(FILE { fd, eof: false, err: false, owned: true }) };
+    f
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fclose(f: *mut FILE) -> c_int {
+    if f.is_null() {
+        errno::set(errno::EBADF);
+        return EOF;
+    }
+    // SAFETY: C contract — `f` is a valid stream.
+    unsafe {
+        let r = crate::fs::close((*f).fd);
+        if (*f).owned {
+            crate::malloc::free(f.cast());
+        }
+        if r == 0 {
+            0
+        } else {
+            EOF
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fread(p: *mut c_void, size: size_t, n: size_t, f: *mut FILE) -> size_t {
+    let Some(total) = size.checked_mul(n) else {
+        errno::set(errno::EINVAL);
+        return 0;
+    };
+    if total == 0 {
+        return 0;
+    }
+    let mut done = 0usize;
+    // SAFETY: C contract — `p` holds size*n bytes, `f` is a valid stream.
+    unsafe {
+        while done < total {
+            let r = crate::unistd::read(fd_of(f), p.cast::<u8>().add(done).cast(), total - done);
+            if r <= 0 {
+                if r == 0 {
+                    mark_eof(f);
+                } else {
+                    mark_err(f);
+                }
+                break;
+            }
+            done += r as usize;
+        }
+    }
+    done / size
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fseek(f: *mut FILE, off: c_long, whence: c_int) -> c_int {
+    // SAFETY: C contract — `f` is a valid stream.
+    unsafe {
+        if crate::fs::lseek(fd_of(f), off, whence) < 0 {
+            return -1;
+        }
+        (*f).eof = false;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ftell(f: *mut FILE) -> c_long {
+    // SAFETY: C contract — `f` is a valid stream.
+    crate::fs::tell(unsafe { fd_of(f) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rewind(f: *mut FILE) {
+    // SAFETY: forwarded C contract.
+    unsafe {
+        fseek(f, 0, crate::fs::SEEK_SET);
+        if !f.is_null() {
+            (*f).err = false;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn feof(f: *mut FILE) -> c_int {
+    // SAFETY: C contract — `f` is a valid stream.
+    c_int::from(!f.is_null() && unsafe { (*f).eof })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferror(f: *mut FILE) -> c_int {
+    // SAFETY: C contract — `f` is a valid stream.
+    c_int::from(!f.is_null() && unsafe { (*f).err })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn clearerr(f: *mut FILE) {
+    if !f.is_null() {
+        // SAFETY: C contract — `f` is a valid stream.
+        unsafe {
+            (*f).eof = false;
+            (*f).err = false;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fileno(f: *mut FILE) -> c_int {
+    // SAFETY: C contract.
+    unsafe { fd_of(f) }
 }

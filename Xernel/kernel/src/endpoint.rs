@@ -22,7 +22,8 @@ pub const NUM_SEEDED: usize = 4;
 /// bound (creation is also charged against `Untyped`).
 pub const MAX_ENDPOINTS: usize = 256;
 
-type Queue = VecDeque<(u64, Option<CapEntry>)>;
+/// One queued message: `(word, granted cap, sender's badge)`.
+type Queue = VecDeque<(u64, Option<CapEntry>, u64)>;
 
 static ENDPOINTS: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
 
@@ -45,11 +46,13 @@ pub fn create() -> Option<usize> {
     })
 }
 
-/// Enqueue `(word, cap)` on endpoint `id`. Returns false if `id` is invalid.
-pub fn send(id: usize, word: u64, cap: Option<CapEntry>) -> bool {
+/// Enqueue `(word, cap)` on endpoint `id`, stamped with the badge of the cap
+/// the sender used (0 = unbadged, e.g. the kernel's own fault reports).
+/// Returns false if `id` is invalid.
+pub fn send(id: usize, word: u64, cap: Option<CapEntry>, badge: u64) -> bool {
     with(|t| match t.get_mut(id) {
         Some(q) => {
-            q.push_back((word, cap));
+            q.push_back((word, cap, badge));
             true
         }
         None => false,
@@ -58,6 +61,6 @@ pub fn send(id: usize, word: u64, cap: Option<CapEntry>) -> bool {
 
 /// Try to dequeue one message from endpoint `id`. Returns `None` if the queue is
 /// empty or `id` is invalid. Blocking lives in the syscall handler.
-pub fn try_recv(id: usize) -> Option<(u64, Option<CapEntry>)> {
+pub fn try_recv(id: usize) -> Option<(u64, Option<CapEntry>, u64)> {
     with(|t| t.get_mut(id)?.pop_front())
 }

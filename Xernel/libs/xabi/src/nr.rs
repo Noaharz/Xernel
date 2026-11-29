@@ -43,6 +43,10 @@ pub const ENDPOINT_NEW: u64 = 34;
 pub const FAULT_SET: u64 = 35;
 pub const FAULT_INFO: u64 = 36;
 pub const RESUME: u64 = 37;
+pub const CAP_MINT: u64 = 38;
+pub const RECV_BADGED: u64 = 39;
+pub const CAP_MOVE: u64 = 40;
+pub const CAP_DELETE: u64 = 41;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and

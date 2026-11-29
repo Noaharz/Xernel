@@ -1,18 +1,30 @@
-/* xlibc — errno. POSIX fixes the names; these numbers are xlibc's own. */
+/* xlibc — errno. POSIX fixes the names; the numbers are classic Unix values,
+ * kept in one place (xstd::vfs::err) for xlibc and every server. */
 #ifndef _XLIBC_ERRNO_H
 #define _XLIBC_ERRNO_H
 
 int *__errno_location(void);
 #define errno (*__errno_location())
 
-#define EPERM   1
-#define ENOENT  2
-#define EIO     5
-#define EBADF   9
-#define ENOMEM  12
-#define EFAULT  14
-#define EINVAL  22
-#define ERANGE  34
-#define ENOSYS  38
+#define EPERM         1
+#define ENOENT        2
+#define EIO           5
+#define EBADF         9
+#define ENOMEM       12
+#define EACCES       13
+#define EFAULT       14
+#define EBUSY        16
+#define EEXIST       17
+#define ENOTDIR      20
+#define EISDIR       21
+#define EINVAL       22
+#define EMFILE       24
+#define EFBIG        27
+#define ENOSPC       28
+#define ESPIPE       29
+#define ERANGE       34
+#define ENAMETOOLONG 36
+#define ENOSYS       38
+#define ENOTEMPTY    39
 
 #endif

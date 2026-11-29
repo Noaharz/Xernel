@@ -1,7 +1,7 @@
 /* xlibc — unistd.h
  *
- * Descriptors 0 (keyboard), 1 and 2 (console) exist; every other fd is EBADF
- * until a file service hands out real ones. */
+ * Descriptors 0 (keyboard), 1 and 2 (console) are built in; 3 and up are files
+ * opened through the file service (see fcntl.h). */
 #ifndef _XLIBC_UNISTD_H
 #define _XLIBC_UNISTD_H
 
@@ -11,8 +11,26 @@
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
 
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#define F_OK 0
+#define R_OK 4
+#define W_OK 2
+#define X_OK 1
+
 ssize_t write(int fd, const void *buf, size_t n);
 ssize_t read(int fd, void *buf, size_t n);
+ssize_t pread(int fd, void *buf, size_t n, off_t off);
+ssize_t pwrite(int fd, const void *buf, size_t n, off_t off);
+off_t   lseek(int fd, off_t off, int whence);
+int     close(int fd);
+int     ftruncate(int fd, off_t len);
+int     fsync(int fd);
+int     unlink(const char *path);
+int     rmdir(const char *path);
+int     access(const char *path, int mode);  /* existence only */
+char   *getcwd(char *buf, size_t size);      /* always "/" */
 _Noreturn void _exit(int status);
 pid_t   getpid(void);
 void   *sbrk(intptr_t delta);

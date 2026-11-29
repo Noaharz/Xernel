@@ -58,8 +58,12 @@ diese Schnittstelle — der Kernel wird **nie** von Hand verändert.
 | 35 | `FAULT_SET` | proc_slot, ep_slot | 0 / `u64::MAX` | Fatale Faults des Prozesses, den die `Process`-Cap in `proc_slot` benennt, werden an den Endpoint in `ep_slot` gemeldet (`u64::MAX` = abmelden). **Gated** auf beide Caps. Meldung: ein Wort `0xFA17 << 48 \| Art << 40 \| pid` plus eine `Process`-Cap für den toten Prozess (`xabi::nr::fault`). Der Prozess wartet nicht auf Bestätigung, er ist bei der Meldung schon beendet (`EXIT_FAULT`). |
 | 36 | `FAULT_INFO` | proc_slot, out_ptr | 0 / `u64::MAX` | Schreibt `[Art, Adresse, ip, Fehlercode, Vektor]` (5×u64) über den Fault, der den Prozess in `proc_slot` getötet hat. Art: 1 = Page-Fault (Adresse = Datenadresse), 2 = Schutzverletzung, 3 = ungültiger Befehl, 4 = Arithmetik, 5 = sonstiges. `u64::MAX`, wenn er nicht an einem Fault starb. **Gated.** |
 | 37 | `RESUME` | proc_slot | 0 / `u64::MAX` | Startet ein Kind, das mit `SPAWN_SUSPENDED` erzeugt wurde. `u64::MAX`, wenn es nicht angehalten ist. **Gated.** |
+| 38 | `CAP_MINT` | src_slot, dst_slot, badge | 0 / `u64::MAX` | Kopiert die **unbadged** `Endpoint`-Cap aus `src_slot` mit fester Badge (≠ 0) nach `dst_slot`. Wer über die Kopie sendet, ist beim Empfänger an dieser Badge erkennbar; der Halter kann sie nicht ändern. Eine badged Cap lässt sich nicht erneut minten. |
+| 39 | `RECV_BADGED` | ep_slot, out_ptr, dst_slot | 0 / `u64::MAX` | Wie `RECV`, schreibt aber `[word, badge]` (2×u64): die Badge der Cap, über die gesendet wurde (0 = unbadged, z. B. Kernel-Meldungen). Damit unterscheidet ein Server seine Clients fälschungssicher. |
+| 40 | `CAP_MOVE` | src_slot, dst_slot | 0 / `u64::MAX` | Verschiebt eine Cap innerhalb der eigenen CSpace (`dst_slot` muss frei sein). |
+| 41 | `CAP_DELETE` | slot | 0 / `u64::MAX` | Entfernt die Cap aus einem eigenen Slot. Nur diese Kopie — andere Kopien bleiben (noch kein Revoke). |
 
-Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–37) prüfen
+Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–38) prüfen
 eine Capability des aufrufenden Prozesses und liefern `u64::MAX` ohne Wirkung,
 wenn sie fehlt — es gibt keine ambiente Hardware-Autorität. Mit `CAP_IDENTIFY` kann
 ein Prozess seine eigenen Capabilities aufzählen (nur die eigenen — keine

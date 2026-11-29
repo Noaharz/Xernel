@@ -1,15 +1,17 @@
 //! `unistd.h` — the POSIX primitives that map onto today's Xernel syscalls.
 //!
-//! File descriptors are not a kernel concept on Xernel. Until a file service
-//! hands out real descriptors, xlibc knows exactly three: 0 (keyboard), 1 and
-//! 2 (serial console). Anything else is `EBADF` — decided here, honestly,
-//! rather than passed to a kernel that would refuse it without a reason.
+//! File descriptors are not a kernel concept on Xernel. 0 (keyboard), 1 and 2
+//! (serial console) are built in; 3 and up are files opened through the file
+//! service (`crate::fs`). Anything else is `EBADF`.
 
 use crate::errno;
 use crate::types::{c_int, c_void, intptr_t, pid_t, size_t, ssize_t};
 
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t {
+    if crate::fs::is_file(fd) {
+        return crate::fs::write(fd, buf, n);
+    }
     if fd != 1 && fd != 2 {
         errno::set(errno::EBADF);
         return -1;
@@ -36,6 +38,9 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssiz
 /// Blocks until at least one key is available (keyboard input only).
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t {
+    if crate::fs::is_file(fd) {
+        return crate::fs::read(fd, buf, n);
+    }
     if fd != 0 {
         errno::set(errno::EBADF);
         return -1;
@@ -91,7 +96,7 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     if (0..=2).contains(&fd) {
         1
     } else {
-        errno::set(errno::EBADF);
+        errno::set(if crate::fs::is_file(fd) { errno::EINVAL } else { errno::EBADF });
         0
     }
 }

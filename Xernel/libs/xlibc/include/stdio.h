@@ -1,6 +1,6 @@
 /* xlibc — stdio.h
  *
- * Three unbuffered streams on fixed descriptors (0 keyboard, 1/2 console).
+ * Unbuffered streams: stdin/stdout/stderr on the console, fopen on files.
  * printf has no floating-point conversions (Xernel user code is soft-float). */
 #ifndef _XLIBC_STDIO_H
 #define _XLIBC_STDIO_H
@@ -39,5 +39,23 @@ int   getchar(void);
 char *fgets(char *restrict s, int n, FILE *restrict f);
 
 void  perror(const char *msg);
+
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
+FILE  *fopen(const char *restrict path, const char *restrict mode);
+int    fclose(FILE *f);
+size_t fread(void *restrict p, size_t size, size_t n, FILE *restrict f);
+int    fseek(FILE *f, long off, int whence);
+long   ftell(FILE *f);
+void   rewind(FILE *f);
+int    feof(FILE *f);
+int    ferror(FILE *f);
+void   clearerr(FILE *f);
+int    fileno(FILE *f);
+int    remove(const char *path);
 
 #endif

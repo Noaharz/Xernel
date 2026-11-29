@@ -1,0 +1,174 @@
+================================================================================
+0.33.0 — DATEIEN: DER ERSTE SERVER ALS EIGENES PROGRAMM
+================================================================================
+
+Zeitraum:      2026-11-29
+Ergebnis:      Ein C-Programm öffnet, schreibt, liest, listet und löscht Dateien
+               und Verzeichnisse mit ganz normalem POSIX — open, pread, pwrite,
+               lseek, stat, opendir/readdir, mkdir, unlink, rmdir, fopen. Die
+               Arbeit macht der VFS-Server, der als EIGENES Boot-Image läuft
+               (servers/vfs, Index 2) — der erste Mikrokernel-Server, der nicht
+               mehr im init-Binary steckt. Er unterscheidet seine Clients über
+               badged Endpoint-Caps, die der Kernel fälschungssicher stempelt.
+               Neu im Kernel: CAP_MINT (38), RECV_BADGED (39), CAP_MOVE (40),
+               CAP_DELETE (41).
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Dateien sind die allgemeinste Schnittstelle, die Programme erwarten:
+Konfiguration, Daten, Berichte, Logs. Ohne sie lässt sich kaum etwas portieren,
+und auch ein Crash-Bericht hat keinen Ort (siehe Grenzen von 0.32).
+
+Ein Datei-Server mit mehreren Clients braucht eine Antwort auf "wer fragt?".
+Bisher war das Nachrichtenwort vollständig vom Sender bestimmt — ein Client
+hätte sich als ein anderer ausgeben und dessen Dateien lesen können. Die
+universelle Lösung ist die von seL4: Badges. Der Halter einer Endpoint-Cap mit
+Badge kann sie nicht ändern; der Kernel stempelt sie auf jede Nachricht. Das
+gleiche Primitiv braucht als Nächstes der Namensdienst.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Kernel: Badges und Cap-Verwaltung (syscall.rs, endpoint.rs, process.rs)
+   - Endpoint-Queue speichert pro Nachricht (Wort, Cap, Badge der Sender-Cap).
+   - CAP_MINT (38): unbadged Endpoint-Cap -> Kopie mit Badge != 0. Eine schon
+     badged Cap lässt sich nicht umstempeln.
+   - RECV_BADGED (39): wie RECV, schreibt [Wort, Badge]. RECV bleibt
+     unverändert (rückwärtskompatibel).
+   - CAP_MOVE (40) / CAP_DELETE (41): ein Server empfängt Caps in einen
+     Scratch-Slot, bevor er weiß, von welchem Client sie kommen, und legt sie
+     dann ab — oder verwirft sie.
+
+2. Protokoll (libs/xstd/src/vfs.rs) — von Server und xlibc geteilt
+   Pro Client: badged Anfrage-Cap, eigene Antwort-Endpoint, geteilte Seite
+   (4 Seiten = 16 KiB). In der Seite: Request-Header (fd, flags, offset, len,
+   path_len), ab 64 der Pfad (max. 1024), ab 2048 die Daten (max. 14336).
+   Anfrage = SEND(op); Antwort = ein i64 (>= 0 Ergebnis, < 0 = -errno).
+   Ops: OPEN CLOSE PREAD PWRITE STAT FSTAT READDIR MKDIR UNLINK TRUNCATE,
+   dazu ATTACH_FRAME/ATTACH_REPLY (Sitzung aufbauen) und SHUTDOWN (nur Badge 1).
+   O_*-Flags und errno-Werte sind die von glibc/x86_64 — und stehen nur dort:
+   xlibc.errno und der Server lesen dieselben Konstanten.
+
+3. Der Server (servers/vfs/src/main.rs)
+   - Eigenes Boot-Image (xtask baut es mit, limine.cfg lädt es als vfs.elf;
+     Sortierung aus 0.29 -> Index 2).
+   - Ramdisk als Baum: Knoten mit Name, Elternteil, Kindern, Daten. "."/".."
+     werden aufgelöst. Ein gelöschter, aber noch offener Knoten lebt weiter,
+     bis der letzte fd zu ist (POSIX-Semantik, im Test geprüft).
+   - Pro Client (Badge 2..15) eine fd-Tabelle (32), Zugriffsmodus wird geprüft
+     (EBADF beim Lesen eines O_WRONLY-fd usw.), Dateien max. 1 MiB.
+   - Rust mit `alloc`: der Heap kommt aus xstd::heap (unten).
+
+4. Ein Heap für alle (libs/xstd/src/heap.rs)
+   Der First-Fit-Allocator aus xlibc (0.30) ist nach xstd gewandert. xlibc's
+   malloc ist nur noch die C-Hülle (errno, Abbruch bei falschem free), und
+   Rust-Programme bekommen `xstd::heap::Heap` als #[global_allocator].
+   Eine Implementierung, nicht zwei.
+
+5. xlibc (libs/xlibc/src/fs.rs, stdio.rs, unistd.rs, Header)
+   - Sitzung über die Umgebung: XERNEL_VFS=<req>,<reply>,<frame> nennt die
+     Cap-Slots. Ohne -> ENOSYS. Kein ambientes Dateisystem.
+   - fds ab 3; der Offset liegt in xlibc (pro Deskriptor), Lese-/Schreib-
+     aufträge werden in Stücke <= 14336 Bytes zerlegt.
+   - open/creat/close/read/write/pread/pwrite/lseek/ftruncate/fsync, stat/
+     lstat/fstat/access/mkdir/unlink/rmdir/remove/getcwd, opendir/readdir/
+     rewinddir/closedir, fopen/fclose/fread/fseek/ftell/rewind/feof/ferror/
+     clearerr/fileno. struct stat und struct dirent im x86_64-glibc-Layout.
+
+6. Wer verbindet Client und Server? (userland/init)
+   Heute der Root, weil er das Untyped-Budget hält: Endpoint anlegen, VFS
+   angehalten spawnen, Endpoint hineingeben, starten; für libctest eine Badge
+   minten, Antwort-Endpoint und Frame anlegen, beides per ATTACH über die
+   badged Cap an den Server schicken, libctest angehalten spawnen, die drei
+   Caps in seine Slots 6/7/8 legen, starten. Am Ende SHUTDOWN über die
+   Admin-Badge — und zwar auch dann, wenn der Test scheiterte, sonst hinge der
+   Boot-Test, statt rot zu werden.
+
+7. Nebenbei korrigiert
+   KERNEL_VERSION stand in 0.32 noch auf "0.31.0" (aufgefallen, weil uname()
+   die alte Phase meldete). Jetzt 0.33.0; AGENTS.md Rezept E sagt nun, dass das
+   zu jeder Phase gehört.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+limine: Loading module `boot:///boot/vfs.elf`...
+[xernel] image 2: vfs.elf (5280720 bytes)
+...
+ VFS-Server (Image 2) starten
+ xlibc-Demo: C-Programm (Image 1) angehalten starten, Datei-Sitzung zum VFS einrichten
+[vfs] bereit: Ramdisk mit /bin /home /tmp /etc
+   [libctest] C-Programm laeuft auf Xernel (pid 5)
+   [libctest] Xernel 0.33.0 x86_64, 2 CPU(s), "QEMU Virtual CPU version 2.5+", Uhr-Aufloesung 17 ns
+   [libctest] 91/91 Pruefungen bestanden
+   libctest (pid 5) beendet, Exit-Code 0 — xlibc-Test BESTANDEN
+[vfs] Shutdown angefordert — Ende
+ VFS-Server beendet, Exit-Code 0
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+Die 30 neuen Datei-Prüfungen: /etc/motd per fopen/fgets, mkdir (+EEXIST),
+open O_CREAT/write/close, stat Datei/Verzeichnis, pwrite/pread an Offset,
+lseek SEEK_END, read am Ende -> 0, fopen "a" + fprintf, 20000 Bytes über
+mehrere Rahmen hin und zurück, ftruncate, opendir/readdir (genau 2 Einträge,
+d_type), ENOENT/EISDIR/ENOTDIR/EEXIST/ENOTEMPTY/EISDIR/EBADF, unlink eines
+offenen Files (fd liest weiter), remove von Datei und Verzeichnis.
+
+Gegenprobe (Server schreibt absichtlich an Offset 0 statt 6, danach zurück):
+   [libctest] FEHLER: pread
+   [libctest] FEHLER: offener fd ueberlebt unlink
+   [libctest] 89/91 Pruefungen bestanden
+   libctest (pid 5) beendet, Exit-Code 2 — xlibc-Test FEHLGESCHLAGEN
+ VFS-Server beendet, Exit-Code 0          <- auch im Fehlerfall sauber gestoppt
+[xernel] boot-test: root exited with Some(1) — FAILED
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Flüchtig: die Ramdisk lebt so lange wie der Server. XernelFS (persistent,
+  auf virtio-blk) liegt weiter in init; es hinter das VFS zu hängen, braucht
+  den Block-Treiber als eigenen Server.
+- Kein Namensdienst: xlibc findet den Server über XERNEL_VFS, und der Root
+  muss jede Sitzung von Hand verdrahten. Stufe 4 (Namensdienst) ersetzt das.
+- Synchron und seriell: ein Client blockiert pro Aufruf; der Server bedient
+  einen Auftrag nach dem anderen. Kein async I/O.
+- Keine Rechte, Nutzer, Zeitstempel, Links, rename, dup, Pipes, kein
+  Arbeitsverzeichnis.
+- Badges sind auf 2..15 begrenzt (MAX_CLIENTS = 16 im Server).
+- Bekannte Kernel-Lücke (älter als diese Phase): CAP_GRANT und SEND KOPIEREN
+  Caps — bei einer Untyped-Cap verdoppelt das das Budget. Der Root grantet
+  deshalb nie Untyped; die saubere Lösung ist ein "Untyped teilen"-Primitiv.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/endpoint.rs        -> Badge pro Nachricht
+Xernel/kernel/src/process.rs         -> current_endpoint() mit Badge
+Xernel/kernel/src/syscall.rs         -> CAP_MINT, RECV_BADGED, CAP_MOVE,
+                                        CAP_DELETE; KERNEL_VERSION 0.33.0
+Xernel/libs/xabi/src/nr.rs           -> Nummern 38–41
+Xernel/libs/xstd/src/heap.rs         -> NEU: der Heap (aus xlibc hierher)
+Xernel/libs/xstd/src/vfs.rs          -> NEU: das Datei-Protokoll, Flags, errno
+Xernel/libs/xstd/src/lib.rs          -> ipc, shm, proc-Wrapper
+Xernel/servers/vfs/                  -> NEU: der Server (Ramdisk)
+Xernel/libs/xlibc/src/fs.rs          -> NEU: Dateien in C
+Xernel/libs/xlibc/src/{malloc,errno,stdio,unistd,lib}.rs -> angepasst
+Xernel/libs/xlibc/include/           -> NEU: fcntl.h, sys/stat.h, dirent.h;
+                                        errno.h, unistd.h, stdio.h, sys/types.h
+Xernel/userland/init/src/main.rs     -> vfs_start(), Sitzung für libctest,
+                                        vfs_stop() (immer)
+Xernel/userland/libctest/main.c      -> test_files() (30 Prüfungen)
+Xernel/xtask/src/main.rs             -> vfs mitbauen, alloc in build-std, ISO
+Xernel/boot/limine.cfg               -> drittes Modul vfs.elf
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md -> nachgezogen

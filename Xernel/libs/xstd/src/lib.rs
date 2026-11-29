@@ -11,8 +11,11 @@
 //! it says *that* the kernel refused, not *why*. When the ABI grows reason
 //! codes, `Error` grows with it.
 
+pub mod heap;
+pub mod vfs;
+
 use xabi::nr;
-use xabi::syscall::raw::syscall3;
+use xabi::syscall::raw::{syscall3, syscall6};
 
 /// The kernel refused a call (`rax == u64::MAX`). No reason is available yet.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -167,5 +170,111 @@ pub mod sysinfo {
         // SAFETY: (ptr, len) describe a live, writable slice.
         let r = unsafe { syscall3(nr::SYSINFO_STR, key, buf.as_mut_ptr() as u64, buf.len() as u64) };
         check(r).map(|n| n as usize)
+    }
+}
+
+/// IPC: endpoints, badges, capability transfer. All slot arguments are CNode
+/// slots of the calling process; `NO_CAP` means "no capability" where optional.
+pub mod ipc {
+    use super::{check, nr, syscall3, Result};
+
+    pub const NO_CAP: u64 = u64::MAX;
+
+    /// Send `word` (+ optionally the cap in `cap_slot`) on the endpoint in `ep`.
+    pub fn send(ep: u64, word: u64, cap_slot: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::SEND, ep, word, cap_slot) }).map(|_| ())
+    }
+
+    /// Block for one message; a granted cap lands in `dst_slot` (or is dropped
+    /// with `NO_CAP`). Returns the word.
+    pub fn recv(ep: u64, dst_slot: u64) -> Result<u64> {
+        let mut w = 0u64;
+        // SAFETY: `w` is a writable u64.
+        check(unsafe { syscall3(nr::RECV, ep, core::ptr::addr_of_mut!(w) as u64, dst_slot) })?;
+        Ok(w)
+    }
+
+    /// Like [`recv`], but also returns the sender's badge: `(word, badge)`.
+    pub fn recv_badged(ep: u64, dst_slot: u64) -> Result<(u64, u64)> {
+        let mut out = [0u64; 2];
+        // SAFETY: `out` is 2 writable u64.
+        check(unsafe { syscall3(nr::RECV_BADGED, ep, out.as_mut_ptr() as u64, dst_slot) })?;
+        Ok((out[0], out[1]))
+    }
+
+    /// Create a new endpoint (costs Untyped); its cap goes to `dst_slot`.
+    pub fn endpoint_new(dst_slot: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::ENDPOINT_NEW, dst_slot, 0, 0) }).map(|_| ())
+    }
+
+    /// Move a cap within my own CSpace (`dst` must be free).
+    pub fn cap_move(src: u64, dst: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::CAP_MOVE, src, dst, 0) }).map(|_| ())
+    }
+
+    /// Drop the cap in `slot` (fails if the slot is empty).
+    pub fn cap_delete(slot: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::CAP_DELETE, slot, 0, 0) }).map(|_| ())
+    }
+
+    /// Copy the unbadged endpoint cap in `src` to `dst` with `badge` (≠ 0).
+    pub fn mint(src: u64, dst: u64, badge: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::CAP_MINT, src, dst, badge) }).map(|_| ())
+    }
+}
+
+/// Memory shared between processes (`Frame` capabilities).
+pub mod shm {
+    use super::{check, nr, syscall3, Result};
+
+    /// Allocate `pages` zeroed pages (costs Untyped), cap into `cap_slot`;
+    /// returns the address where they are mapped in this process.
+    pub fn alloc(pages: u64, cap_slot: u64) -> Result<u64> {
+        let mut va = 0u64;
+        // SAFETY: `va` is a writable u64.
+        check(unsafe { syscall3(nr::FRAME_ALLOC, pages, cap_slot, core::ptr::addr_of_mut!(va) as u64) })?;
+        Ok(va)
+    }
+
+    /// Map the frame named by the cap in `cap_slot`; returns its address.
+    pub fn map(cap_slot: u64) -> Result<u64> {
+        let mut va = 0u64;
+        // SAFETY: `va` is a writable u64.
+        check(unsafe { syscall3(nr::MAP_FRAME, cap_slot, core::ptr::addr_of_mut!(va) as u64, 0) })?;
+        Ok(va)
+    }
+}
+
+/// Other processes, through `Process` capabilities.
+pub mod proc {
+    use super::{check, nr, syscall3, syscall6, Result};
+
+    /// Spawn boot image `image` (optionally `nr::SPAWN_SUSPENDED`) with an
+    /// environment block; the child's `Process` cap goes to `cap_slot`.
+    pub fn spawn_env(image: u64, env: &[u8], cap_slot: u64) -> Result<u64> {
+        // SAFETY: (ptr, len) describe a live slice.
+        check(unsafe { syscall6(nr::SPAWN_ENV, image, env.as_ptr() as u64, env.len() as u64, cap_slot, 0, 0) })
+    }
+
+    /// Put a copy of my cap in `src` into slot `dst` of the process in `proc`.
+    pub fn grant(proc: u64, src: u64, dst: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::CAP_GRANT, proc, src, dst) }).map(|_| ())
+    }
+
+    pub fn resume(proc: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::RESUME, proc, 0, 0) }).map(|_| ())
+    }
+
+    /// Block until the process exits; returns its exit code.
+    pub fn wait(proc: u64) -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::WAIT_PID, proc, 0, 0) })
     }
 }

@@ -80,9 +80,10 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
     libctest/main.c    das erste C-Programm: Boot-Image 1, prüft xlibc
     xsh/           Shell-Skelett
   xtask/src/main.rs    der Build/Run-Treiber (QEMU-Argumente, Disk-Image)
-  servers/  drivers/   14-Zeilen-STUBS (rootserver, vfs, netstack, disp, pm,
-                       virtio) — die geplante Mikrokernel-Zerlegung. Noch LEER;
-                       heute lebt alles in userland/init.
+  servers/vfs/         der Datei-Server (seit 0.33): eigenes Boot-Image 2,
+                       Ramdisk, Protokoll in libs/xstd/src/vfs.rs
+  servers/  drivers/   sonst noch STUBS (rootserver, netstack, disp, pm,
+                       virtio) — die geplante Mikrokernel-Zerlegung.
 docs/
   book/src/        mdBook: status.md (Stand), syscalls.md (die ABI) …
   history/0.X_Name/0.X.Y_Name.txt   das chronologische Protokoll
@@ -176,7 +177,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 37).
+     Nimm die nächste freie Nummer (heute zuletzt 41).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -244,6 +245,8 @@ Ergebnis:   <2–6 Zeilen: was kann das System jetzt, das es vorher nicht konnte
 --- BETEILIGTE DATEIEN ---           (Liste Datei -> Änderung)
 ```
 Danach: neues Kapitel auch in `docs/book/src/status.md` als Phasen-Zeile ergänzen.
+**Und:** `KERNEL_VERSION` in `kernel/src/syscall.rs` auf die neue Phase setzen —
+`SYSINFO_STR(0)` und `uname()` melden sie (in 0.32 vergessen, s. 0.33.0).
 
 ---
 

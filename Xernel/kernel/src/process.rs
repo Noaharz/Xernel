@@ -275,10 +275,15 @@ pub fn current_cap_describe(slot: usize) -> Option<(u8, u64, u64)> {
 /// the endpoint id it names. Backs `SYS_SEND`/`SYS_RECV` — a process can only
 /// reach an endpoint it has a capability for.
 pub fn current_endpoint_id(slot: usize) -> Option<u64> {
+    current_endpoint(slot).map(|(id, _)| id)
+}
+
+/// `(endpoint id, badge)` of the `Endpoint` cap in `slot`.
+pub fn current_endpoint(slot: usize) -> Option<(u64, u64)> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
     let cap = s.procs[s.current].caps.get(slot).ok()?;
-    (cap.cap_type == CapType::Endpoint).then_some(cap.object)
+    (cap.cap_type == CapType::Endpoint).then_some((cap.object, cap.badge))
 }
 
 /// If the current process holds a `Notification` capability in slot `slot`,
@@ -659,7 +664,7 @@ pub fn fault_exit(what: &str, fault: Fault) -> ! {
     // the dead process: the handler needs no prior handle to ask for details.
     if let Some((ep, pid)) = report {
         let word = xabi::nr::fault::TAG | (fault.kind << 40) | (pid & xabi::nr::fault::PID_MASK);
-        if crate::endpoint::send(ep, word, Some(CapEntry::process(pid))) {
+        if crate::endpoint::send(ep, word, Some(CapEntry::process(pid)), 0) {
             wake(BlockReason::Endpoint(ep));
         }
     }
