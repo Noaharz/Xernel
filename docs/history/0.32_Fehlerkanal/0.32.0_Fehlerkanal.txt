@@ -1,0 +1,144 @@
+================================================================================
+0.32.0 — FEHLERKANAL: EIN SUPERVISOR ERFÄHRT, WARUM EIN KIND STARB
+================================================================================
+
+Zeitraum:      2026-11-29
+Ergebnis:      Stürzt ein Prozess ab, kann der Kernel das jetzt einem Handler
+               melden — mit Art, Fehleradresse, Instruktionszeiger und Vektor,
+               nicht nur "Exit-Code 256". Dazu drei Bausteine, die jeder für
+               sich allgemein sind: Endpoints lassen sich zur Laufzeit anlegen
+               (ENDPOINT_NEW, gegen Untyped verrechnet), ein Kind lässt sich
+               angehalten erzeugen und später starten (SPAWN_SUSPENDED +
+               RESUME), und FAULT_SET/FAULT_INFO bilden den eigentlichen Kanal.
+               Damit ist auch der offene Punkt "Spawn ohne Suspend" erledigt.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Seit 0.27 tötet eine CPU-Exception aus Ring 3 nur den Verursacher. Der
+Elternprozess sah danach über WAIT_PID genau eine Zahl: 256. Für einen
+Supervisor (servers/pm soll später Treiber neu starten), für Crash-Berichte
+und für jedes Debugging ist das zu wenig: man will wissen, an welcher Adresse,
+an welcher Instruktion und mit welcher Ausnahme.
+
+Die universelle Form ist die von seL4: ein Fault-Endpoint pro Prozess, den
+jemand mit Autorität über den Prozess setzt. Der Handler muss nicht der
+Elternprozess sein — die Meldung trägt eine Process-Cap, also kann jeder, der
+den Endpoint hält, die Details abholen.
+
+Beim Bauen zeigten sich zwei Lücken darunter:
+- Es gab genau vier Endpoints, fest im Kernel. Ein Prozess konnte keinen
+  eigenen Kanal anlegen; ein Fault-Kanal auf den geteilten Endpoints 0/1 hätte
+  sich mit Service-Verkehr vermischt.
+- Spawn ohne Suspend: das Kind kann abstürzen, bevor der Elternprozess
+  FAULT_SET aufrufen konnte (Xernel preemptet). Die Cap-Grant-Demo aus 0.28
+  umgeht das mit einer Warteschleife im Kind — ein Workaround, kein Primitiv.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Dynamische Endpoints (kernel/src/endpoint.rs)
+   Die feste [Mutex<Endpoint>; 4]-Tabelle wird zu Mutex<Vec<Queue>>: 0..3
+   existieren ab Boot (Slots 3/4 jedes Prozesses zeigen auf 0/1), create()
+   hängt neue an, höchstens 256. ENDPOINT_NEW (34) kostet 256 Bytes Untyped —
+   Kernel-Speicher ist Autorität wie DMA-Speicher. Ein Client ohne Budget wird
+   abgewiesen (im Test sichtbar).
+
+2. Angehaltener Start (process.rs)
+   Neuer Zustand State::Suspended; pick_next() wählt nur Ready, also läuft ein
+   angehaltener Prozess nie. SPAWN/SPAWN_ENV nehmen das Flag in Bit 63 des
+   module-Arguments (xabi::nr::SPAWN_SUSPENDED) — rückwärtskompatibel, kein
+   neuer Spawn-Syscall. RESUME (37) setzt Suspended -> Ready, gated auf die
+   Process-Cap; ein zweites RESUME liefert u64::MAX. GET_STATUS meldet einen
+   angehaltenen Prozess als "running" (er existiert und ist nicht beendet).
+
+3. Der Fault-Kanal
+   - Process bekommt fault_ep: Option<usize> und fault: Option<Fault>.
+   - FAULT_SET (35): proc_slot + ep_slot, beide gated.
+   - idt.rs: jede Exception kennt jetzt ihren Vektor; record() baut
+     Fault { kind, addr, ip, code, vector }. kind ist architekturneutral
+     (xabi::nr::fault: 1 Page-Fault, 2 Schutz, 3 ungültiger Befehl,
+     4 Arithmetik, 5 sonstiges), damit ein Handler nicht x86-Vektoren kennen
+     muss; der Vektor kommt trotzdem mit.
+   - fault_exit(what, fault): Fault im Prozess ablegen, dann AUSSERHALB der
+     Scheduler-Sperre (wake nimmt sie) an fault_ep senden:
+         Wort  = 0xFA17 << 48 | kind << 40 | pid
+         Cap   = Process(pid)
+     und erst danach exit_inner. Der Prozess wartet nicht auf eine Bestätigung —
+     er ist tot; es gibt nichts, was er tun könnte.
+   - FAULT_INFO (36): auf der empfangenen Process-Cap -> 5×u64.
+
+4. Nebenbei (Userland)
+   xlibc sysconf(_SC_PHYS_PAGES = 85, _SC_AVPHYS_PAGES = 86) aus SYSINFO 0/1/2.
+
+5. Beweis-Infrastruktur
+   init::fault_demo() als Root-Selbstprüfung: Endpoint anlegen, Crash-Kind
+   angehalten spawnen, FAULT_SET, RESUME (und ein zweites RESUME muss scheitern),
+   RECV auf dem neuen Endpoint, FAULT_INFO auf der mitgelieferten Cap. Geprüft
+   werden Tag, Art, pid, Adresse (= die absichtlich ungemappte 0x50000000), ip
+   im Programmbereich, Vektor 14, EXIT_FAULT — und dass FAULT_INFO auf einen
+   normal beendeten Prozess u64::MAX liefert. Fehlschlag -> Root-Exit 1.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+[Client] endpoint_new ohne Untyped-Budget: [cap] DENY endpoint_new (no Untyped budget)
+...
+ Fehlerkanal-Demo: Kind angehalten starten, Handler setzen, Absturz melden lassen
+[Crash-Kind] lese absichtlich von 0x50000000 (nicht gemappt) — der Kernel muss NUR mich toeten
+[xernel] user fault: #PF at 0x50000000, code PageFaultErrorCode(USER_MODE)
+   Meldung: Wort 0xfa17010000000003, Art 1, pid 3
+   FAULT_INFO: Adresse 0x50000000, ip 0x0040028f, Vektor 14, Exit-Code 256
+   Fehlerkanal — ok
+...
+   [libctest] 61/61 Pruefungen bestanden
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+Gegenprobe (Kernel meldet absichtlich die falsche Art, danach zurück):
+   Meldung: Wort 0xfa17020000000003, Art 2, pid 3
+   Fehlerkanal — FEHLER
+[xernel] boot-test: root exited with Some(1) — FAILED
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Nur Meldung, keine Reparatur: der Prozess ist schon tot. Ein seL4-artiger
+  Fault-Handler, der die Ursache behebt und den Thread weiterlaufen lässt
+  (z. B. für Demand-Paging), bräuchte "anhalten statt töten" + Register lesen.
+- Der Tote wird weiterhin nicht aufgeräumt (Frames, Adressraum, CSpace) — der
+  Fault-Record bleibt genau deshalb lesbar. Mit dem Aufräumen braucht er eine
+  eigene Lebensdauer.
+- Kein Revoke: ein Endpoint, dessen letzte Cap verschwindet, bleibt belegt.
+  Mit 256 als Obergrenze und Untyped-Kosten ist das begrenzt, nicht gelöst.
+- Eine Fault-Meldung landet in der Queue, auch wenn niemand mehr zuhört; die
+  Queue hat keine Obergrenze pro Endpoint.
+- Ring-0-Faults panicen weiterhin (dort ist nichts Sicheres übrig).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/endpoint.rs        -> dynamische Tabelle, create(), max. 256
+Xernel/kernel/src/process.rs         -> State::Suspended, Fault, fault_ep,
+                                        SPAWN_SUSPENDED in spawn/spawn_env,
+                                        resume(), set_fault_endpoint(), fault_of(),
+                                        fault_exit meldet an den Handler
+Xernel/kernel/src/arch/x86_64/idt.rs -> Vektor je Exception, kind_of(), record()
+Xernel/kernel/src/syscall.rs         -> ENDPOINT_NEW (34), FAULT_SET (35),
+                                        FAULT_INFO (36), RESUME (37), Asserts
+Xernel/libs/xabi/src/nr.rs           -> Nummern, SPAWN_SUSPENDED, mod fault
+Xernel/libs/xlibc/src/time.rs, include/unistd.h -> _SC_PHYS_PAGES/_SC_AVPHYS_PAGES
+Xernel/userland/init/src/main.rs     -> fault_demo() als Root-Selbstprüfung,
+                                        Client-Probe ENDPOINT_NEW ohne Budget
+Xernel/userland/libctest/main.c      -> RAM-Seiten über sysconf
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md -> nachgezogen

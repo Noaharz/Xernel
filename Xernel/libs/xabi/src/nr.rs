@@ -39,6 +39,38 @@ pub const WAIT_PID: u64 = 30;
 pub const CAP_GRANT: u64 = 31;
 pub const CLOCK_NS: u64 = 32;
 pub const SYSINFO_STR: u64 = 33;
+pub const ENDPOINT_NEW: u64 = 34;
+pub const FAULT_SET: u64 = 35;
+pub const FAULT_INFO: u64 = 36;
+pub const RESUME: u64 = 37;
+
+/// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
+/// suspended. It does not run until `RESUME` — so a parent can grant caps and
+/// set a fault handler with no race against the child's first instruction.
+pub const SPAWN_SUSPENDED: u64 = 1 << 63;
+
+/// The fault channel. When a process with a fault endpoint takes a fatal CPU
+/// exception, the kernel kills it and sends ONE message to that endpoint:
+/// word = `TAG | kind << 40 | pid`, carrying a `Process` capability for the
+/// dead process. `FAULT_INFO` on that capability returns the details.
+pub mod fault {
+    /// Upper 16 bits of every fault message word.
+    pub const TAG: u64 = 0xFA17 << 48;
+    pub const TAG_MASK: u64 = 0xFFFF << 48;
+    pub const PID_MASK: u64 = (1 << 40) - 1;
+
+    /// Architecture-neutral fault kinds (`(word >> 40) & 0xFF`, `info[0]`).
+    pub const PAGE_FAULT: u64 = 1;
+    pub const PROTECTION: u64 = 2;
+    pub const INVALID_OPCODE: u64 = 3;
+    pub const ARITHMETIC: u64 = 4;
+    pub const OTHER: u64 = 5;
+
+    /// `FAULT_INFO` writes this many u64:
+    /// `[kind, addr, ip, error_code, arch_vector]` — `addr` is the faulting
+    /// data address for `PAGE_FAULT` (else 0), `ip` the instruction pointer.
+    pub const INFO_WORDS: usize = 5;
+}
 
 /// Keys for `SYSINFO(which)`.
 pub mod info {

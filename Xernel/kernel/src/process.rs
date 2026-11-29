@@ -87,8 +87,21 @@ enum State {
     /// woken — the scheduler never picks it, so it burns no CPU (unlike the old
     /// busy-yield).
     Blocked(BlockReason),
+    /// Created with `SPAWN_SUSPENDED`: exists, holds caps, never scheduled
+    /// until its parent calls `RESUME`.
+    Suspended,
     /// Exited; kept in the table (PIDs are never reused) but never run again.
     Done,
+}
+
+/// What the kernel recorded about a fatal ring-3 exception.
+#[derive(Clone, Copy)]
+pub struct Fault {
+    pub kind: u64,
+    pub addr: u64,
+    pub ip: u64,
+    pub code: u64,
+    pub vector: u64,
 }
 
 struct Process {
@@ -113,6 +126,11 @@ struct Process {
     /// Exit code passed to `exit()` or set by `kill()`. Only meaningful when
     /// `state == Done`. Convention: 0 = normal, 15 = SIGTERM, 9 = SIGKILL.
     exit_code: u64,
+    /// Endpoint the kernel reports a fatal fault of this process to (set by a
+    /// holder of its `Process` cap via `FAULT_SET`).
+    fault_ep: Option<usize>,
+    /// The fatal fault that killed this process, if any (`FAULT_INFO`).
+    fault: Option<Fault>,
 }
 
 struct Scheduler {
@@ -177,6 +195,8 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         envp_len: 0,
         log_buf,
         exit_code: 0,
+        fault_ep: None,
+        fault: None,
     })
 }
 
@@ -417,11 +437,15 @@ pub fn run() -> ! {
 ///
 /// Returns `None` if the image is missing or process creation fails.
 pub fn spawn(module_index: u64, cap_slot: u64) -> Option<u64> {
-    let module = arch::module_by_index(module_index as usize)?;
+    let suspended = module_index & xabi::nr::SPAWN_SUSPENDED != 0;
+    let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     let pid = s.next_pid;
-    let p = create(pid, module)?;
+    let mut p = create(pid, module)?;
+    if suspended {
+        p.state = State::Suspended;
+    }
     install_process_cap(s, pid, cap_slot)?;
     s.procs.push(Box::new(p));
     s.next_pid += 1;
@@ -453,11 +477,15 @@ pub fn spawn_env(module_index: u64, envp_ptr: u64, envp_len: u64, cap_slot: u64)
     if envp_len == 0 || envp_ptr == 0 {
         return spawn(module_index, cap_slot);
     }
-    let module = arch::module_by_index(module_index as usize)?;
+    let suspended = module_index & xabi::nr::SPAWN_SUSPENDED != 0;
+    let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     let pid = s.next_pid;
     let mut p = create(pid, module)?;
+    if suspended {
+        p.state = State::Suspended;
+    }
 
     // The source is a user pointer in the PARENT's (active) address space, so it
     // gets the same treatment as any other: in range AND actually mapped.
@@ -517,7 +545,7 @@ pub fn get_status(target_pid: u64) -> u64 {
     for p in s.procs.iter() {
         if p.pid == target_pid {
             return match p.state {
-                State::Ready | State::Blocked(_) => 0,
+                State::Ready | State::Blocked(_) | State::Suspended => 0,
                 State::Done => 1,
             };
         }
@@ -618,8 +646,61 @@ pub fn exit(code: u64) -> ! {
 /// Only ever called for a fault whose saved `CS` says ring 3 — a ring-0 fault
 /// is a kernel bug and must still panic, because the kernel's own invariants
 /// are already broken at that point.
-pub fn fault_exit(what: &str) -> ! {
+pub fn fault_exit(what: &str, fault: Fault) -> ! {
+    let report = {
+        let mut guard = SCHED.lock();
+        let s = guard.as_mut().expect("no scheduler");
+        let p = &mut s.procs[s.current];
+        p.fault = Some(fault);
+        p.fault_ep.map(|ep| (ep, p.pid))
+    };
+    // Report BEFORE the process is gone from the run queue, outside the
+    // scheduler lock (`wake` takes it). The message carries a `Process` cap for
+    // the dead process: the handler needs no prior handle to ask for details.
+    if let Some((ep, pid)) = report {
+        let word = xabi::nr::fault::TAG | (fault.kind << 40) | (pid & xabi::nr::fault::PID_MASK);
+        if crate::endpoint::send(ep, word, Some(CapEntry::process(pid))) {
+            wake(BlockReason::Endpoint(ep));
+        }
+    }
     exit_inner(EXIT_FAULT, Some(what))
+}
+
+/// Start a process created with `SPAWN_SUSPENDED`. False if it is not
+/// suspended (already running, exited, or unknown).
+pub fn resume(target_pid: u64) -> bool {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    match s.procs.iter_mut().find(|p| p.pid == target_pid) {
+        Some(p) if p.state == State::Suspended => {
+            p.state = State::Ready;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Route fatal faults of `target_pid` to endpoint `ep` (`None` = stop).
+pub fn set_fault_endpoint(target_pid: u64, ep: Option<usize>) -> bool {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    match s.procs.iter_mut().find(|p| p.pid == target_pid) {
+        Some(p) => {
+            p.fault_ep = ep;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The fault that killed `target_pid`, if it died of one.
+pub fn fault_of(target_pid: u64) -> Option<Fault> {
+    let guard = SCHED.lock();
+    guard.as_ref()?.procs.iter().find(|p| p.pid == target_pid)?.fault
 }
 
 fn exit_inner(code: u64, fault: Option<&str>) -> ! {

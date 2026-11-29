@@ -40,6 +40,14 @@ const SYS_KILL: u64 = 29;
 const SYS_WAIT_PID: u64 = 30;
 const SYS_CAP_GRANT: u64 = 31;
 const SYS_CLOCK_NS: u64 = 32;
+const SYS_ENDPOINT_NEW: u64 = 34;
+const SYS_FAULT_SET: u64 = 35;
+const SYS_FAULT_INFO: u64 = 36;
+const SYS_RESUME: u64 = 37;
+/// OR into SPAWN's module index: create the child suspended (xabi::nr).
+const SPAWN_SUSPENDED: u64 = 1 << 63;
+const FAULT_TAG: u64 = 0xFA17 << 48;
+const FAULT_KIND_PAGE: u64 = 1;
 const SYS_SYSINFO: u64 = 5;
 const SYS_GET_TICKS: u64 = 4;
 
@@ -2041,6 +2049,14 @@ fn combined_client() -> ! {
         granted_child();
     }
 
+    // Kernel objects cost Untyped; a client without budget cannot mint them.
+    print("[Client] endpoint_new ohne Untyped-Budget: ");
+    if syscall3(SYS_ENDPOINT_NEW, 20, 0, 0) == u64::MAX {
+        print("VERWEIGERT (korrekt)\n");
+    } else {
+        print("erlaubt (?!)\n");
+    }
+
     // Prove we have no device authority.
     print("[Client] eigene Geraete-Autoritaet? Port 0xc000: ");
     if syscall3(SYS_PORT_IN, 0xc000, 4, 0) == u64::MAX {
@@ -2565,6 +2581,70 @@ fn clock_check() -> bool {
     ok && cpus == 2 // xtask boots QEMU with -smp 2
 }
 
+/// Root's slots for the fault-channel demo.
+const FAULT_EP_SLOT: u64 = PROC_SLOT_BASE + 4;
+const FAULT_CHILD_SLOT: u64 = PROC_SLOT_BASE + 5;
+const FAULT_RECV_SLOT: u64 = PROC_SLOT_BASE + 6;
+
+/// Fault channel: a supervisor learns WHY a child died, not just that it did.
+/// The child is spawned suspended, so the handler is in place before its first
+/// instruction; the kernel's report arrives on a freshly created endpoint and
+/// carries a `Process` cap that FAULT_INFO turns into address, ip and vector.
+fn fault_demo() -> bool {
+    print(" Fehlerkanal-Demo: Kind angehalten starten, Handler setzen, Absturz melden lassen\n");
+    if syscall3(SYS_ENDPOINT_NEW, FAULT_EP_SLOT, 0, 0) != 0 {
+        print("   endpoint_new: FEHLER\n");
+        return false;
+    }
+    let env = b"XERNEL_ROLE=crash\0\0";
+    let pid = spawn_env(SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, FAULT_CHILD_SLOT);
+    if pid == u64::MAX {
+        print("   spawn_env(suspended): FEHLER\n");
+        return false;
+    }
+    let set = syscall3(SYS_FAULT_SET, FAULT_CHILD_SLOT, FAULT_EP_SLOT, 0);
+    let res = syscall3(SYS_RESUME, FAULT_CHILD_SLOT, 0, 0);
+    let res_again = syscall3(SYS_RESUME, FAULT_CHILD_SLOT, 0, 0);
+    let mut word = 0u64;
+    let got = ipc_recv(FAULT_EP_SLOT, &mut word, FAULT_RECV_SLOT);
+    let mut info = [0u64; 5];
+    let inf = syscall3(SYS_FAULT_INFO, FAULT_RECV_SLOT, info.as_mut_ptr() as u64, 0);
+    let ec = wait_pid(FAULT_CHILD_SLOT);
+    print("   Meldung: Wort 0x");
+    print_hex(word, 16);
+    print(", Art ");
+    print_u64((word >> 40) & 0xff);
+    print(", pid ");
+    print_u64(word & ((1 << 40) - 1));
+    print("\n   FAULT_INFO: Adresse 0x");
+    print_hex(info[1], 8);
+    print(", ip 0x");
+    print_hex(info[2], 8);
+    print(", Vektor ");
+    print_u64(info[4]);
+    print(", Exit-Code ");
+    print_u64(ec);
+    print("\n");
+    // A process that exited normally has no fault record.
+    let none = syscall3(SYS_FAULT_INFO, GRANT_PROC_SLOT, info.as_mut_ptr() as u64, 0);
+    let ok = set == 0
+        && res == 0
+        && res_again == u64::MAX
+        && got == 0
+        && word & (0xFFFF << 48) == FAULT_TAG
+        && (word >> 40) & 0xff == FAULT_KIND_PAGE
+        && word & ((1 << 40) - 1) == pid
+        && inf == 0
+        && info[0] == FAULT_KIND_PAGE
+        && info[1] == UNMAPPED_VA
+        && (0x40_0000..0x80_0000).contains(&info[2])
+        && info[4] == 14
+        && ec == EXIT_FAULT
+        && none == u64::MAX;
+    print(if ok { "   Fehlerkanal — ok\n" } else { "   Fehlerkanal — FEHLER\n" });
+    ok
+}
+
 /// Boot-module index of the C test program. The kernel orders modules
 /// `init.elf` first and the rest by file name, so `libctest.elf` is 1.
 const LIBCTEST_IMAGE: u64 = 1;
@@ -2695,6 +2775,9 @@ pub extern "C" fn _start() -> ! {
             }
 
             if !clock_check() {
+                root_status = 1;
+            }
+            if !fault_demo() {
                 root_status = 1;
             }
             if !libc_demo() {

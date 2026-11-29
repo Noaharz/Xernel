@@ -248,6 +248,8 @@ static void test_time_and_sysinfo(void) {
     check(sysconf(_SC_PAGESIZE) == 4096, "sysconf(_SC_PAGESIZE)");
     long cpus = sysconf(_SC_NPROCESSORS_CONF);
     check(cpus >= 1 && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf CPUs");
+    long phys = sysconf(_SC_PHYS_PAGES), avail = sysconf(_SC_AVPHYS_PAGES);
+    check(phys > 1000 && avail > 0 && avail < phys, "sysconf RAM-Seiten");
 
     struct utsname u;
     check(uname(&u) == 0 && strcmp(u.sysname, "Xernel") == 0 && u.release[0] != 0,

@@ -75,6 +75,8 @@ pub unsafe extern "C" fn clock_getres(id: clockid_t, ts: *mut timespec) -> c_int
 pub const _SC_PAGESIZE: c_int = 30;
 pub const _SC_NPROCESSORS_CONF: c_int = 83;
 pub const _SC_NPROCESSORS_ONLN: c_int = 84;
+pub const _SC_PHYS_PAGES: c_int = 85;
+pub const _SC_AVPHYS_PAGES: c_int = 86;
 
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
@@ -83,6 +85,19 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         _SC_NPROCESSORS_CONF => info::CPU_COUNT,
         // Xernel schedules on exactly one CPU today, whatever is present.
         _SC_NPROCESSORS_ONLN => return 1,
+        _SC_PHYS_PAGES | _SC_AVPHYS_PAGES => {
+            let page = xstd::sysinfo::get(info::PAGE_SIZE);
+            let total = xstd::sysinfo::get(info::RAM_TOTAL);
+            let used = xstd::sysinfo::get(info::RAM_USED);
+            return match (page, total, used) {
+                (Ok(p), Ok(t), _) if name == _SC_PHYS_PAGES && p != 0 => (t / p) as c_long,
+                (Ok(p), Ok(t), Ok(u)) if p != 0 => (t.saturating_sub(u) / p) as c_long,
+                _ => {
+                    errno::set(errno::EIO);
+                    -1
+                }
+            };
+        }
         _ => {
             errno::set(errno::EINVAL);
             return -1;

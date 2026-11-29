@@ -74,7 +74,29 @@ fn from_user(frame: &InterruptStackFrame) -> bool {
 /// Report a fatal exception: kill the process if it faulted in ring 3, panic if
 /// the kernel itself faulted. Never returns to the faulting instruction — a
 /// trap that the handler cannot repair would just fire again on `iretq`.
-fn fatal(frame: &InterruptStackFrame, msg: &str, code: Option<u64>) -> ! {
+/// Architecture-neutral fault kind for an x86 exception vector (xabi::nr::fault).
+const fn kind_of(vector: u64) -> u64 {
+    use xabi::nr::fault;
+    match vector {
+        14 => fault::PAGE_FAULT,
+        10..=13 | 17 => fault::PROTECTION,
+        6 => fault::INVALID_OPCODE,
+        0 | 4 | 5 | 16 | 19 => fault::ARITHMETIC,
+        _ => fault::OTHER,
+    }
+}
+
+fn record(frame: &InterruptStackFrame, vector: u64, addr: u64, code: u64) -> crate::process::Fault {
+    crate::process::Fault {
+        kind: kind_of(vector),
+        addr,
+        ip: frame.instruction_pointer.as_u64(),
+        code,
+        vector,
+    }
+}
+
+fn fatal(frame: &InterruptStackFrame, msg: &str, vector: u64, code: Option<u64>) -> ! {
     if from_user(frame) {
         crate::println!(
             "[xernel] user fault: {} (error code {:#x}) at rip={:#x} rsp={:#x}",
@@ -86,7 +108,7 @@ fn fatal(frame: &InterruptStackFrame, msg: &str, code: Option<u64>) -> ! {
         // Leave the GS pair as the syscall path expects before abandoning
         // this process (see `syscall::gs_force_kernel`).
         super::syscall::gs_force_kernel();
-        crate::process::fault_exit(msg);
+        crate::process::fault_exit(msg, record(frame, vector, 0, code.unwrap_or(0)));
     }
     match code {
         Some(code) => panic!("CPU exception: {} (error code {:#x})\n{:#?}", msg, code, frame),
@@ -95,35 +117,35 @@ fn fatal(frame: &InterruptStackFrame, msg: &str, code: Option<u64>) -> ! {
 }
 
 macro_rules! trap {
-    ($name:ident, $msg:literal) => {
+    ($name:ident, $msg:literal, $vec:literal) => {
         extern "x86-interrupt" fn $name(frame: InterruptStackFrame) {
-            fatal(&frame, $msg, None);
+            fatal(&frame, $msg, $vec, None);
         }
     };
 }
 
 macro_rules! trap_err {
-    ($name:ident, $msg:literal) => {
+    ($name:ident, $msg:literal, $vec:literal) => {
         extern "x86-interrupt" fn $name(frame: InterruptStackFrame, code: u64) {
-            fatal(&frame, $msg, Some(code));
+            fatal(&frame, $msg, $vec, Some(code));
         }
     };
 }
 
-trap!(divide_error, "#DE divide error");
-trap!(debug, "#DB debug");
-trap!(nmi, "NMI");
-trap!(overflow, "#OF overflow");
-trap!(bound_range, "#BR bound range exceeded");
-trap!(invalid_opcode, "#UD invalid opcode");
-trap!(device_na, "#NM device not available");
-trap!(x87, "#MF x87 floating point");
-trap!(simd, "#XM SIMD floating point");
-trap_err!(invalid_tss, "#TS invalid TSS");
-trap_err!(segment_not_present, "#NP segment not present");
-trap_err!(stack_segment, "#SS stack-segment fault");
-trap_err!(gpf, "#GP general protection fault");
-trap_err!(alignment, "#AC alignment check");
+trap!(divide_error, "#DE divide error", 0);
+trap!(debug, "#DB debug", 1);
+trap!(nmi, "NMI", 2);
+trap!(overflow, "#OF overflow", 4);
+trap!(bound_range, "#BR bound range exceeded", 5);
+trap!(invalid_opcode, "#UD invalid opcode", 6);
+trap!(device_na, "#NM device not available", 7);
+trap!(x87, "#MF x87 floating point", 16);
+trap!(simd, "#XM SIMD floating point", 19);
+trap_err!(invalid_tss, "#TS invalid TSS", 10);
+trap_err!(segment_not_present, "#NP segment not present", 11);
+trap_err!(stack_segment, "#SS stack-segment fault", 12);
+trap_err!(gpf, "#GP general protection fault", 13);
+trap_err!(alignment, "#AC alignment check", 17);
 
 extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
     // Non-fatal: log and continue. Useful as a sanity check (`int3`).
@@ -143,7 +165,8 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
         // report) and let the process die alone.
         crate::println!("[xernel] user fault: #PF at {addr:#x}, code {code:?}");
         super::syscall::gs_force_kernel();
-        crate::process::fault_exit("#PF page fault");
+        let f = record(&frame, 14, addr, code.bits());
+        crate::process::fault_exit("#PF page fault", f);
     }
     panic!("CPU exception: #PF page fault at {addr:#x}, code {code:?}\n{frame:#?}");
 }

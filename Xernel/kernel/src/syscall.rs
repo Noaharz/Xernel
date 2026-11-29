@@ -172,6 +172,21 @@ pub const SYS_CLOCK_NS: u64 = 32;
 /// full length. `which`: 0 = kernel version ("Xernel 0.31.0 x86_64"),
 /// 1 = CPU name. `u64::MAX` for an unknown key or a bad buffer.
 pub const SYS_SYSINFO_STR: u64 = 33;
+/// `ENDPOINT_NEW(dst_slot) -> 0` — create a fresh IPC endpoint and put an
+/// `Endpoint` cap for it into `dst_slot`. **Gated:** charges `ENDPOINT_COST`
+/// bytes against the caller's `Untyped` budget (kernel memory is authority too).
+pub const SYS_ENDPOINT_NEW: u64 = 34;
+/// `FAULT_SET(proc_slot, ep_slot) -> 0` — route fatal faults of the process
+/// named by the `Process` cap in `proc_slot` to the endpoint in `ep_slot`
+/// (`u64::MAX` = stop reporting). **Gated** on both caps.
+pub const SYS_FAULT_SET: u64 = 35;
+/// `FAULT_INFO(proc_slot, out_ptr) -> 0` — write `[kind, addr, ip, error_code,
+/// vector]` (5×u64) about the fault that killed the process in `proc_slot`.
+/// `u64::MAX` if it did not die of a fault. **Gated** on the `Process` cap.
+pub const SYS_FAULT_INFO: u64 = 36;
+/// `RESUME(proc_slot) -> 0` — start a child created with `SPAWN_SUSPENDED`.
+/// **Gated** on the `Process` cap.
+pub const SYS_RESUME: u64 = 37;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -192,7 +207,9 @@ const _: () = {
     assert!(SYS_GETENVP == nr::GETENVP && SYS_LOG_READ == nr::LOG_READ);
     assert!(SYS_KILL == nr::KILL && SYS_WAIT_PID == nr::WAIT_PID);
     assert!(SYS_CAP_GRANT == nr::CAP_GRANT && SYS_CLOCK_NS == nr::CLOCK_NS);
-    assert!(SYS_SYSINFO_STR == nr::SYSINFO_STR);
+    assert!(SYS_SYSINFO_STR == nr::SYSINFO_STR && SYS_ENDPOINT_NEW == nr::ENDPOINT_NEW);
+    assert!(SYS_FAULT_SET == nr::FAULT_SET && SYS_FAULT_INFO == nr::FAULT_INFO);
+    assert!(SYS_RESUME == nr::RESUME);
 };
 
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
@@ -284,6 +301,13 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
             ns => ns,
         },
         SYS_SYSINFO_STR => sys_sysinfo_str(args[0], args[1], args[2]),
+        SYS_ENDPOINT_NEW => sys_endpoint_new(args[0]),
+        SYS_FAULT_SET => sys_fault_set(args[0], args[1]),
+        SYS_FAULT_INFO => sys_fault_info(args[0], args[1]),
+        SYS_RESUME => match process_target(args[0], "resume") {
+            Some(pid) if crate::process::resume(pid) => 0,
+            _ => u64::MAX,
+        },
         other => {
             println!("[user] syscall: unknown number {other}");
             u64::MAX
@@ -812,6 +836,64 @@ fn sys_wait_pid(proc_slot: u64) -> u64 {
 
 /// Copy the caller's capability in `src_slot` into slot `dst_slot` of the
 /// process named by the `Process` cap in `proc_slot`.
+/// Kernel memory one endpoint costs against `Untyped` (queue head + slack).
+const ENDPOINT_COST: u64 = 256;
+
+fn sys_endpoint_new(dst_slot: u64) -> u64 {
+    if !crate::process::current_charge_untyped(ENDPOINT_COST) {
+        println!("[cap] DENY endpoint_new (no Untyped budget)");
+        return u64::MAX;
+    }
+    let Some(id) = crate::endpoint::create() else {
+        crate::process::current_refund_untyped(ENDPOINT_COST);
+        return u64::MAX;
+    };
+    if crate::process::current_cap_install(dst_slot as usize, crate::cap::CapEntry::endpoint(id as u64)) {
+        0
+    } else {
+        // Slot taken: the endpoint stays allocated but unreachable, like any
+        // object whose last cap is gone (no revocation yet, see status.md).
+        crate::process::current_refund_untyped(ENDPOINT_COST);
+        u64::MAX
+    }
+}
+
+fn sys_fault_set(proc_slot: u64, ep_slot: u64) -> u64 {
+    let Some(pid) = process_target(proc_slot, "fault_set") else {
+        return u64::MAX;
+    };
+    let ep = if ep_slot == u64::MAX {
+        None
+    } else {
+        let Some(id) = crate::process::current_endpoint_id(ep_slot as usize) else {
+            println!("[cap] DENY fault_set (no Endpoint capability in slot {ep_slot})");
+            return u64::MAX;
+        };
+        Some(id as usize)
+    };
+    if crate::process::set_fault_endpoint(pid, ep) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_fault_info(proc_slot: u64, out_ptr: u64) -> u64 {
+    let Some(pid) = process_target(proc_slot, "fault_info") else {
+        return u64::MAX;
+    };
+    let Some(f) = crate::process::fault_of(pid) else {
+        return u64::MAX;
+    };
+    let Some(out) = user_slice_mut(out_ptr, (xabi::nr::fault::INFO_WORDS * 8) as u64) else {
+        return u64::MAX;
+    };
+    for (i, w) in [f.kind, f.addr, f.ip, f.code, f.vector].iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    0
+}
+
 fn sys_cap_grant(proc_slot: u64, src_slot: u64, dst_slot: u64) -> u64 {
     let Some(pid) = process_target(proc_slot, "cap_grant") else {
         return u64::MAX;

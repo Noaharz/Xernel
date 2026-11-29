@@ -39,7 +39,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 33 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 37 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -137,6 +137,12 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   Aufspaltung des kombinierten Service-Hosts (FS+Net) in eigene Server-Crates
   (Ticket #5).
 
+- **Fehlerkanal und angehaltener Start (seit 0.32):** ein Elternprozess
+  erzeugt ein Kind mit `SPAWN_SUSPENDED`, setzt per `FAULT_SET` einen
+  Fault-Endpoint (neu: `ENDPOINT_NEW` legt Endpoints zur Laufzeit an, gegen
+  `Untyped` verrechnet) und startet es mit `RESUME`. Stürzt das Kind ab, kommt
+  eine Meldung samt `Process`-Cap an; `FAULT_INFO` liefert Art, Fehleradresse,
+  ip und Vektor. Der Root prüft das bei jedem Boot.
 - **Kalibrierte Zeit (seit 0.31):** der LAPIC-Timer wird beim Boot gegen den
   PIT gemessen; `CLOCK_NS` liefert monotone Nanosekunden (Auflösung ~17 ns in
   QEMU), `SYSINFO` die Tick-Dauer, die CPU-Anzahl und die Uhr-Auflösung,
@@ -187,6 +193,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.29.0 MultiImage | **Multi-Image-Loader** (Ticket #5): die HAL liefert `module_count()`, `module_by_index()`, `module_name()` mit stabil sortierter Reihenfolge (init.elf ist immer Index 0); `SPAWN` nutzt den `module_index` statt immer init.elf zu laden — Fundament für mehrere Program-Images |
 | 0.30.0 XLibc | **xlibc + erstes C-Programm:** eigene C-Bibliothek (Rust, C-ABI, eigene Header) über `xstd`/`xabi`; Syscall-Nummern zentral in `xabi::nr` (Kernel per const-assert gebunden); ein C-Programm als zweites Boot-Image, per `SPAWN_ENV(1)` gestartet, 52/52 Prüfungen; der Boot-Test wertet jetzt den Exit-Code des Root aus |
 | 0.31.0 Zeit | **Kalibrierte Zeit + Systeminfo:** LAPIC gegen PIT gemessen, `CLOCK_NS` (32) monoton in ns, `SYSINFO_STR` (33) für Version und CPU-Name, `SYSINFO` 3–5 (CPUs, Tick-ns, Auflösung); xlibc `clock_gettime`/`clock_getres`/`sysconf`/`uname` |
+| 0.32.0 Fehlerkanal | **Supervisor erfährt, warum ein Kind starb:** `ENDPOINT_NEW` (34, Untyped-gated), `FAULT_SET` (35), `FAULT_INFO` (36), `RESUME` (37) + `SPAWN_SUSPENDED`; die Fault-Meldung trägt eine `Process`-Cap; Endpoint-Tabelle dynamisch (max. 256); xlibc `sysconf(_SC_PHYS_PAGES/_SC_AVPHYS_PAGES)` |
 
 ## XOS — das erste OS auf Xernel
 
@@ -216,9 +223,6 @@ Aussage in diesem Dokument ausschließlich für x86_64.
   braucht es einen Namens-Lookup (`SYS_IMAGE_NAME`)
 - **Kein argv-Transport** in `SPAWN` (nur Environment) — C-Programme sehen
   `argc == 1`
-- **Spawn ohne Suspend.** Xernel preemptet, also kann ein Kind laufen, bevor der
-  Elternprozess `CAP_GRANT` aufgerufen hat. Heute wartet das Kind in einer
-  Schleife; ein Spawn-suspended/Resume-Paar wäre die saubere Form
 - Aufräumen nach dem Tod eines Prozesses: Frames, Adressraum und Capability-Space
   eines beendeten Prozesses werden nicht freigegeben (gilt für `exit` wie für
   `EXIT_FAULT`), und wer auf sein IPC-Endpoint wartet, erfährt nichts davon
