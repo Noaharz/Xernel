@@ -96,6 +96,27 @@ pub fn timer_ticks() -> u64 {
     0
 }
 
+/// Not implemented on this architecture yet: no calibrated clock.
+pub fn clock_ns() -> u64 {
+    0
+}
+
+pub fn tick_ns() -> u64 {
+    0
+}
+
+pub fn clock_resolution_ns() -> u64 {
+    0
+}
+
+pub fn cpu_count() -> u64 {
+    1
+}
+
+pub fn cpu_name(_out: &mut [u8; 48]) -> usize {
+    0
+}
+
 pub fn init_thread_stack(_stack: &mut [u64], _entry: extern "C" fn() -> !) -> u64 {
     unimplemented!("aarch64 context switching")
 }

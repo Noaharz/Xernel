@@ -26,17 +26,127 @@ const REG_EOI: u64 = 0xb0;
 const REG_SVR: u64 = 0xf0;
 const REG_LVT_TIMER: u64 = 0x320;
 const REG_TIMER_INIT: u64 = 0x380;
+const REG_TIMER_CUR: u64 = 0x390;
 const REG_TIMER_DIV: u64 = 0x3e0;
 
 const LVT_TIMER_PERIODIC: u32 = 1 << 17;
+const LVT_MASKED: u32 = 1 << 16;
+
+/// LAPIC counts per tick. Unchanged from before calibration existed, so the
+/// scheduling quantum stays what every earlier phase was tested with — what is
+/// new is that its length is now *measured* instead of unknown.
+const TIMER_INIT_COUNT: u32 = 1_000_000;
+
+/// The 8254 PIT runs from a fixed 1.193182 MHz crystal on every PC — that is
+/// what makes it a usable reference for the LAPIC, whose bus clock is unknown.
+const PIT_HZ: u64 = 1_193_182;
+/// Calibration window: 10 ms of PIT time.
+const CAL_PIT_COUNTS: u16 = 11_932;
+const CAL_NS: u64 = CAL_PIT_COUNTS as u64 * 1_000_000_000 / PIT_HZ;
 const SVR_ENABLE: u32 = 1 << 8;
 const IA32_APIC_BASE: u32 = 0x1b;
 
 static LAPIC: Once<u64> = Once::new();
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// LAPIC timer counts per second (after the divide-by-16), measured at boot.
+static COUNTS_PER_SEC: AtomicU64 = AtomicU64::new(0);
+/// Last value handed out by [`clock_ns`] — the floor that keeps it monotonic.
+static LAST_NS: AtomicU64 = AtomicU64::new(0);
 
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
+}
+
+fn read_reg(offset: u64) -> u32 {
+    let addr = (LAPIC.get().copied().unwrap_or(LAPIC_VIRT) + offset) as *const u32;
+    // SAFETY: `addr` is inside the mapped LAPIC MMIO page; 32-bit aligned.
+    unsafe { addr.read_volatile() }
+}
+
+/// Length of one timer tick in nanoseconds (0 if calibration failed).
+pub fn tick_ns() -> u64 {
+    let cps = COUNTS_PER_SEC.load(Ordering::Relaxed);
+    if cps == 0 {
+        0
+    } else {
+        u64::from(TIMER_INIT_COUNT) * 1_000_000_000 / cps
+    }
+}
+
+/// Nanoseconds per LAPIC count — the granularity of [`clock_ns`], rounded up.
+pub fn resolution_ns() -> u64 {
+    let cps = COUNTS_PER_SEC.load(Ordering::Relaxed);
+    if cps == 0 {
+        0
+    } else {
+        1_000_000_000_u64.div_ceil(cps)
+    }
+}
+
+/// Monotonic nanoseconds since the timer started.
+///
+/// Whole ticks plus the fraction of the running tick read from the LAPIC's
+/// current-count register, so the resolution is one LAPIC count (tens of ns),
+/// not one tick. Two corner cases are handled:
+/// - a tick interrupt landing between the reads: retry until `TICKS` is stable;
+/// - a tick that already elapsed but is not yet delivered (we run with
+///   interrupts off inside a syscall): the count has reloaded while `TICKS`
+///   lags, which would step time backwards. [`LAST_NS`] is a floor, so the
+///   value never decreases — it stalls for at most one tick instead.
+pub fn clock_ns() -> u64 {
+    let cps = COUNTS_PER_SEC.load(Ordering::Relaxed);
+    if cps == 0 {
+        return 0;
+    }
+    let (t, cur) = loop {
+        let t1 = TICKS.load(Ordering::Acquire);
+        let cur = read_reg(REG_TIMER_CUR);
+        if TICKS.load(Ordering::Acquire) == t1 {
+            break (t1, cur);
+        }
+    };
+    let elapsed = u64::from(TIMER_INIT_COUNT.saturating_sub(cur));
+    let counts = u128::from(t) * u128::from(TIMER_INIT_COUNT) + u128::from(elapsed);
+    let now = (counts * 1_000_000_000 / u128::from(cps)) as u64;
+    let prev = LAST_NS.fetch_max(now, Ordering::AcqRel);
+    now.max(prev)
+}
+
+/// Measure the LAPIC timer against PIT channel 2 (the speaker channel, whose
+/// gate and output are readable on port 0x61 — no PIT interrupt needed).
+/// Returns LAPIC counts per second at the configured divider.
+fn calibrate() -> u64 {
+    // SAFETY: legacy PIT/keyboard-controller ports, present on every PC and on
+    // QEMU's q35; we only touch channel 2 and the speaker gate bits.
+    unsafe {
+        let mut ctrl = Port::<u8>::new(0x61);
+        let mut cmd = Port::<u8>::new(0x43);
+        let mut ch2 = Port::<u8>::new(0x42);
+        // Gate high, speaker off.
+        let v = ctrl.read();
+        ctrl.write((v & !0x02) | 0x01);
+        // Channel 2, lobyte/hibyte, mode 0 (interrupt on terminal count).
+        cmd.write(0xb0);
+        ch2.write((CAL_PIT_COUNTS & 0xff) as u8);
+        ch2.write((CAL_PIT_COUNTS >> 8) as u8);
+        // Restart the count by pulsing the gate, then start the LAPIC.
+        let v = ctrl.read();
+        ctrl.write(v & !0x01);
+        ctrl.write(v | 0x01);
+        write_reg(REG_LVT_TIMER, LVT_MASKED);
+        write_reg(REG_TIMER_INIT, u32::MAX);
+        // OUT2 (bit 5) goes high when the PIT reaches zero.
+        let mut spins: u64 = 0;
+        while ctrl.read() & 0x20 == 0 {
+            spins += 1;
+            if spins > 100_000_000 {
+                return 0; // no PIT: leave the clock uncalibrated, say so
+            }
+        }
+        let used = u64::from(u32::MAX - read_reg(REG_TIMER_CUR));
+        write_reg(REG_TIMER_INIT, 0);
+        used * 1_000_000_000 / CAL_NS
+    }
 }
 
 fn write_reg(offset: u64, value: u32) {
@@ -100,8 +210,19 @@ pub fn init() {
     write_reg(REG_SVR, SVR_ENABLE | u32::from(SPURIOUS_VECTOR));
 
     write_reg(REG_TIMER_DIV, 0x3); // divide by 16
+    let cps = calibrate();
+    COUNTS_PER_SEC.store(cps, Ordering::Relaxed);
+    if cps == 0 {
+        crate::println!("[xernel] timer: PIT-Kalibrierung fehlgeschlagen — CLOCK_NS liefert 0");
+    } else {
+        crate::println!(
+            "[xernel] timer: LAPIC {} kHz (gegen PIT gemessen), Tick = {} us",
+            cps / 1000,
+            u64::from(TIMER_INIT_COUNT) * 1_000_000 / cps
+        );
+    }
     write_reg(REG_LVT_TIMER, u32::from(TIMER_VECTOR) | LVT_TIMER_PERIODIC);
-    write_reg(REG_TIMER_INIT, 1_000_000);
+    write_reg(REG_TIMER_INIT, TIMER_INIT_COUNT);
 }
 
 /// Tick the clock and acknowledge the interrupt.

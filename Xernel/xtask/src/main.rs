@@ -360,7 +360,9 @@ fn run_qemu(
     match arch {
         Arch::X86_64 => {
             let disk = ensure_disk(workspace)?;
-            cmd.args(["-M", "q35", "-m", "512M", "-cdrom"])
+            // Two CPUs: Xernel schedules on one, but must report both
+            // (SYSINFO CPU_COUNT is checked by init's self-test).
+            cmd.args(["-M", "q35", "-m", "512M", "-smp", "2", "-cdrom"])
                 .arg(&iso)
                 .args(["-serial", "stdio", "-no-reboot"])
                 // A virtio-blk disk for the user-space block driver to discover.

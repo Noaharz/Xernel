@@ -1,6 +1,6 @@
 # Status & Entwicklungsstand
 
-Stand: 2026-11-25. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --test`
+Stand: 2026-11-29. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --test`
 → `boot-test PASSED`; seit 0.30 heißt das: alle Prozesse haben geendet **und**
 der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 
@@ -39,7 +39,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 31 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 33 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -137,6 +137,11 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   Aufspaltung des kombinierten Service-Hosts (FS+Net) in eigene Server-Crates
   (Ticket #5).
 
+- **Kalibrierte Zeit (seit 0.31):** der LAPIC-Timer wird beim Boot gegen den
+  PIT gemessen; `CLOCK_NS` liefert monotone Nanosekunden (Auflösung ~17 ns in
+  QEMU), `SYSINFO` die Tick-Dauer, die CPU-Anzahl und die Uhr-Auflösung,
+  `SYSINFO_STR` Kernel-Version und CPU-Namen. Der Root prüft beim Boot, dass
+  die Uhr mit der gemessenen Tick-Rate übereinstimmt. Noch keine Wanduhr (RTC).
 - **C-Programme (xlibc, seit 0.30):** eine eigene C-Bibliothek im User-Space
   (`string.h`, `ctype.h`, `stdlib.h` mit `malloc`, `stdio.h` mit `printf` ohne
   Gleitkomma, `unistd.h`, `errno.h`) auf Xernels eigenen Syscalls. Ein mit clang
@@ -181,6 +186,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.28.0 ProzessCaps | **Prozesse als Capabilities** (Ticket #7): `SPAWN` gibt eine `Process`-Cap zurück, `KILL`/`WAIT_PID`/`GET_STATUS`/`LOG_READ` sind darauf gegated statt auf eine PID; neu `CAP_GRANT` (31) — ein Elternprozess legt einem Kind Autorität in die CSpace, bevor es läuft |
 | 0.29.0 MultiImage | **Multi-Image-Loader** (Ticket #5): die HAL liefert `module_count()`, `module_by_index()`, `module_name()` mit stabil sortierter Reihenfolge (init.elf ist immer Index 0); `SPAWN` nutzt den `module_index` statt immer init.elf zu laden — Fundament für mehrere Program-Images |
 | 0.30.0 XLibc | **xlibc + erstes C-Programm:** eigene C-Bibliothek (Rust, C-ABI, eigene Header) über `xstd`/`xabi`; Syscall-Nummern zentral in `xabi::nr` (Kernel per const-assert gebunden); ein C-Programm als zweites Boot-Image, per `SPAWN_ENV(1)` gestartet, 52/52 Prüfungen; der Boot-Test wertet jetzt den Exit-Code des Root aus |
+| 0.31.0 Zeit | **Kalibrierte Zeit + Systeminfo:** LAPIC gegen PIT gemessen, `CLOCK_NS` (32) monoton in ns, `SYSINFO_STR` (33) für Version und CPU-Name, `SYSINFO` 3–5 (CPUs, Tick-ns, Auflösung); xlibc `clock_gettime`/`clock_getres`/`sysconf`/`uname` |
 
 ## XOS — das erste OS auf Xernel
 
@@ -205,7 +211,6 @@ Aussage in diesem Dokument ausschließlich für x86_64.
   per Cap — Port-I/O, `IOMAP` und `DMA_ALLOC` sind gated, Grant zwischen
   Prozessen läuft seit 0.17
 - XMM-Save im Context-Switch (Adressraum-Trennung selbst läuft seit 0.11)
-- Timer-Frequenz in Hz (LAPIC kalibrieren)
 - **Image-Auswahl per Index.** Es gibt jetzt zwei Images (`init.elf`,
   `libctest.elf`), aber der Root kodiert den Index hart. Ab dem dritten Image
   braucht es einen Namens-Lookup (`SYS_IMAGE_NAME`)

@@ -33,6 +33,8 @@ pub mod malloc;
 pub mod stdio;
 pub mod stdlib;
 pub mod string;
+#[allow(non_camel_case_types)] // C names
+pub mod time;
 #[allow(non_camel_case_types)] // C spells them this way; the names are the ABI
 pub mod types;
 pub mod unistd;

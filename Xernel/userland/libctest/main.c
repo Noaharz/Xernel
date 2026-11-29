@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -216,6 +218,44 @@ static void test_env_and_io(int argc, char **argv, char **envp) {
     check(getpid() > 0, "getpid");
 }
 
+static uint64_t ns_of(const struct timespec *t) {
+    return (uint64_t)t->tv_sec * 1000000000u + (uint64_t)t->tv_nsec;
+}
+
+static void test_time_and_sysinfo(void) {
+    struct timespec a, b, res;
+    check(clock_gettime(CLOCK_MONOTONIC, &a) == 0, "clock_gettime(MONOTONIC)");
+    check(clock_getres(CLOCK_MONOTONIC, &res) == 0 && ns_of(&res) > 0 &&
+              ns_of(&res) < 1000000,
+          "clock_getres: 0 < Aufloesung < 1 ms");
+
+    /* Time must advance and never step back: spin until 2 ms have passed. */
+    int monotone = 1;
+    uint64_t prev = ns_of(&a), now = prev;
+    for (long i = 0; i < 200000000L && now - ns_of(&a) < 2000000u; i++) {
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        now = ns_of(&b);
+        if (now < prev) monotone = 0;
+        prev = now;
+    }
+    check(monotone, "CLOCK_MONOTONIC laeuft nie rueckwaerts");
+    check(now - ns_of(&a) >= 2000000u, "CLOCK_MONOTONIC schreitet voran (2 ms)");
+
+    errno = 0;
+    check(clock_gettime(CLOCK_REALTIME, &a) == -1 && errno == EINVAL,
+          "CLOCK_REALTIME -> EINVAL (keine Wanduhr)");
+
+    check(sysconf(_SC_PAGESIZE) == 4096, "sysconf(_SC_PAGESIZE)");
+    long cpus = sysconf(_SC_NPROCESSORS_CONF);
+    check(cpus >= 1 && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf CPUs");
+
+    struct utsname u;
+    check(uname(&u) == 0 && strcmp(u.sysname, "Xernel") == 0 && u.release[0] != 0,
+          "uname");
+    printf("   [libctest] %s %s %s, %ld CPU(s), \"%s\", Uhr-Aufloesung %ld ns\n",
+           u.sysname, u.release, u.machine, cpus, u.version, (long)ns_of(&res));
+}
+
 /* atexit handlers run last-registered-first. The second one sets a flag the
  * first one checks; a wrong order turns into exit status 99. */
 static int second_ran;
@@ -235,6 +275,7 @@ int main(int argc, char **argv, char **envp) {
     test_strtol();
     test_malloc();
     test_env_and_io(argc, argv, envp);
+    test_time_and_sysinfo();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

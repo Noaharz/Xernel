@@ -1,0 +1,145 @@
+================================================================================
+0.31.0 — KALIBRIERTE ZEIT: EIN TICK HAT JETZT EINE DAUER
+================================================================================
+
+Zeitraum:      2026-11-29
+Ergebnis:      Xernel weiß, wie spät es ist — relativ zum Boot. Der LAPIC-Timer
+               wird beim Start gegen den PIT gemessen; der neue Syscall CLOCK_NS
+               (32) liefert monotone Nanosekunden mit ~17 ns Auflösung (QEMU).
+               SYSINFO kennt die Tick-Dauer, die CPU-Anzahl und die Uhr-
+               Auflösung; SYSINFO_STR (33) liefert Kernel-Version und CPU-Namen.
+               xlibc bekommt clock_gettime, clock_getres, sysconf und uname.
+               Der Root prüft bei jedem Boot, dass die Uhr mit der gemessenen
+               Tick-Rate übereinstimmt — ein falscher Faktor macht den Test rot.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Bis jetzt zählte GET_TICKS Ticks ohne bekannte Dauer: der LAPIC-Timer läuft mit
+Teiler 16 gegen einen Bus-Takt, den niemand gemessen hatte. Ein Programm konnte
+"später" von "früher" unterscheiden, aber nicht "wie viel später". Ohne das gibt
+es keine Zeitlimits, kein Sleep, keine Messung, kein Timeout auf ein WAIT, keine
+fairen Zeitscheiben. Jedes spätere Primitiv mit Zeitlimit (Warten mit Timeout,
+Threads, Netz-Retransmit) steht auf genau dieser Zahl. Deshalb kommt die Uhr vor
+allem anderen. Seit 0.3 stand "Timer-Frequenz in Hz (LAPIC kalibrieren)" unter
+"Noch offen".
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Kalibrierung (kernel/src/arch/x86_64/apic.rs, calibrate())
+   Der 8254-PIT läuft auf jedem PC mit festen 1,193182 MHz. Kanal 2 (der
+   Lautsprecher-Kanal) hat Gate und Ausgang auf Port 0x61, braucht also keinen
+   Interrupt: Gate an, Modus 0 mit 11932 Zählschritten (= 10 ms) laden, LAPIC
+   maskiert im One-Shot-Modus mit 0xFFFFFFFF starten, warten bis OUT2 (Bit 5)
+   hochgeht, LAPIC-Restzähler lesen. Daraus: LAPIC-Zählschritte pro Sekunde.
+   Gibt es keinen PIT (Schleife läuft leer), bleibt die Uhr unkalibriert und
+   sagt das (CLOCK_NS = u64::MAX) — statt eine Zahl zu erfinden.
+
+   Der Tick selbst bleibt bei 1_000_000 Zählschritten. Das Scheduling-Quantum
+   ist damit genau das, womit jede bisherige Phase getestet wurde; neu ist nur,
+   dass seine Länge gemessen ist (QEMU: 16,04 ms).
+
+2. clock_ns()
+   ganze Ticks × 1_000_000 + (1_000_000 − LAPIC-Restzähler), in ns umgerechnet.
+   Die Auflösung ist damit ein Zählschritt, nicht ein Tick. Zwei Fallen:
+   - Tick-Interrupt zwischen den beiden Lesevorgängen -> wiederholen, bis TICKS
+     stabil ist.
+   - Tick abgelaufen, aber noch nicht zugestellt (im Syscall laufen wir mit
+     IF=0): der Zähler ist schon neu geladen, TICKS hängt nach -> die Zeit würde
+     einen Tick zurückspringen. LAST_NS ist eine Untergrenze (fetch_max): die
+     Uhr steht dann höchstens einen Tick still, läuft aber nie rückwärts.
+
+3. CPUs und Name
+   Ein Limine-MpRequest liefert die Anzahl der CPUs. Xernel plant weiterhin nur
+   auf der ersten; Limine parkt die anderen. Der CPU-Name kommt aus CPUID
+   0x8000_0002..4.
+
+4. ABI
+   CLOCK_NS (32)                 -> ns / u64::MAX
+   SYSINFO_STR (33) which,buf,len -> volle Länge; 0 = Version, 1 = CPU-Name
+   SYSINFO 3 = CPUs vorhanden, 4 = Tick-Dauer ns, 5 = Uhr-Auflösung ns
+   Alle Nummern und Schlüssel stehen in xabi::nr (info, info_str); der
+   const-Assert im Kernel deckt 32/33 mit ab. Die Version ist die Phasennummer
+   (0.31.0), nicht die Release-Nummer.
+
+5. Userland
+   xstd::time::monotonic_ns/resolution_ns, xstd::sysinfo::get/get_str.
+   xlibc: time.h (clock_gettime/clock_getres für CLOCK_MONOTONIC und
+   CLOCK_BOOTTIME — identisch, Xernel kennt keinen Ruhezustand; CLOCK_REALTIME
+   -> EINVAL), sysconf (_SC_PAGESIZE, _SC_NPROCESSORS_CONF = vorhanden,
+   _SC_NPROCESSORS_ONLN = 1, weil Xernel auf einer CPU läuft), sys/utsname.h.
+
+6. Beweis-Infrastruktur
+   - init::clock_check(): an einer Tick-Flanke ausrichten, 20 Ticks warten,
+     CLOCK_NS-Differenz muss ticks × TICK_NS ± einen Tick sein; CPUs muss 2
+     sein. Sonst Root-Exit 1 -> Boot-Test rot (Mechanismus aus 0.30).
+   - xtask startet QEMU mit -smp 2, damit die CPU-Zahl etwas beweist.
+   - libctest: 8 neue Prüfungen (Monotonie über 2 ms Spin, Fortschritt,
+     Auflösung zwischen 0 und 1 ms, REALTIME -> EINVAL, sysconf, uname).
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+[xernel] timer: LAPIC 62355 kHz (gegen PIT gemessen), Tick = 16037 us
+...
+ Uhr-Check: Tick = 16037 us, CPUs vorhanden: 2
+   20 Ticks: CLOCK_NS +319138 us, erwartet ~320742 us — ok
+   [libctest] Xernel 0.31.0 x86_64, 2 CPU(s), "QEMU Virtual CPU version 2.5+", Uhr-Aufloesung 17 ns
+   [libctest] 60/60 Pruefungen bestanden
+   libctest (pid 3) beendet, Exit-Code 0 — xlibc-Test BESTANDEN
+...
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+Gegenprobe (clock_ns absichtlich mit Faktor 2 verfälscht, danach zurück):
+   20 Ticks: CLOCK_NS +643167 us, erwartet ~320903 us — FEHLER
+[xernel] boot-test: root exited with Some(1) — FAILED
+Error: boot-test FAILED (qemu exit code Some(35))
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Der Abgleich im Root prüft, dass Uhr und Tick-Rate zusammenpassen. Ob die
+  Kalibrierung selbst gegen die echte Zeit stimmt, hängt am PIT; in QEMU (TCG)
+  ist auch der PIT emulierte Zeit. Auf echter Hardware ist der PIT genau, aber
+  eine 10-ms-Messung hat ~0,1 % Fehler.
+- Keine Wanduhr: ohne RTC-/CMOS-Treiber gibt es kein Datum (CLOCK_REALTIME).
+- Kein Sleep/Timeout-Syscall. CLOCK_NS ist die Voraussetzung dafür; das Warten
+  mit Zeitlimit kommt zusammen mit dem futex-artigen WAIT_ON/WAKE.
+- Kein TSC: die TSC wäre feiner, ist aber nur mit "invariant TSC" verlässlich,
+  das QEMU TCG nicht meldet. Die LAPIC-Lösung läuft überall.
+- Eine CPU. CPU_COUNT meldet, was da ist; der Scheduler nutzt weiter nur eine.
+  Mit mehreren CPUs müsste clock_ns pro CPU oder über eine globale Quelle laufen.
+- aarch64/riscv64: CLOCK_NS liefert dort u64::MAX (Stubs). Auf aarch64 wäre die
+  Quelle CNTPCT_EL0/CNTFRQ_EL0 — Teil der Portierung.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/arch/x86_64/apic.rs   -> calibrate(), clock_ns(), tick_ns(),
+                                           resolution_ns(), Boot-Ausgabe
+Xernel/kernel/src/arch/x86_64/mod.rs    -> MpRequest, cpu_count(), cpu_name(),
+                                           HAL-Wrapper clock_*
+Xernel/kernel/src/arch/{aarch64,riscv64}/mod.rs -> ehrliche Stubs
+Xernel/kernel/src/arch/mod.rs           -> HAL-Exporte
+Xernel/kernel/src/syscall.rs            -> SYS_CLOCK_NS (32), SYS_SYSINFO_STR (33),
+                                           SYSINFO 3–5, KERNEL_VERSION, Asserts
+Xernel/libs/xabi/src/nr.rs              -> CLOCK_NS, SYSINFO_STR, info, info_str
+Xernel/libs/xstd/src/lib.rs             -> time, sysinfo
+Xernel/libs/xlibc/src/time.rs           -> NEU: clock_gettime/getres, sysconf, uname
+Xernel/libs/xlibc/include/time.h, sys/utsname.h -> NEU; unistd.h: sysconf
+Xernel/userland/init/src/main.rs        -> clock_check() als Root-Selbstprüfung
+Xernel/userland/libctest/main.c         -> test_time_and_sysinfo()
+Xernel/xtask/src/main.rs                -> QEMU -smp 2
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md -> nachgezogen

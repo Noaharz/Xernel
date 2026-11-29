@@ -25,7 +25,7 @@ diese Schnittstelle — der Kernel wird **nie** von Hand verändert.
 | 2 | `EXIT` | code | — | Beendet das Programm. |
 | 3 | `DEBUG` | value | 0 | Druckt `value` als Hex (Register-Debugging). |
 | 4 | `GET_TICKS` | — | ticks | Timer-Ticks seit Boot (grobe Uptime). |
-| 5 | `SYSINFO` | which | wert / `u64::MAX` | which: 0 = RAM gesamt, 1 = RAM benutzt, 2 = Frame-Größe (jeweils Bytes). |
+| 5 | `SYSINFO` | which | wert / `u64::MAX` | which: 0 = RAM gesamt, 1 = RAM benutzt, 2 = Seitengröße (jeweils Bytes), 3 = CPUs vorhanden (Xernel läuft heute auf einer), 4 = Dauer eines `GET_TICKS`-Ticks in ns, 5 = Auflösung von `CLOCK_NS` in ns. Konstanten: `xabi::nr::info`. |
 | 6 | `READ` | fd, ptr, len | #bytes / `u64::MAX` | Liest Tastatur in den Puffer, **blockiert** bis ≥ 1 Byte da ist. |
 | 7 | `READ_NB` | fd, ptr, len | #bytes (0 = leer) | Wie `READ`, aber **nie blockierend** (für Idle-/Animations-Loops). |
 | 8 | `SBRK` | delta (i64) | alter Break / `u64::MAX` | Verschiebt den Heap-Break (Unix-`sbrk`); `delta = 0` fragt ab. |
@@ -52,6 +52,8 @@ diese Schnittstelle — der Kernel wird **nie** von Hand verändert.
 | 29 | `KILL` | proc_slot, signal | 0 / `u64::MAX` | Sendet ein Signal an den Prozess, den die `Process`-Cap in `proc_slot` benennt: `15` = SIGTERM, `9` = SIGKILL. Markiert ihn als beendet mit dem entsprechenden Exit-Code. **Gated.** PID 0 (Root) kann nicht getötet werden. |
 | 30 | `WAIT_PID` | proc_slot | exit_code / `u64::MAX` | Blockiert (mit Yield-Schleife) bis der Prozess beendet ist, den die `Process`-Cap in `proc_slot` benennt, und gibt seinen Exit-Code zurück (`256` = vom Kernel nach CPU-Exception getötet). **Gated.** |
 | 31 | `CAP_GRANT` | proc_slot, src_slot, dst_slot | 0 / `u64::MAX` | Kopiert die eigene Capability aus `src_slot` in Slot `dst_slot` der CSpace des Prozesses, den die `Process`-Cap in `proc_slot` benennt. **Gated.** Die Delegation, die *kein* Handshake mit dem Kind braucht: ein frisch gespawntes Programm bekommt damit genau die Autorität, die es braucht — vorher hat es nur das geteilte Endpoint-Paar aus `seed_caps`. |
+| 32 | `CLOCK_NS` | — | ns / `u64::MAX` | Monotone Nanosekunden seit Timer-Start beim Boot. Der LAPIC-Timer wird beim Boot gegen den PIT (1,193182 MHz) gemessen; Auflösung = ein LAPIC-Zählschritt (`SYSINFO(5)`). Nimmt nie ab. Läuft durchgehend (Xernel kennt keinen Ruhezustand). `u64::MAX`, wenn die Kalibrierung fehlschlug. |
+| 33 | `SYSINFO_STR` | which, buf, len | volle Länge / `u64::MAX` | Kopiert einen Text nach `buf` (auf `len` gekürzt, **ohne** NUL) und gibt die volle Länge zurück. which: 0 = Kernel-Version (`"Xernel 0.31.0 x86_64"`, Phase aus `docs/history/`), 1 = CPU-Name (CPUID). Konstanten: `xabi::nr::info_str`. |
 
 Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31) prüfen
 eine Capability des aufrufenden Prozesses und liefern `u64::MAX` ohne Wirkung,
@@ -166,7 +168,7 @@ lazy gemappt (nur Angefasstes kostet RAM).
   Signal (SIGTERM/SIGKILL); `WAIT_PID` blockiert bis ein Kind beendet ist und
   liefert den Exit-Code.
 - Noch **nicht** verfügbar: Dateisystem-*Syscalls* (XernelFS ist eine Ring-3-
-  Bibliothek über die Block-Primitive), Timer-Frequenz in Hz.
+  Bibliothek über die Block-Primitive), eine Wanduhr (nur monotone Zeit).
 
 ## Speicher-Layout (User-Sicht)
 

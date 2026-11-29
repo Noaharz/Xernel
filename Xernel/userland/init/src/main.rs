@@ -39,6 +39,9 @@ const SYS_LOG_READ: u64 = 28;
 const SYS_KILL: u64 = 29;
 const SYS_WAIT_PID: u64 = 30;
 const SYS_CAP_GRANT: u64 = 31;
+const SYS_CLOCK_NS: u64 = 32;
+const SYS_SYSINFO: u64 = 5;
+const SYS_GET_TICKS: u64 = 4;
 
 /// Endpoint capability slots (seeded by the kernel): `EP_SLOT` carries requests
 /// from a client to the file-service, `REPLY_EP_SLOT` carries replies back.
@@ -2523,6 +2526,45 @@ fn fb_demo() {
     print(" ok\n");
 }
 
+/// Cross-check the calibrated clock against the tick counter: over a span of
+/// whole ticks, CLOCK_NS must advance by about ticks × TICK_NS. A clock that is
+/// merely monotonic but runs at the wrong rate would pass every C-side check;
+/// this one would catch it. Returns whether the clock is trustworthy.
+fn clock_check() -> bool {
+    let tick_ns = syscall3(SYS_SYSINFO, 4, 0, 0);
+    let cpus = syscall3(SYS_SYSINFO, 3, 0, 0);
+    print(" Uhr-Check: Tick = ");
+    print_u64(tick_ns / 1000);
+    print(" us, CPUs vorhanden: ");
+    print_u64(cpus);
+    print("\n");
+    if tick_ns == u64::MAX || tick_ns == 0 {
+        print("   Uhr nicht kalibriert — FEHLER\n");
+        return false;
+    }
+    // Align to a tick edge, then measure 20 ticks.
+    let t0 = syscall3(SYS_GET_TICKS, 0, 0, 0);
+    while syscall3(SYS_GET_TICKS, 0, 0, 0) == t0 {}
+    let start_t = syscall3(SYS_GET_TICKS, 0, 0, 0);
+    let start_ns = syscall3(SYS_CLOCK_NS, 0, 0, 0);
+    while syscall3(SYS_GET_TICKS, 0, 0, 0) < start_t + 20 {}
+    let end_ns = syscall3(SYS_CLOCK_NS, 0, 0, 0);
+    let end_t = syscall3(SYS_GET_TICKS, 0, 0, 0);
+    let expect = (end_t - start_t) * tick_ns;
+    let got = end_ns - start_ns;
+    print("   ");
+    print_u64(end_t - start_t);
+    print(" Ticks: CLOCK_NS +");
+    print_u64(got / 1000);
+    print(" us, erwartet ~");
+    print_u64(expect / 1000);
+    print(" us");
+    // Allow one tick of slack on either side (the edges are polled).
+    let ok = got + tick_ns >= expect && got <= expect + tick_ns;
+    print(if ok { " — ok\n" } else { " — FEHLER\n" });
+    ok && cpus == 2 // xtask boots QEMU with -smp 2
+}
+
 /// Boot-module index of the C test program. The kernel orders modules
 /// `init.elf` first and the rest by file name, so `libctest.elf` is 1.
 const LIBCTEST_IMAGE: u64 = 1;
@@ -2652,6 +2694,9 @@ pub extern "C" fn _start() -> ! {
                 print("   frame_alloc fuer Grant-Test: FEHLER\n");
             }
 
+            if !clock_check() {
+                root_status = 1;
+            }
             if !libc_demo() {
                 root_status = 1;
             }

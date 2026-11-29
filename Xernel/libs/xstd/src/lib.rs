@@ -134,3 +134,38 @@ pub mod env {
         })
     }
 }
+
+/// Time.
+pub mod time {
+    use super::{check, nr, syscall3, Result};
+
+    /// Monotonic nanoseconds since boot (calibrated; never decreases).
+    pub fn monotonic_ns() -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::CLOCK_NS, 0, 0, 0) })
+    }
+
+    /// Granularity of [`monotonic_ns`] in nanoseconds.
+    pub fn resolution_ns() -> Result<u64> {
+        super::sysinfo::get(nr::info::CLOCK_RES_NS)
+    }
+}
+
+/// Facts about the machine and the kernel.
+pub mod sysinfo {
+    use super::{check, nr, syscall3, Result};
+
+    /// Numeric fact; keys in `xabi::nr::info`.
+    pub fn get(key: u64) -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::SYSINFO, key, 0, 0) })
+    }
+
+    /// Text fact (keys in `xabi::nr::info_str`) copied into `buf`; returns the
+    /// full length, which may exceed `buf.len()` (then the copy is truncated).
+    pub fn get_str(key: u64, buf: &mut [u8]) -> Result<usize> {
+        // SAFETY: (ptr, len) describe a live, writable slice.
+        let r = unsafe { syscall3(nr::SYSINFO_STR, key, buf.as_mut_ptr() as u64, buf.len() as u64) };
+        check(r).map(|n| n as usize)
+    }
+}

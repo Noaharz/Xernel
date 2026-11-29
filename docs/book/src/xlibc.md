@@ -8,7 +8,7 @@ steht auf Xernels **eigenen** Syscalls — keine Linux-Emulation, kein glibc-Erb
 C-Programm -> xlibc (C-ABI, errno) -> xstd (native Rust-API) -> xabi (Syscall-Nummern, `syscall`) -> Kernel
 ```
 
-Stand 0.30.0: ein Fundament, keine vollständige libc. Verifiziert durch
+Stand 0.31.0: ein Fundament, keine vollständige libc. Verifiziert durch
 `userland/libctest` (52 Prüfungen, läuft bei jedem `cargo xtask run --test`).
 
 ## Was es gibt
@@ -19,8 +19,10 @@ Stand 0.30.0: ein Fundament, keine vollständige libc. Verifiziert durch
 | `ctype.h` | `is{alpha,digit,alnum,xdigit,upper,lower,space,punct,graph,print,cntrl}`, `to{upper,lower}` („C"-Locale) |
 | `stdlib.h` | `malloc`, `calloc`, `realloc`, `free`, `exit`, `_Exit`, `abort`, `atexit`, `getenv`, `atoi`, `atol`, `strto{l,ll,ul,ull}`, `abs`, `labs`, `llabs`, `qsort`, `bsearch` |
 | `stdio.h` | `stdin`/`stdout`/`stderr`; `printf`, `fprintf`, `snprintf`, `sprintf` + `v`-Varianten; `fputc`, `putc`, `putchar`, `fputs`, `puts`, `fwrite`, `fflush`, `fgetc`, `getc`, `getchar`, `fgets`, `perror` |
-| `unistd.h` | `read`, `write`, `_exit`, `getpid`, `sbrk`, `isatty`, `environ` |
+| `unistd.h` | `read`, `write`, `_exit`, `getpid`, `sbrk`, `isatty`, `sysconf` (`_SC_PAGESIZE`, `_SC_NPROCESSORS_CONF`/`_ONLN`), `environ` |
 | `sched.h` | `sched_yield` |
+| `time.h` | `clock_gettime`, `clock_getres` für `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`; `CLOCK_REALTIME` → `EINVAL` (keine Wanduhr) |
+| `sys/utsname.h` | `uname` (`sysname` "Xernel", `release` = Phase, `version` = CPU-Name, `machine`) |
 | `errno.h` | `errno`, `EPERM ENOENT EIO EBADF ENOMEM EFAULT EINVAL ERANGE ENOSYS` |
 
 `stddef.h`, `stdint.h`, `stdarg.h`, `stdbool.h`, `limits.h` liefert clang selbst.
@@ -71,7 +73,7 @@ per `SPAWN`/`SPAWN_ENV` mit diesem Index.
 
 ## Was fehlt (ehrlich)
 
-Gleitkomma, `scanf`, `fopen` und Dateien, `time.h`, `signal.h`,
+Gleitkomma, `scanf`, `fopen` und Dateien, Wanduhr und `nanosleep`, `signal.h`,
 `setjmp`/`longjmp`, `math.h`, Locale/`wchar`, Threads. Die nächsten Hebel sind
 ein Datei-Server mit fd-Protokoll (dann `open`/`read`/`close` auf XernelFS) und
 ein argv-Transport in `SPAWN`.

@@ -17,7 +17,7 @@ mod pci;
 mod syscall;
 mod vspace;
 
-use limine::request::{HhdmRequest, MemmapRequest, ModulesRequest};
+use limine::request::{HhdmRequest, MemmapRequest, ModulesRequest, MpRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 #[used]
@@ -43,6 +43,12 @@ static MEMMAP: MemmapRequest = MemmapRequest::new();
 #[used]
 #[link_section = ".requests"]
 static MODULES: ModulesRequest = ModulesRequest::new();
+
+/// Asked only to learn how many CPUs exist. Xernel schedules on the bootstrap
+/// CPU alone today; Limine parks the others until someone hands them an entry.
+#[used]
+#[link_section = ".requests"]
+static MP: MpRequest = MpRequest::new(0);
 
 #[used]
 #[link_section = ".requests_end_marker"]
@@ -154,6 +160,52 @@ pub fn enable_interrupts() {
 /// Number of LAPIC timer ticks observed so far.
 pub fn timer_ticks() -> u64 {
     apic::ticks()
+}
+
+/// Monotonic nanoseconds since boot-time timer start (0 = uncalibrated).
+pub fn clock_ns() -> u64 {
+    apic::clock_ns()
+}
+
+/// Granularity of [`clock_ns`] in nanoseconds (0 = uncalibrated).
+pub fn clock_resolution_ns() -> u64 {
+    apic::resolution_ns()
+}
+
+/// Duration of one [`timer_ticks`] tick in nanoseconds (0 = uncalibrated).
+pub fn tick_ns() -> u64 {
+    apic::tick_ns()
+}
+
+/// CPUs present in the machine (Limine MP response), including ones Xernel
+/// does not run on yet. 1 if the bootloader gave no answer.
+pub fn cpu_count() -> u64 {
+    MP.response().map_or(1, |r| r.cpus().len() as u64)
+}
+
+/// CPU brand string from CPUID leaves 0x8000_0002..4 (up to 48 bytes, trimmed).
+/// Returns the number of bytes written into `out`.
+pub fn cpu_name(out: &mut [u8; 48]) -> usize {
+    use core::arch::x86_64::__cpuid;
+    // CPUID exists on every x86_64 CPU; the intrinsic is safe to call.
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0004 {
+        return 0;
+    }
+    for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+        let r = __cpuid(leaf); // leaf verified supported above
+        for (j, reg) in [r.eax, r.ebx, r.ecx, r.edx].iter().enumerate() {
+            out[i * 16 + j * 4..i * 16 + j * 4 + 4].copy_from_slice(&reg.to_le_bytes());
+        }
+    }
+    let end = out.iter().position(|&b| b == 0).unwrap_or(48);
+    let start = out[..end].iter().position(|&b| b != b' ').unwrap_or(end);
+    out.copy_within(start..end, 0);
+    let mut n = end - start;
+    while n > 0 && out[n - 1] == b' ' {
+        n -= 1;
+    }
+    n
 }
 
 /// Block until keyboard input is available, fill `buf`, return bytes read.

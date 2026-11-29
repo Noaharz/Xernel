@@ -37,6 +37,27 @@ pub const LOG_READ: u64 = 28;
 pub const KILL: u64 = 29;
 pub const WAIT_PID: u64 = 30;
 pub const CAP_GRANT: u64 = 31;
+pub const CLOCK_NS: u64 = 32;
+pub const SYSINFO_STR: u64 = 33;
+
+/// Keys for `SYSINFO(which)`.
+pub mod info {
+    pub const RAM_TOTAL: u64 = 0;
+    pub const RAM_USED: u64 = 1;
+    pub const PAGE_SIZE: u64 = 2;
+    /// CPUs present (Xernel schedules on one of them today).
+    pub const CPU_COUNT: u64 = 3;
+    /// Length of one `GET_TICKS` tick in ns.
+    pub const TICK_NS: u64 = 4;
+    /// Resolution of `CLOCK_NS` in ns.
+    pub const CLOCK_RES_NS: u64 = 5;
+}
+
+/// Keys for `SYSINFO_STR(which, buf, len)`.
+pub mod info_str {
+    pub const VERSION: u64 = 0;
+    pub const CPU_NAME: u64 = 1;
+}
 
 /// Every syscall reports failure as this value in `rax`. The kernel gives no
 /// reason code yet — callers learn *that* a call failed, not *why*.

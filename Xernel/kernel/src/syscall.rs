@@ -163,6 +163,15 @@ pub const SYS_WAIT_PID: u64 = 30;
 /// range, a handle on a third process — has to be delegated deliberately, and
 /// this is the delegation that does not require the child to be running yet.
 pub const SYS_CAP_GRANT: u64 = 31;
+/// `CLOCK_NS() -> ns` — monotonic nanoseconds since the timer started at boot,
+/// measured against a reference clock (x86_64: the 8254 PIT). Never decreases.
+/// `u64::MAX` if this machine's clock could not be calibrated.
+pub const SYS_CLOCK_NS: u64 = 32;
+/// `SYSINFO_STR(which, buf, len) -> full_len` — copy a text fact about the
+/// system into `buf` (truncated to `len`, not NUL-terminated) and return its
+/// full length. `which`: 0 = kernel version ("Xernel 0.31.0 x86_64"),
+/// 1 = CPU name. `u64::MAX` for an unknown key or a bad buffer.
+pub const SYS_SYSINFO_STR: u64 = 33;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -182,7 +191,8 @@ const _: () = {
     assert!(SYS_SPAWN_ENV == nr::SPAWN_ENV && SYS_GET_STATUS == nr::GET_STATUS);
     assert!(SYS_GETENVP == nr::GETENVP && SYS_LOG_READ == nr::LOG_READ);
     assert!(SYS_KILL == nr::KILL && SYS_WAIT_PID == nr::WAIT_PID);
-    assert!(SYS_CAP_GRANT == nr::CAP_GRANT);
+    assert!(SYS_CAP_GRANT == nr::CAP_GRANT && SYS_CLOCK_NS == nr::CLOCK_NS);
+    assert!(SYS_SYSINFO_STR == nr::SYSINFO_STR);
 };
 
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
@@ -203,6 +213,17 @@ const MAX_SHARED_PAGES: u64 = 64;
 const INFO_RAM_TOTAL: u64 = 0;
 const INFO_RAM_USED: u64 = 1;
 const INFO_FRAME_SIZE: u64 = 2;
+const INFO_CPU_COUNT: u64 = 3;
+const INFO_TICK_NS: u64 = 4;
+const INFO_CLOCK_RES_NS: u64 = 5;
+
+// sysinfo_str keys.
+const INFO_STR_VERSION: u64 = 0;
+const INFO_STR_CPU_NAME: u64 = 1;
+
+/// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
+/// `docs/history/` (release tags bundle phases and are numbered separately).
+const KERNEL_VERSION: &str = "0.31.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -258,6 +279,11 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_KILL => sys_kill(args[0], args[1]),
         SYS_WAIT_PID => sys_wait_pid(args[0]),
         SYS_CAP_GRANT => sys_cap_grant(args[0], args[1], args[2]),
+        SYS_CLOCK_NS => match arch::clock_ns() {
+            0 if arch::tick_ns() == 0 => u64::MAX,
+            ns => ns,
+        },
+        SYS_SYSINFO_STR => sys_sysinfo_str(args[0], args[1], args[2]),
         other => {
             println!("[user] syscall: unknown number {other}");
             u64::MAX
@@ -678,8 +704,47 @@ fn sysinfo(which: u64) -> u64 {
         INFO_RAM_TOTAL => total_frames * frame::FRAME_SIZE,
         INFO_RAM_USED => used_frames * frame::FRAME_SIZE,
         INFO_FRAME_SIZE => frame::FRAME_SIZE,
+        INFO_CPU_COUNT => arch::cpu_count(),
+        INFO_TICK_NS => match arch::tick_ns() {
+            0 => u64::MAX,
+            ns => ns,
+        },
+        INFO_CLOCK_RES_NS => match arch::clock_resolution_ns() {
+            0 => u64::MAX,
+            ns => ns,
+        },
         _ => u64::MAX,
     }
+}
+
+fn sys_sysinfo_str(which: u64, buf: u64, len: u64) -> u64 {
+    let mut tmp = [0u8; 64];
+    let text: &[u8] = match which {
+        INFO_STR_VERSION => {
+            let parts: [&[u8]; 4] = [b"Xernel ", KERNEL_VERSION.as_bytes(), b" ", arch::NAME.as_bytes()];
+            let mut n = 0;
+            for p in parts {
+                tmp[n..n + p.len()].copy_from_slice(p);
+                n += p.len();
+            }
+            &tmp[..n]
+        }
+        INFO_STR_CPU_NAME => {
+            let mut name = [0u8; 48];
+            let n = arch::cpu_name(&mut name);
+            tmp[..n].copy_from_slice(&name[..n]);
+            &tmp[..n]
+        }
+        _ => return u64::MAX,
+    };
+    if len > 0 {
+        let Some(out) = user_slice_mut(buf, len) else {
+            return u64::MAX;
+        };
+        let n = text.len().min(out.len());
+        out[..n].copy_from_slice(&text[..n]);
+    }
+    text.len() as u64
 }
 
 /// Write `[envp_user, envp_len]` for the current process to `out_ptr`. Returns 0

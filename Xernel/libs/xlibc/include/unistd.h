@@ -18,6 +18,11 @@ pid_t   getpid(void);
 void   *sbrk(intptr_t delta);
 int     isatty(int fd);
 
+#define _SC_PAGESIZE          30
+#define _SC_NPROCESSORS_CONF  83  /* CPUs present */
+#define _SC_NPROCESSORS_ONLN  84  /* CPUs Xernel runs on: 1 today */
+long sysconf(int name);
+
 extern char **environ;
 
 #endif
