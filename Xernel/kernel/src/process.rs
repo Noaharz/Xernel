@@ -77,6 +77,8 @@ pub enum BlockReason {
     Endpoint(usize),
     /// Waiting for bits on notification `id` (a blocked `WAIT`).
     Notification(usize),
+    /// Waiting in `CALL` for the reply addressed to process `pid`.
+    Reply(u64),
 }
 
 #[derive(PartialEq, Eq)]
@@ -131,6 +133,12 @@ struct Process {
     fault_ep: Option<usize>,
     /// The fatal fault that killed this process, if any (`FAULT_INFO`).
     fault: Option<Fault>,
+    /// Sequence number of this process's current/last `CALL`. A reply is
+    /// accepted only for the matching number, so a stale or copied reply cap
+    /// can never answer a later call.
+    call_seq: u64,
+    /// The reply to the current `CALL`, once a server delivered it.
+    reply: Option<crate::endpoint::Message>,
 }
 
 struct Scheduler {
@@ -178,8 +186,10 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
     let mut kstack = vec![0u64; KSTACK_WORDS];
     let ksp = arch::init_thread_stack(&mut kstack, trampoline);
     let kstack_top = kstack.as_ptr_range().end as u64 & !0xf;
-    let mut log_buf = VecDeque::new();
-    log_buf.reserve_exact(65536);
+    // Grows on demand up to LOG_BUF_CAP; most processes log little, and an
+    // up-front 64 KiB per process exhausted the kernel heap once a handful of
+    // servers ran.
+    let log_buf = VecDeque::new();
     Some(Process {
         pid,
         space,
@@ -197,6 +207,8 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         exit_code: 0,
         fault_ep: None,
         fault: None,
+        call_seq: 0,
+        reply: None,
     })
 }
 
@@ -354,6 +366,36 @@ pub fn current_cap_delete(slot: usize) -> Option<CapEntry> {
 /// Install a delegated capability into slot `slot` of the current process.
 /// Returns false if the slot is occupied or out of range (capabilities are
 /// never silently overwritten). This is the receiving half of delegation.
+/// Is `slot` an existing, empty slot of the current process?
+pub fn current_slot_free(slot: usize) -> bool {
+    let guard = SCHED.lock();
+    guard.as_ref().is_some_and(|s| s.procs[s.current].caps.is_free(slot))
+}
+
+/// Move `bytes` of budget from the `Untyped` cap in `src` into a new `Untyped`
+/// cap in the empty slot `dst`. The total never grows: this is how budget is
+/// handed on, instead of copying an `Untyped` cap.
+pub fn current_untyped_split(src: usize, dst: usize, bytes: u64) -> bool {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let caps = &mut s.procs[s.current].caps;
+    let Ok(mut u) = caps.get(src) else {
+        return false;
+    };
+    if u.cap_type != CapType::Untyped || u.object < bytes || bytes == 0 || !caps.is_free(dst) {
+        return false;
+    }
+    if caps.insert(dst, CapEntry::untyped(bytes)).is_err() {
+        return false;
+    }
+    u.object -= bytes;
+    let _ = caps.delete(src);
+    let _ = caps.insert(src, u);
+    true
+}
+
 pub fn current_cap_install(slot: usize, cap: CapEntry) -> bool {
     let mut guard = SCHED.lock();
     guard.as_mut().is_some_and(|s| {
@@ -441,11 +483,25 @@ pub fn run() -> ! {
 /// have must find that out, not get a different program.
 ///
 /// Returns `None` if the image is missing or process creation fails.
+/// Give back the kernel stacks of processes that have exited. A process cannot
+/// free its own stack in `exit` (it is still running on it), so the next spawn
+/// does it: a `Done` process never runs again. Its record (exit code, log,
+/// fault) stays for `WAIT_PID`/`LOG_READ`/`FAULT_INFO`.
+fn reap_stacks(s: &mut Scheduler) {
+    let cur = s.current;
+    for (i, p) in s.procs.iter_mut().enumerate() {
+        if i != cur && p.state == State::Done && !p._kstack.is_empty() {
+            p._kstack = Vec::new();
+        }
+    }
+}
+
 pub fn spawn(module_index: u64, cap_slot: u64) -> Option<u64> {
     let suspended = module_index & xabi::nr::SPAWN_SUSPENDED != 0;
     let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
+    reap_stacks(s);
     let pid = s.next_pid;
     let mut p = create(pid, module)?;
     if suspended {
@@ -486,6 +542,7 @@ pub fn spawn_env(module_index: u64, envp_ptr: u64, envp_len: u64, cap_slot: u64)
     let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
+    reap_stacks(s);
     let pid = s.next_pid;
     let mut p = create(pid, module)?;
     if suspended {
@@ -669,6 +726,45 @@ pub fn fault_exit(what: &str, fault: Fault) -> ! {
         }
     }
     exit_inner(EXIT_FAULT, Some(what))
+}
+
+/// Begin a `CALL` for the current process: new sequence number, no reply yet.
+/// Returns `(pid, seq)` — what the server's reply cap will name.
+pub fn begin_call() -> (u64, u64) {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().expect("no scheduler");
+    let p = &mut s.procs[s.current];
+    p.call_seq += 1;
+    p.reply = None;
+    (p.pid, p.call_seq)
+}
+
+/// Take the reply to the current process's call, if it has arrived.
+pub fn take_reply() -> Option<crate::endpoint::Message> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut()?;
+    let cur = s.current;
+    s.procs[cur].reply.take()
+}
+
+/// Hand `reply` to process `pid` if it is still waiting for call `seq`.
+/// False if it is gone, already answered, or waiting for a different call.
+pub fn deliver_reply(pid: u64, seq: u64, reply: crate::endpoint::Message) -> bool {
+    {
+        let mut guard = SCHED.lock();
+        let Some(s) = guard.as_mut() else {
+            return false;
+        };
+        let Some(p) = s.procs.iter_mut().find(|p| p.pid == pid) else {
+            return false;
+        };
+        if p.state == State::Done || p.call_seq != seq || p.reply.is_some() {
+            return false;
+        }
+        p.reply = Some(reply);
+    }
+    wake(BlockReason::Reply(pid));
+    true
 }
 
 /// Start a process created with `SPAWN_SUSPENDED`. False if it is not

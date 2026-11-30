@@ -1,0 +1,399 @@
+//! The native Xernel API for C: `<xernel/ipc.h>`, `<xernel/proc.h>`,
+//! `<xernel/fault.h>`. Capabilities, IPC, names, processes and the fault
+//! channel — so C code never issues raw syscalls or depends on the register
+//! ABI.
+//!
+//! Capabilities are named by CNode slots (`xernel_slot_t`). xlibc hands out
+//! free slots from [`SLOT_FIRST`]..=[`SLOT_LAST`]; functions that receive a
+//! cap allocate the slot themselves and free it again if nothing arrived.
+//!
+//! Return convention: `0` (or a value) on success, `-1` with `errno` on error.
+//! When the kernel refuses a call it gives no reason; xlibc reports `EPERM`
+//! (almost always a missing or wrong capability).
+
+use xabi::nr;
+use xstd::ipc::{self, Msg};
+
+use crate::errno;
+use crate::types::{c_char, c_int, c_long, cstr_len};
+use crate::Global;
+
+pub type xernel_slot_t = u64;
+pub const NO_CAP: u64 = u64::MAX;
+pub const SLOT_FIRST: u64 = 32;
+pub const SLOT_LAST: u64 = 60;
+
+static USED: Global<u64> = Global::new(0);
+
+fn fail<T>(e: c_int, v: T) -> T {
+    errno::set(e);
+    v
+}
+
+/// Reserve a free slot (`XERNEL_NO_CAP` + `EMFILE` when none is left).
+#[no_mangle]
+pub extern "C" fn xernel_slot_alloc() -> xernel_slot_t {
+    // SAFETY: single-threaded process.
+    let used = unsafe { &mut *USED.get() };
+    for s in SLOT_FIRST..=SLOT_LAST {
+        let bit = 1u64 << (s - SLOT_FIRST);
+        if *used & bit == 0 && !ipc::cap_present(s) {
+            *used |= bit;
+            return s;
+        }
+    }
+    fail(errno::EMFILE, NO_CAP)
+}
+
+/// Drop whatever cap is in `slot` and return the slot to the pool.
+#[no_mangle]
+pub extern "C" fn xernel_slot_free(slot: xernel_slot_t) {
+    let _ = ipc::cap_delete(slot);
+    if (SLOT_FIRST..=SLOT_LAST).contains(&slot) {
+        // SAFETY: single-threaded process.
+        unsafe { *USED.get() &= !(1u64 << (slot - SLOT_FIRST)) };
+    }
+}
+
+fn kernel(r: xstd::Result<()>) -> c_int {
+    match r {
+        Ok(()) => 0,
+        Err(_) => fail(errno::EPERM, -1),
+    }
+}
+
+/// Allocate a slot for a cap that may arrive; free it again if none did.
+fn receive_into(out: *mut xernel_slot_t) -> Result<u64, c_int> {
+    if out.is_null() {
+        return Ok(NO_CAP);
+    }
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return Err(errno::EMFILE);
+    }
+    Ok(s)
+}
+
+unsafe fn settle(out: *mut xernel_slot_t, slot: u64) {
+    if out.is_null() {
+        return;
+    }
+    let got = slot != NO_CAP && ipc::cap_present(slot);
+    if !got && slot != NO_CAP {
+        xernel_slot_free(slot);
+    }
+    // SAFETY: C contract — non-null `out` is writable.
+    unsafe { *out = if got { slot } else { NO_CAP } };
+}
+
+// ------------------------------------------------------------------- ipc.h
+
+/// Create an endpoint (needs Untyped budget).
+#[no_mangle]
+pub unsafe extern "C" fn xernel_endpoint_new(out: *mut xernel_slot_t) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return -1;
+    }
+    if ipc::endpoint_new(s).is_err() {
+        xernel_slot_free(s);
+        return fail(errno::EPERM, -1);
+    }
+    // SAFETY: checked non-null.
+    unsafe { *out = s };
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn xernel_send(ep: xernel_slot_t, word: u64, cap: xernel_slot_t) -> c_int {
+    kernel(ipc::send(ep, word, cap))
+}
+
+/// `CALL`: send `*m` (+ `cap`), wait for the reply (written to `*m`). A cap in
+/// the reply is stored in a fresh slot reported via `recv` (or NO_CAP).
+#[no_mangle]
+pub unsafe extern "C" fn xernel_call(ep: xernel_slot_t, m: *mut Msg, cap: xernel_slot_t, recv: *mut xernel_slot_t) -> c_int {
+    if m.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    let slot = match receive_into(recv) {
+        Ok(s) => s,
+        Err(e) => return fail(e, -1),
+    };
+    // SAFETY: C contract — `m` is a valid message.
+    let r = ipc::call(ep, unsafe { &mut *m }, cap, slot);
+    // SAFETY: forwarded.
+    unsafe { settle(recv, slot) };
+    kernel(r)
+}
+
+/// Wait for a message on `ep`. A carried cap lands in a fresh slot (`cap`);
+/// if the sender waits in `xernel_call`, the one-shot reply cap lands in
+/// `reply` — answer with `xernel_reply`.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_recv(ep: xernel_slot_t, m: *mut Msg, cap: *mut xernel_slot_t, reply: *mut xernel_slot_t) -> c_int {
+    if m.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    let cs = match receive_into(cap) {
+        Ok(s) => s,
+        Err(e) => return fail(e, -1),
+    };
+    let rs = match receive_into(reply) {
+        Ok(s) => s,
+        Err(e) => {
+            if cs != NO_CAP {
+                xernel_slot_free(cs);
+            }
+            return fail(e, -1);
+        }
+    };
+    // SAFETY: C contract — `m` is a valid message.
+    let r = ipc::recv_msg(ep, unsafe { &mut *m }, cs, rs);
+    // SAFETY: forwarded.
+    unsafe {
+        settle(cap, cs);
+        settle(reply, rs);
+    }
+    kernel(r)
+}
+
+/// Answer a call; the reply cap is consumed (its slot is freed).
+#[no_mangle]
+pub unsafe extern "C" fn xernel_reply(reply: xernel_slot_t, m: *const Msg, cap: xernel_slot_t) -> c_int {
+    if m.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    // SAFETY: C contract — `m` is a valid message.
+    let r = ipc::reply(reply, unsafe { &*m }, cap);
+    xernel_slot_free(reply);
+    kernel(r)
+}
+
+unsafe fn name_of<'a>(name: *const c_char) -> Result<&'a [u8], c_int> {
+    if name.is_null() {
+        return Err(errno::EFAULT);
+    }
+    // SAFETY: C contract — NUL-terminated.
+    Ok(unsafe { core::slice::from_raw_parts(name.cast::<u8>(), cstr_len(name)) })
+}
+
+fn names() -> Result<u64, c_int> {
+    crate::fs::names_slot().ok_or(errno::ENOSYS)
+}
+
+fn name_result(r: Result<(), i64>) -> c_int {
+    match r {
+        Ok(()) => 0,
+        Err(e) => fail(e as c_int, -1),
+    }
+}
+
+/// Publish the cap in `cap` under `name` at the name service.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_name_register(name: *const c_char, cap: xernel_slot_t) -> c_int {
+    // SAFETY: forwarded C contract.
+    match (unsafe { name_of(name) }, names()) {
+        (Ok(n), Ok(ns)) => name_result(xstd::names::register(ns, n, cap)),
+        (Err(e), _) | (_, Err(e)) => fail(e, -1),
+    }
+}
+
+/// Look `name` up; the published cap goes into a fresh slot (`*out`).
+#[no_mangle]
+pub unsafe extern "C" fn xernel_name_lookup(name: *const c_char, out: *mut xernel_slot_t) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    // SAFETY: forwarded C contract.
+    let (n, ns) = match (unsafe { name_of(name) }, names()) {
+        (Ok(n), Ok(ns)) => (n, ns),
+        (Err(e), _) | (_, Err(e)) => return fail(e, -1),
+    };
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return -1;
+    }
+    match xstd::names::lookup(ns, n, s) {
+        Ok(()) => {
+            // SAFETY: checked non-null.
+            unsafe { *out = s };
+            0
+        }
+        Err(e) => {
+            xernel_slot_free(s);
+            fail(e as c_int, -1)
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xernel_name_unregister(name: *const c_char) -> c_int {
+    // SAFETY: forwarded C contract.
+    match (unsafe { name_of(name) }, names()) {
+        (Ok(n), Ok(ns)) => name_result(xstd::names::unregister(ns, n)),
+        (Err(e), _) | (_, Err(e)) => fail(e, -1),
+    }
+}
+
+// ------------------------------------------------------------------ proc.h
+
+pub const XERNEL_SPAWN_SUSPENDED: c_int = 1;
+
+/// Start boot image `image` (e.g. "vfs.elf") with environment `envp`
+/// (NULL-terminated, may be NULL). The child's Process cap lands in a fresh
+/// slot (`*proc_out`). Returns the pid.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_spawn(
+    image: *const c_char,
+    envp: *const *const c_char,
+    flags: c_int,
+    proc_out: *mut xernel_slot_t,
+) -> c_long {
+    if proc_out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    // SAFETY: forwarded C contract.
+    let name = match unsafe { name_of(image) } {
+        Ok(n) => n,
+        Err(e) => return fail(e, -1),
+    };
+    let Ok(idx) = xstd::proc::image_find(name) else {
+        return fail(errno::ENOENT, -1);
+    };
+    let idx = if flags & XERNEL_SPAWN_SUSPENDED != 0 { idx | nr::SPAWN_SUSPENDED } else { idx };
+    // Join envp into "A=1\0B=2\0\0".
+    let mut total = 1usize;
+    let mut n = 0usize;
+    // SAFETY: C contract — envp is NULL or a NULL-terminated array of strings.
+    unsafe {
+        while !envp.is_null() && !(*envp.add(n)).is_null() {
+            total += cstr_len(*envp.add(n)) + 1;
+            n += 1;
+        }
+    }
+    let block = crate::malloc::malloc(total).cast::<u8>();
+    if block.is_null() {
+        return -1;
+    }
+    let mut at = 0usize;
+    // SAFETY: `block` holds `total` bytes, exactly what the strings need.
+    unsafe {
+        for i in 0..n {
+            let s = *envp.add(i);
+            let l = cstr_len(s);
+            core::ptr::copy_nonoverlapping(s.cast::<u8>(), block.add(at), l);
+            *block.add(at + l) = 0;
+            at += l + 1;
+        }
+        *block.add(at) = 0;
+    }
+    let slot = xernel_slot_alloc();
+    if slot == NO_CAP {
+        // SAFETY: allocated above.
+        unsafe { crate::malloc::free(block.cast()) };
+        return -1;
+    }
+    // SAFETY: `block` holds `total` initialized bytes.
+    let r = xstd::proc::spawn_env(idx, unsafe { core::slice::from_raw_parts(block, total) }, slot);
+    // SAFETY: allocated above.
+    unsafe { crate::malloc::free(block.cast()) };
+    match r {
+        Ok(pid) => {
+            // SAFETY: checked non-null.
+            unsafe { *proc_out = slot };
+            pid as c_long
+        }
+        Err(_) => {
+            xernel_slot_free(slot);
+            fail(errno::EPERM, -1)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xernel_resume(proc: xernel_slot_t) -> c_int {
+    kernel(xstd::proc::resume(proc))
+}
+
+/// Wait for the process to exit; returns its exit code (256 = killed by a fault).
+#[no_mangle]
+pub extern "C" fn xernel_wait(proc: xernel_slot_t) -> c_long {
+    match xstd::proc::wait(proc) {
+        Ok(c) => c as c_long,
+        Err(_) => fail(errno::EPERM, -1),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xernel_kill(proc: xernel_slot_t, sig: c_int) -> c_int {
+    kernel(xstd::proc::kill(proc, sig as u64))
+}
+
+/// Put a copy of my cap `src` into slot `dst` of the child `proc`
+/// (Untyped moves instead of copying).
+#[no_mangle]
+pub extern "C" fn xernel_cap_grant(proc: xernel_slot_t, src: xernel_slot_t, dst: xernel_slot_t) -> c_int {
+    kernel(xstd::proc::grant(proc, src, dst))
+}
+
+// ----------------------------------------------------------------- fault.h
+
+#[repr(C)]
+pub struct xernel_fault {
+    pub kind: u64,
+    pub addr: u64,
+    pub ip: u64,
+    pub code: u64,
+    pub vector: u64,
+}
+
+/// Route faults of the process in `proc` to `ep` (`XERNEL_NO_CAP` = stop).
+#[no_mangle]
+pub extern "C" fn xernel_fault_set(proc: xernel_slot_t, ep: xernel_slot_t) -> c_int {
+    kernel(xstd::proc::fault_set(proc, ep))
+}
+
+/// Route MY OWN fatal faults to `ep` — e.g. a crash-report service looked up
+/// by name. Needs no supervisor.
+#[no_mangle]
+pub extern "C" fn xernel_fault_watch_self(ep: xernel_slot_t) -> c_int {
+    kernel(xstd::proc::fault_set(nr::SELF, ep))
+}
+
+/// Details of the fault that killed the process in `proc`.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_fault_info(proc: xernel_slot_t, out: *mut xernel_fault) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    match xstd::proc::fault_info(proc) {
+        Ok(i) => {
+            // SAFETY: checked non-null; C contract — writable.
+            unsafe { out.write(xernel_fault { kind: i[0], addr: i[1], ip: i[2], code: i[3], vector: i[4] }) };
+            0
+        }
+        Err(_) => fail(errno::ENOENT, -1), // not a fault death (or no cap)
+    }
+}
+
+/// Is `word` a fault report? Then store kind and pid (either may be NULL).
+#[no_mangle]
+pub unsafe extern "C" fn xernel_fault_parse(word: u64, kind: *mut u64, pid: *mut u64) -> c_int {
+    if word & nr::fault::TAG_MASK != nr::fault::TAG {
+        return 0;
+    }
+    // SAFETY: C contract — non-null pointers are writable.
+    unsafe {
+        if !kind.is_null() {
+            *kind = (word >> 40) & 0xff;
+        }
+        if !pid.is_null() {
+            *pid = word & nr::fault::PID_MASK;
+        }
+    }
+    1
+}

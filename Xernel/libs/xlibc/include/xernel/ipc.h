@@ -1,0 +1,42 @@
+/* xlibc — <xernel/ipc.h>: capabilities, IPC and the name service for C.
+ *
+ * A capability is named by a slot (xernel_slot_t). Functions that receive a
+ * cap pick a free slot themselves and report it (XERNEL_NO_CAP if none came).
+ * Return: 0 / value on success, -1 + errno on error. A kernel refusal gives
+ * no reason; it is reported as EPERM (almost always a missing capability). */
+#ifndef _XLIBC_XERNEL_IPC_H
+#define _XLIBC_XERNEL_IPC_H
+
+#include <stdint.h>
+
+typedef uint64_t xernel_slot_t;
+#define XERNEL_NO_CAP ((xernel_slot_t)-1)
+#define XERNEL_MSG_DATA 104
+
+/* One message: a word plus up to 104 payload bytes. `badge` is filled in on
+ * receive: the badge of the cap the sender used (0 = unbadged). */
+struct xernel_msg {
+    uint64_t word;
+    uint64_t badge;
+    uint64_t len;
+    uint8_t  data[XERNEL_MSG_DATA];
+};
+
+xernel_slot_t xernel_slot_alloc(void);           /* XERNEL_NO_CAP + EMFILE if full */
+void          xernel_slot_free(xernel_slot_t s);  /* drops the cap, frees the slot */
+
+int xernel_endpoint_new(xernel_slot_t *out);      /* needs Untyped budget */
+int xernel_send(xernel_slot_t ep, uint64_t word, xernel_slot_t cap);
+int xernel_call(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t cap,
+                xernel_slot_t *recv_cap);
+int xernel_recv(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t *cap,
+                xernel_slot_t *reply);
+int xernel_reply(xernel_slot_t reply, const struct xernel_msg *m, xernel_slot_t cap);
+
+/* The name service (found via XERNEL_NAMES; ENOSYS without it).
+ * Errors: ENOENT (no such name), EEXIST (taken), EPERM (not yours), EINVAL. */
+int xernel_name_register(const char *name, xernel_slot_t cap);
+int xernel_name_lookup(const char *name, xernel_slot_t *out);
+int xernel_name_unregister(const char *name);
+
+#endif

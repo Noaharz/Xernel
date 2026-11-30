@@ -80,8 +80,11 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
     libctest/main.c    das erste C-Programm: Boot-Image 1, prüft xlibc
     xsh/           Shell-Skelett
   xtask/src/main.rs    der Build/Run-Treiber (QEMU-Argumente, Disk-Image)
-  servers/vfs/         der Datei-Server (seit 0.33): eigenes Boot-Image 2,
+  servers/vfs/         der Datei-Server (seit 0.33): eigenes Boot-Image,
                        Ramdisk, Protokoll in libs/xstd/src/vfs.rs
+  servers/names/       der Namensdienst (seit 0.34), Protokoll in
+                       libs/xstd/src/names.rs. Images per Name starten
+                       (IMAGE_FIND), nie per fester Nummer.
   servers/  drivers/   sonst noch STUBS (rootserver, netstack, disp, pm,
                        virtio) — die geplante Mikrokernel-Zerlegung.
 docs/
@@ -177,7 +180,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 41).
+     Nimm die nächste freie Nummer (heute zuletzt 46).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -325,6 +328,15 @@ nicht pushen, melden.
   Warter prüft seine Bedingung nach dem Aufwachen immer neu (Schleife um
   `block_on`). Reihenfolge weiter beachten: ein Service muss seine Ressourcen
   anlegen, *bevor* der Client sie anfragt.
+- **Untyped wird nie kopiert (seit 0.34).** `SEND` lehnt Untyped ab, `CAP_GRANT`
+  *verschiebt* es. Budget weitergeben = `UNTYPED_SPLIT` in einen freien Slot,
+  dann diesen Slot granten. Konvention für Kinder: Slot 6 = Namensdienst-Cap,
+  Slot 7 = Budget.
+- **Kernel-Heap ist fest 1 MiB.** Jeder lebende Prozess kostet 32 KiB
+  Kernel-Stack (tote werden beim nächsten Spawn zurückgegeben). Wer viele
+  Prozesse gleichzeitig startet, prüft den Heap (in 0.34 einmal übergelaufen).
+- **Ein gestarteter Server muss im Test wieder enden** (KILL + WAIT_PID im
+  Root), sonst hängt der Boot-Test statt rot zu werden.
 - **Arbeitsverzeichnis driftet** nach `git`-Befehlen zur Repo-Wurzel → Cargo
   findet `Cargo.toml` nicht. Immer mit `cd <repo>/Xernel &&` absichern.
 - **Versionsnummern divergieren:** GitHub-Release-Versionen ≠ interne Phasen-

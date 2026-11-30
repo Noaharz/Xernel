@@ -163,7 +163,7 @@ fn build_user(workspace: &Path, release: bool) -> Result<PathBuf> {
     cmd.current_dir(workspace)
         .env("RUSTFLAGS", format!("-C link-arg=-T{}", linker.display()))
         .arg("build")
-        .args(["--package", "init", "--package", "xlibc", "--package", "vfs"])
+        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names"])
         .arg("--target")
         .arg(&target_json)
         .arg("-Z")
@@ -175,7 +175,7 @@ fn build_user(workspace: &Path, release: bool) -> Result<PathBuf> {
     if release {
         cmd.arg("--release");
     }
-    let status = cmd.status().context("invoke cargo (init, xlibc, vfs)")?;
+    let status = cmd.status().context("invoke cargo (user space)")?;
     if !status.success() {
         bail!("user-space build failed");
     }
@@ -297,6 +297,8 @@ fn build_iso(
     fs_err::copy(&libctest_elf, iso_root.join("boot").join("libctest.elf"))?;
     // The file server: its own image since 0.33 (servers/vfs).
     fs_err::copy(user_dir.join("vfs"), iso_root.join("boot").join("vfs.elf"))?;
+    // The name service (since 0.34): how programs find each other.
+    fs_err::copy(user_dir.join("names"), iso_root.join("boot").join("names.elf"))?;
     fs_err::copy(
         workspace.join("boot").join("limine.cfg"),
         iso_root.join("limine.cfg"),

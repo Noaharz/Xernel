@@ -12,6 +12,7 @@
 //! codes, `Error` grows with it.
 
 pub mod heap;
+pub mod names;
 pub mod vfs;
 
 use xabi::nr;
@@ -97,6 +98,13 @@ pub mod process {
 /// Heap growth.
 pub mod mem {
     use super::{check, nr, syscall3, Result};
+
+    /// Move `bytes` of my Untyped budget in `src` into a new Untyped cap in
+    /// `dst` (which `proc::grant` then MOVES to another process).
+    pub fn untyped_split(src: u64, dst: u64, bytes: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::UNTYPED_SPLIT, src, dst, bytes) }).map(|_| ())
+    }
 
     /// Move the program break by `delta` bytes and return the **old** break
     /// (Unix `sbrk` semantics). `sbrk(0)` queries the current break.
@@ -209,10 +217,41 @@ pub mod ipc {
         check(unsafe { syscall3(nr::ENDPOINT_NEW, dst_slot, 0, 0) }).map(|_| ())
     }
 
+    pub use xabi::ipc::Msg;
+
+    /// Send `msg` (+ cap in `cap_slot`) and wait for the reply, which
+    /// overwrites `msg`; a cap in the reply lands in `recv_slot`.
+    pub fn call(ep: u64, msg: &mut Msg, cap_slot: u64, recv_slot: u64) -> Result<()> {
+        // SAFETY: `msg` is a live, writable Msg.
+        let r = unsafe { super::syscall6(nr::CALL, ep, core::ptr::from_mut(msg) as u64, cap_slot, recv_slot, 0, 0) };
+        check(r).map(|_| ())
+    }
+
+    /// Block for a message; a carried cap goes to `dst_slot`, and if the
+    /// sender is waiting in `call`, a one-shot reply cap to `reply_slot`.
+    pub fn recv_msg(ep: u64, msg: &mut Msg, dst_slot: u64, reply_slot: u64) -> Result<()> {
+        // SAFETY: `msg` is a live, writable Msg.
+        let r = unsafe { super::syscall6(nr::RECV_MSG, ep, core::ptr::from_mut(msg) as u64, dst_slot, reply_slot, 0, 0) };
+        check(r).map(|_| ())
+    }
+
+    /// Answer the call behind the reply cap in `reply_slot` (consumed).
+    pub fn reply(reply_slot: u64, msg: &Msg, cap_slot: u64) -> Result<()> {
+        // SAFETY: `msg` is a live Msg.
+        check(unsafe { syscall3(nr::REPLY, reply_slot, core::ptr::from_ref(msg) as u64, cap_slot) }).map(|_| ())
+    }
+
     /// Move a cap within my own CSpace (`dst` must be free).
     pub fn cap_move(src: u64, dst: u64) -> Result<()> {
         // SAFETY: no pointers.
         check(unsafe { syscall3(nr::CAP_MOVE, src, dst, 0) }).map(|_| ())
+    }
+
+    /// Does `slot` hold a capability? (`CAP_IDENTIFY` on my own CNode.)
+    pub fn cap_present(slot: u64) -> bool {
+        let mut out = [0u64; 3];
+        // SAFETY: `out` is 3 writable u64.
+        unsafe { syscall3(nr::CAP_IDENTIFY, slot, out.as_mut_ptr() as u64, 0) != nr::ERR }
     }
 
     /// Drop the cap in `slot` (fails if the slot is empty).
@@ -270,6 +309,38 @@ pub mod proc {
     pub fn resume(proc: u64) -> Result<()> {
         // SAFETY: no pointers.
         check(unsafe { syscall3(nr::RESUME, proc, 0, 0) }).map(|_| ())
+    }
+
+    /// Spawn boot image `image` without an environment.
+    pub fn spawn(image: u64, cap_slot: u64) -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::SPAWN, image, cap_slot, 0) })
+    }
+
+    /// Boot-image index of the module named `name` (e.g. `b"vfs.elf"`).
+    pub fn image_find(name: &[u8]) -> Result<u64> {
+        // SAFETY: (ptr, len) describe a live slice.
+        check(unsafe { syscall3(nr::IMAGE_FIND, name.as_ptr() as u64, name.len() as u64, 0) })
+    }
+
+    /// Terminate the process (15 = SIGTERM, 9 = SIGKILL, as exit code).
+    pub fn kill(proc: u64, signal: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::KILL, proc, signal, 0) }).map(|_| ())
+    }
+
+    /// Route fatal faults of the process in `proc` (or `nr::SELF`) to `ep`.
+    pub fn fault_set(proc: u64, ep: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::FAULT_SET, proc, ep, 0) }).map(|_| ())
+    }
+
+    /// `[kind, addr, ip, error_code, vector]` of the fault that killed `proc`.
+    pub fn fault_info(proc: u64) -> Result<[u64; 5]> {
+        let mut out = [0u64; 5];
+        // SAFETY: `out` is 5 writable u64.
+        check(unsafe { syscall3(nr::FAULT_INFO, proc, out.as_mut_ptr() as u64, 0) })?;
+        Ok(out)
     }
 
     /// Block until the process exits; returns its exit code.

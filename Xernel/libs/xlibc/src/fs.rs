@@ -1,10 +1,11 @@
 //! Files: `fcntl.h`, `sys/stat.h`, `dirent.h` and the file half of `unistd.h`,
 //! as a client of a file server speaking `xstd::vfs`.
 //!
-//! The session (request endpoint, reply endpoint, shared frame) is found
-//! through the environment: `XERNEL_VFS=<req>,<reply>,<frame>` names the three
-//! CNode slots the parent put the caps into. Without it, every file call fails
-//! with `ENOSYS` — there is no ambient file system.
+//! The session is opened on first use: `XERNEL_NAMES=<slot>` (set by the
+//! parent) names the cap to the name service; xlibc looks up `"vfs"`, opens a
+//! session and attaches the shared frame. Without a name service or a `"vfs"`
+//! entry, every file call fails with `ENOSYS` — there is no ambient file
+//! system. xlibc keeps its own caps in [`SLOT_VFS`]..=[`SLOT_FRAME`].
 //!
 //! Descriptors 0–2 stay the console; 3.. map to server-side fds. The file
 //! offset is kept here (like a per-descriptor open file description) and
@@ -27,30 +28,51 @@ struct Desc {
 
 #[derive(Clone, Copy)]
 struct Session {
+    /// Slot of our badged session cap.
     req: u64,
-    reply: u64,
+    /// Where the shared frame is mapped.
     frame: u64,
 }
 
+/// CNode slots xlibc reserves for itself (the top of the 64-slot CNode).
+pub const SLOT_VFS: u64 = 61;
+pub const SLOT_SESSION: u64 = 62;
+pub const SLOT_FRAME: u64 = 63;
+
 /// 0 = not looked up yet, 1 = connected, 2 = no file service.
-static STATE: Global<(u8, Session)> = Global::new((0, Session { req: 0, reply: 0, frame: 0 }));
+static STATE: Global<(u8, Session)> = Global::new((0, Session { req: 0, frame: 0 }));
 static FDS: Global<[Option<Desc>; FD_MAX]> = Global::new([None; FD_MAX]);
 
-fn parse_slots(v: &[u8]) -> Option<[u64; 3]> {
-    let mut out = [0u64; 3];
-    let mut it = v.split(|&b| b == b',');
-    for o in &mut out {
-        let part = it.next()?;
-        if part.is_empty() {
-            return None;
-        }
-        let mut n = 0u64;
-        for &d in part {
-            n = n.checked_mul(10)?.checked_add(u64::from((d as char).to_digit(10)?))?;
-        }
-        *o = n;
+/// Parse a decimal slot number.
+pub(crate) fn parse_slot(v: &[u8]) -> Option<u64> {
+    if v.is_empty() {
+        return None;
     }
-    it.next().is_none().then_some(out)
+    let mut n = 0u64;
+    for &d in v {
+        n = n.checked_mul(10)?.checked_add(u64::from((d as char).to_digit(10)?))?;
+    }
+    Some(n)
+}
+
+/// Slot of the cap to the name service, from `XERNEL_NAMES`.
+pub(crate) fn names_slot() -> Option<u64> {
+    xstd::env::get(b"XERNEL_NAMES").and_then(parse_slot)
+}
+
+fn connect() -> Option<Session> {
+    use xstd::ipc::{self, Msg};
+    let names = names_slot()?;
+    xstd::names::lookup(names, b"vfs", SLOT_VFS).ok()?;
+    let mut m = Msg::new(vfs::OP_SESSION);
+    ipc::call(SLOT_VFS, &mut m, ipc::NO_CAP, SLOT_SESSION).ok()?;
+    if (m.word as i64) < 0 {
+        return None;
+    }
+    let mut m = Msg::new(vfs::OP_ATTACH_FRAME);
+    ipc::call(SLOT_SESSION, &mut m, ipc::NO_CAP, SLOT_FRAME).ok()?;
+    let frame = xstd::shm::map(SLOT_FRAME).ok()?;
+    Some(Session { req: SLOT_SESSION, frame })
 }
 
 fn session() -> Result<Session, c_int> {
@@ -58,11 +80,9 @@ fn session() -> Result<Session, c_int> {
     let st = unsafe { &mut *STATE.get() };
     if st.0 == 0 {
         st.0 = 2;
-        if let Some([req, reply, frame]) = xstd::env::get(b"XERNEL_VFS").and_then(parse_slots) {
-            if let Ok(va) = xstd::shm::map(frame) {
-                st.1 = Session { req, reply, frame: va };
-                st.0 = 1;
-            }
+        if let Some(sess) = connect() {
+            st.1 = sess;
+            st.0 = 1;
         }
     }
     if st.0 == 1 {
@@ -87,8 +107,9 @@ fn call(op: u64, mut req: Request, path: &[u8], data: &[u8]) -> Result<u64, c_in
         core::ptr::copy_nonoverlapping(path.as_ptr(), base.add(vfs::PATH_OFF), path.len());
         core::ptr::copy_nonoverlapping(data.as_ptr(), base.add(vfs::DATA_OFF), data.len().min(vfs::DATA_MAX));
     }
-    xstd::ipc::send(s.req, op, xstd::ipc::NO_CAP).map_err(|_| errno::EIO)?;
-    let w = xstd::ipc::recv(s.reply, xstd::ipc::NO_CAP).map_err(|_| errno::EIO)? as i64;
+    let mut m = xstd::ipc::Msg::new(op);
+    xstd::ipc::call(s.req, &mut m, xstd::ipc::NO_CAP, xstd::ipc::NO_CAP).map_err(|_| errno::EIO)?;
+    let w = m.word as i64;
     if w < 0 {
         Err(w.unsigned_abs() as c_int)
     } else {

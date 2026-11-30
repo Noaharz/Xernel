@@ -1,0 +1,17 @@
+[package]
+name = "names"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Name server — publish and look up capabilities by name"
+
+[[bin]]
+name = "names"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+xabi = { path = "../../libs/xabi" }
+xstd = { path = "../../libs/xstd" }

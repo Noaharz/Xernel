@@ -8,7 +8,7 @@ steht auf Xernels **eigenen** Syscalls — keine Linux-Emulation, kein glibc-Erb
 C-Programm -> xlibc (C-ABI, errno) -> xstd (native Rust-API) -> xabi (Syscall-Nummern, `syscall`) -> Kernel
 ```
 
-Stand 0.33.0: ein Fundament, keine vollständige libc. Verifiziert durch
+Stand 0.34.0: ein Fundament, keine vollständige libc. Verifiziert durch
 `userland/libctest` (52 Prüfungen, läuft bei jedem `cargo xtask run --test`).
 
 ## Was es gibt
@@ -37,10 +37,14 @@ Eine nicht unterstützte Konvertierung wird wörtlich ausgegeben.
 ## Semantik, die man kennen muss
 
 - **Deskriptoren:** 0 (Tastatur), 1 und 2 (serielle Konsole) sind fest; ab 3
-  sind es Dateien beim VFS-Server. Die Sitzung findet xlibc über die
-  Umgebungsvariable `XERNEL_VFS=<req>,<reply>,<frame>` (Cap-Slots, die der
-  Elternprozess gesetzt hat). Ohne sie liefert jeder Dateiaufruf `ENOSYS` —
-  es gibt kein ambientes Dateisystem.
+  sind es Dateien beim VFS-Server. xlibc findet ihn selbst: die
+  Umgebungsvariable `XERNEL_NAMES=<slot>` nennt den Cap zum Namensdienst, dort
+  steht `"vfs"`; xlibc öffnet beim ersten Dateizugriff eine Sitzung. Ohne
+  Namensdienst liefert jeder Dateiaufruf `ENOSYS` — es gibt kein ambientes
+  Dateisystem.
+- **Cap-Slots:** xlibc belegt 61–63 selbst (VFS, Sitzung, Rahmen) und vergibt
+  32–60 über `xernel_slot_alloc()`. Ein Programm sollte eigene feste Slots
+  unterhalb von 32 wählen.
 - **Dateisystem:** flüchtige Ramdisk; max. 1 MiB pro Datei, 32 offene Dateien
   pro Prozess. Kein Arbeitsverzeichnis (`getcwd` = "/", relative Pfade ab "/"),
   keine Rechte (`mode` wird ignoriert), keine Zeitstempel, kein `rename`.
@@ -56,6 +60,19 @@ Eine nicht unterstützte Konvertierung wird wörtlich ausgegeben.
   nie Speicher ans System zurück. `free` auf etwas, das keine lebende
   Allokation ist, bricht mit Meldung ab (Heuristik).
 - **Ein Thread pro Prozess** — Heap und `errno` sind ohne Lock.
+
+## Native Xernel-API für C
+
+Damit C-Code keine rohen Syscalls absetzt und nicht am Register-ABI hängt:
+
+| Header | Inhalt |
+|---|---|
+| `xernel/ipc.h` | `xernel_slot_alloc/free`, `xernel_endpoint_new`, `xernel_send`, `xernel_call`, `xernel_recv`, `xernel_reply`, `struct xernel_msg` (Wort + 104 Bytes); Namensdienst: `xernel_name_register/lookup/unregister` |
+| `xernel/proc.h` | `xernel_spawn(image, envp, XERNEL_SPAWN_SUSPENDED, &proc)`, `xernel_resume`, `xernel_wait`, `xernel_kill`, `xernel_cap_grant` |
+| `xernel/fault.h` | `xernel_fault_set` (Supervisor), `xernel_fault_watch_self` (Selbstanmeldung), `xernel_fault_parse`, `xernel_fault_info`, `struct xernel_fault` |
+
+Rückgabe: `0`/Wert oder `-1` + `errno`. Lehnt der Kernel ab, gibt es keinen
+Grund — xlibc meldet `EPERM` (fast immer eine fehlende Capability).
 
 ## Ein C-Programm bauen
 
@@ -84,5 +101,5 @@ per `SPAWN`/`SPAWN_ENV` mit diesem Index.
 
 Gleitkomma, `scanf`, `rename`, `dup`, Arbeitsverzeichnis, Pipes, Wanduhr und `nanosleep`, `signal.h`,
 `setjmp`/`longjmp`, `math.h`, Locale/`wchar`, Threads. Die nächsten Hebel sind
-ein Namensdienst (dann findet xlibc den Datei-Server ohne Umgebungsvariable),
-XernelFS hinter dem VFS (persistente Dateien) und ein argv-Transport in `SPAWN`.
+Threads (dann auch Locks in malloc/stdio), XernelFS hinter dem VFS (persistente
+Dateien) und ein argv-Transport in `SPAWN`.

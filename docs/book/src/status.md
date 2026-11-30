@@ -39,7 +39,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 41 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 46 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -137,6 +137,15 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   Aufspaltung des kombinierten Service-Hosts (FS+Net) in eigene Server-Crates
   (Ticket #5).
 
+- **Namensdienst + Call/Reply (seit 0.34):** `servers/names` bildet Namen auf
+  Capabilities ab (anmelden, nachschlagen, abmelden — Abmelden nur durch den
+  Anmelder). `CALL`/`RECV_MSG`/`REPLY` mit einmaliger Reply-Cap und bis zu 104
+  Bytes Nutzlast ersetzen Antwort-Endpoints pro Client. Ein Programm bekommt
+  nur noch einen Cap zum Namensdienst und findet den Dateiserver selbst. Budget
+  wird per `UNTYPED_SPLIT` geteilt und **verschoben**, nie kopiert; Images
+  werden per Namen gefunden (`IMAGE_FIND`). Native C-API: `<xernel/ipc.h>`,
+  `<xernel/proc.h>`, `<xernel/fault.h>` — inkl. Selbstanmeldung für
+  Absturzberichte.
 - **Dateien (seit 0.33):** der VFS-Server (`servers/vfs`) läuft als **eigenes
   Programm-Image** und bedient eine Ramdisk mit Verzeichnisbaum (`/bin /home
   /tmp /etc`). Clients unterscheidet er über **badged Endpoint-Caps**
@@ -203,6 +212,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.31.0 Zeit | **Kalibrierte Zeit + Systeminfo:** LAPIC gegen PIT gemessen, `CLOCK_NS` (32) monoton in ns, `SYSINFO_STR` (33) für Version und CPU-Name, `SYSINFO` 3–5 (CPUs, Tick-ns, Auflösung); xlibc `clock_gettime`/`clock_getres`/`sysconf`/`uname` |
 | 0.32.0 Fehlerkanal | **Supervisor erfährt, warum ein Kind starb:** `ENDPOINT_NEW` (34, Untyped-gated), `FAULT_SET` (35), `FAULT_INFO` (36), `RESUME` (37) + `SPAWN_SUSPENDED`; die Fault-Meldung trägt eine `Process`-Cap; Endpoint-Tabelle dynamisch (max. 256); xlibc `sysconf(_SC_PHYS_PAGES/_SC_AVPHYS_PAGES)` |
 | 0.33.0 VFS | **Dateien + erster Server als eigenes Image:** `servers/vfs` (Ramdisk, Verzeichnisse, per-Client-fd-Tabelle) als Boot-Image 2; badged Endpoints (`CAP_MINT` 38, `RECV_BADGED` 39), `CAP_MOVE` (40), `CAP_DELETE` (41); Heap nach `xstd::heap` (eine Implementierung für Rust und C); xlibc-Dateien mit glibc-Layout für `stat`/`dirent` und glibc-Werten für `O_*`/errno |
+| 0.34.0 Namensdienst | **Programme finden sich selbst:** `servers/names` (Image per Name), `CALL`/`RECV_MSG`/`REPLY` mit Reply-Cap und Kurz-Nachrichten (42–44), `UNTYPED_SPLIT` (45) + Untyped wird verschoben statt kopiert (Budget-Verdopplung behoben), `IMAGE_FIND` (46), `FAULT_SET(SELF)`; VFS meldet sich als \"vfs\" an, Sitzungen per Call; C-API `<xernel/*.h>`; Kernel-Stacks toter Prozesse werden zurückgegeben |
 
 ## XOS — das erste OS auf Xernel
 
@@ -227,13 +237,12 @@ Aussage in diesem Dokument ausschließlich für x86_64.
   per Cap — Port-I/O, `IOMAP` und `DMA_ALLOC` sind gated, Grant zwischen
   Prozessen läuft seit 0.17
 - XMM-Save im Context-Switch (Adressraum-Trennung selbst läuft seit 0.11)
-- **Image-Auswahl per Index.** Es gibt jetzt zwei Images (`init.elf`,
-  `libctest.elf`), aber der Root kodiert den Index hart. Ab dem dritten Image
-  braucht es einen Namens-Lookup (`SYS_IMAGE_NAME`)
 - **Kein argv-Transport** in `SPAWN` (nur Environment) — C-Programme sehen
   `argc == 1`
-- Aufräumen nach dem Tod eines Prozesses: Frames, Adressraum und Capability-Space
-  eines beendeten Prozesses werden nicht freigegeben (gilt für `exit` wie für
-  `EXIT_FAULT`), und wer auf sein IPC-Endpoint wartet, erfährt nichts davon
+- Aufräumen nach dem Tod eines Prozesses: seit 0.34 wird der Kernel-Stack
+  zurückgegeben; Frames, Adressraum und Capability-Space bleiben belegt, und wer
+  auf sein IPC-Endpoint (oder eine Antwort per `CALL`) wartet, erfährt nichts
+  davon
+- **Kernel-Heap fest 1 MiB:** reicht nach den Fixes aus 0.34, wächst aber nicht
 - ELF-Loader vom Kernel in einen Root-Server verlagern
 - Tastatur: Shift/Modifier; IO-APIC-Basis aus ACPI statt hartkodiert

@@ -110,6 +110,11 @@ impl CapEntry {
     /// An `Endpoint` capability naming kernel endpoint `id` — the rendezvous
     /// point for IPC. The holder may send to and receive from that endpoint;
     /// without the capability there is no way to name it.
+    /// A one-shot `Reply` capability: may answer call `seq` of process `pid`.
+    pub const fn reply(pid: u64, seq: u64) -> Self {
+        Self { cap_type: CapType::Reply, object: pid, badge: seq }
+    }
+
     pub const fn endpoint(id: u64) -> Self {
         Self::new(CapType::Endpoint, id)
     }
@@ -184,6 +189,11 @@ impl CNode {
 
     fn slot(&self, index: usize) -> Result<&Option<CapEntry>, CapError> {
         self.slots.get(index).ok_or(CapError::InvalidCap)
+    }
+
+    /// Does `index` name an existing slot that is empty?
+    pub fn is_free(&self, index: usize) -> bool {
+        matches!(self.slots.get(index), Some(None))
     }
 
     /// Read the capability in `index`, if any.

@@ -29,4 +29,7 @@ pub enum CapType {
     /// Authority over one process: kill it, read its log, wait for its exit,
     /// and grant capabilities into its CSpace. Handed to the parent by `SPAWN`.
     Process = 12,
+    /// One-shot right to answer a `CALL` (handed out by `RECV_MSG`, consumed
+    /// by `REPLY`).
+    Reply = 13,
 }

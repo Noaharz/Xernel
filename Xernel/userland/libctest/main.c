@@ -20,6 +20,9 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include <xernel/fault.h>
+#include <xernel/ipc.h>
+#include <xernel/proc.h>
 
 static int failures;
 static int checks;
@@ -343,6 +346,78 @@ static void test_files(void) {
     check(fails_with(stat("/tmp/t", &st), ENOENT), "Verzeichnis weg");
 }
 
+/* Slot in a child where the parent puts the endpoint it should use. */
+#define CHILD_EP_SLOT 40
+
+/* Child roles: run instead of the test suite when LIBCTEST_ROLE is set. */
+static int child_role(const char *role) {
+    if (strcmp(role, "echo") == 0) {
+        /* Answer one call: the payload, upper-cased. */
+        struct xernel_msg m;
+        xernel_slot_t reply;
+        if (xernel_recv(CHILD_EP_SLOT, &m, 0, &reply) != 0 || reply == XERNEL_NO_CAP) return 1;
+        for (uint64_t i = 0; i < m.len; i++) m.data[i] = (uint8_t)toupper(m.data[i]);
+        m.word += 1;
+        return xernel_reply(reply, &m, XERNEL_NO_CAP) == 0 ? 0 : 2;
+    }
+    if (strcmp(role, "crash_self") == 0) {
+        /* Register MYSELF for crash reports, then crash. No supervisor setup. */
+        if (xernel_fault_watch_self(CHILD_EP_SLOT) != 0) return 3;
+        *(volatile int *)0x50000000 = 1;
+        return 4; /* unreachable */
+    }
+    return 99;
+}
+
+static void test_native_api(void) {
+    xernel_slot_t ep, found, child, cap, none;
+
+    check(xernel_endpoint_new(&ep) == 0 && ep != XERNEL_NO_CAP, "xernel_endpoint_new (eigenes Budget)");
+
+    /* Name service from C. */
+    check(xernel_name_register("libctest.echo", ep) == 0, "xernel_name_register");
+    errno = 0;
+    check(xernel_name_register("libctest.echo", ep) == -1 && errno == EEXIST, "doppelt registrieren -> EEXIST");
+    check(xernel_name_lookup("libctest.echo", &found) == 0 && found != XERNEL_NO_CAP, "xernel_name_lookup");
+    xernel_slot_free(found);
+    check(xernel_name_unregister("libctest.echo") == 0, "xernel_name_unregister");
+    errno = 0;
+    check(xernel_name_lookup("libctest.echo", &found) == -1 && errno == ENOENT, "nach unregister -> ENOENT");
+
+    /* Call/Reply: a child serves one call on our endpoint. */
+    char *echo_env[] = {"LIBCTEST_ROLE=echo", 0};
+    long pid = xernel_spawn("libctest.elf", echo_env, XERNEL_SPAWN_SUSPENDED, &child);
+    check(pid > 0 && xernel_cap_grant(child, ep, CHILD_EP_SLOT) == 0 && xernel_resume(child) == 0,
+          "xernel_spawn (angehalten) + cap_grant + resume");
+    struct xernel_msg m = {.word = 41, .len = 6};
+    memcpy(m.data, "xernel", 6);
+    check(xernel_call(ep, &m, XERNEL_NO_CAP, &none) == 0 && m.word == 42 && m.len == 6 &&
+              memcmp(m.data, "XERNEL", 6) == 0 && none == XERNEL_NO_CAP,
+          "xernel_call: Antwort vom Echo-Kind");
+    check(xernel_wait(child) == 0, "Echo-Kind beendet, Exit 0");
+    xernel_slot_free(child);
+
+    /* Self-registered crash report: the child routes its OWN faults to us. */
+    char *crash_env[] = {"LIBCTEST_ROLE=crash_self", 0};
+    pid = xernel_spawn("libctest.elf", crash_env, XERNEL_SPAWN_SUSPENDED, &child);
+    check(pid > 0 && xernel_cap_grant(child, ep, CHILD_EP_SLOT) == 0 && xernel_resume(child) == 0,
+          "Absturz-Kind gestartet");
+    uint64_t kind = 0, fpid = 0;
+    struct xernel_fault f = {0};
+    check(xernel_recv(ep, &m, &cap, 0) == 0 && xernel_fault_parse(m.word, &kind, &fpid) &&
+              kind == XERNEL_FAULT_PAGE && (long)fpid == pid,
+          "Selbstanmeldung: Absturzmeldung kommt an");
+    check(cap != XERNEL_NO_CAP && xernel_fault_info(cap, &f) == 0 && f.addr == 0x50000000 &&
+              f.vector == 14,
+          "xernel_fault_info: Adresse + Vektor");
+    check(xernel_wait(child) == 256, "Absturz-Kind: Exit 256");
+    printf("   [libctest] Absturzbericht per Selbstanmeldung: pid %ld, Art %lu, Adresse %#lx, ip %#lx\n",
+           pid, (unsigned long)f.kind, (unsigned long)f.addr, (unsigned long)f.ip);
+    xernel_slot_free(cap);
+    xernel_slot_free(child);
+    xernel_slot_free(ep);
+}
+
 /* atexit handlers run last-registered-first. The second one sets a flag the
  * first one checks; a wrong order turns into exit status 99. */
 static int second_ran;
@@ -353,6 +428,8 @@ static void first_registered(void) {
 static void second_registered(void) { second_ran = 1; }
 
 int main(int argc, char **argv, char **envp) {
+    const char *role = getenv("LIBCTEST_ROLE");
+    if (role) return child_role(role);
     printf("   [libctest] C-Programm laeuft auf Xernel (pid %d)\n", getpid());
     atexit(first_registered);
     atexit(second_registered);
@@ -364,6 +441,7 @@ int main(int argc, char **argv, char **envp) {
     test_env_and_io(argc, argv, envp);
     test_time_and_sysinfo();
     test_files();
+    test_native_api();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

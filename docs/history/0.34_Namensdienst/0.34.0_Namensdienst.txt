@@ -1,0 +1,195 @@
+================================================================================
+0.34.0 — NAMENSDIENST: PROGRAMME FINDEN SICH SELBST
+================================================================================
+
+Zeitraum:      2026-11-30
+Ergebnis:      Ein Programm bekommt von seinem Elternprozess nur noch EINEN Cap —
+               den zum Namensdienst — und findet darüber alles Weitere selbst:
+               xlibc schlägt "vfs" nach und öffnet seine Datei-Sitzung allein.
+               Dafür kamen allgemeine Primitive dazu: CALL/RECV_MSG/REPLY mit
+               einmaliger Reply-Capability und bis zu 104 Bytes Nutzlast,
+               UNTYPED_SPLIT (Budget teilen und verschieben — die Budget-
+               Verdopplung beim Kopieren ist behoben), IMAGE_FIND (Images per
+               Name) und FAULT_SET(SELF) (Absturzberichte per Selbstanmeldung).
+               C-Programme bekommen eine native API: <xernel/ipc.h>,
+               <xernel/proc.h>, <xernel/fault.h>.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Bis 0.33 musste der Root jede Verbindung von Hand verdrahten: für jeden Client
+eine Badge minten, eine Antwort-Endpoint und einen Rahmen anlegen, alles in
+feste Slots des Kindes legen und den Ort per Umgebungsvariable mitteilen. Das
+skaliert nicht, und ein Programm konnte nichts finden, was ihm sein Eltern-
+prozess nicht ausdrücklich hingelegt hatte.
+
+Ein Namensdienst löst das, ohne ambiente Autorität einzuführen: man erreicht
+ihn nur über einen Cap, den man bekommen hat, und man bekommt dort genau die
+Caps zurück, die jemand veröffentlicht hat — nicht mehr.
+
+Beim Bauen fehlten darunter drei allgemeine Dinge:
+- Antworten. Jede Anfrage brauchte eine eigene Antwort-Endpoint pro Client,
+  und Nachrichten waren ein einziges Wort — ein Name passt da nicht hinein.
+  Lösung nach seL4: CALL blockiert bis zur Antwort, der Empfänger bekommt eine
+  EINMALIGE Reply-Capability für genau diesen Aufruf.
+- Budget für Server. Ein Dateiserver, der Sitzungen selbst anlegt, braucht
+  eigenes Untyped. Bisher kopierten SEND und CAP_GRANT jede Cap — auch Untyped,
+  was das Budget verdoppelte (in 0.33 als Lücke notiert).
+- Images per Name. Mit dem vierten Boot-Modul verschob sich vfs.elf von Index
+  2 auf 3; genau das hatte 0.29 vorhergesagt.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Call/Reply (kernel/src/endpoint.rs, process.rs, syscall.rs)
+   - Eine Endpoint-Nachricht ist jetzt { Wort, Cap, Badge, bis zu 104 Bytes,
+     Aufrufer (pid, seq) }. Format für User-Space: xabi::ipc::Msg (128 Bytes).
+   - CALL (42): begin_call() erhöht die Sequenznummer des Aufrufers, die
+     Nachricht geht mit (pid, seq) in die Queue, der Aufrufer blockiert auf
+     BlockReason::Reply(pid), bis take_reply() etwas liefert.
+   - RECV_MSG (43): prüft ZUERST, dass Ziel- und Reply-Slot frei sind (sonst
+     ginge eine Nachricht verloren), legt dann eine Reply-Cap (CapType::Reply
+     = 13, object = pid, badge = seq) in den Reply-Slot.
+   - REPLY (44): verbraucht die Reply-Cap; deliver_reply() nimmt die Antwort
+     nur an, wenn der Aufrufer noch lebt, noch auf GENAU diese seq wartet und
+     noch keine Antwort hat. Eine alte oder kopierte Reply-Cap greift ins Leere.
+   - Kommt ein Call bei einem alten RECV an (kann nicht antworten) oder ohne
+     Reply-Slot, antwortet der Kernel sofort mit u64::MAX — kein Aufrufer
+     hängt für immer.
+   - Reply- und Untyped-Caps lassen sich nicht in Nachrichten mitschicken.
+
+2. Budget teilen statt kopieren
+   - UNTYPED_SPLIT (45): Budget aus einer Untyped-Cap in eine neue verschieben.
+   - SEND lehnt Untyped ab, CAP_GRANT VERSCHIEBT Untyped (die Quelle wird
+     geleert). Die Summe des Budgets im System kann nicht mehr wachsen.
+
+3. IMAGE_FIND (46): Name -> Boot-Image-Index. init, xlibc (xernel_spawn) und
+   Tests benutzen nur noch Namen.
+
+4. Selbstanmeldung für Absturzberichte
+   FAULT_SET akzeptiert xabi::nr::SELF (u64::MAX − 1): ein Prozess meldet seine
+   EIGENEN Faults an einen Endpoint, den er erreichen kann — etwa einen per
+   Namen gefundenen Berichtsdienst. Das gibt niemandem neue Rechte, braucht
+   also keine Process-Cap.
+
+5. Der Namensdienst (servers/names, eigenes Image)
+   REGISTER (Name im Payload, Cap mit der Nachricht; wer zuerst kommt),
+   LOOKUP (Antwort trägt eine Kopie der Cap), UNREGISTER (nur mit der Badge
+   des Anmelders). Unbadged Anfragen werden abgewiesen. 40 Einträge, Namen bis
+   64 Bytes. Protokoll und Client-Funktionen: libs/xstd/src/names.rs.
+
+6. Der Dateiserver meldet sich selbst an (servers/vfs)
+   Er bekommt vom Root nur Namensdienst-Cap (Slot 6) und 96 KiB Budget
+   (Slot 7, verschoben), legt seine Endpoint an und registriert sich als "vfs".
+   Ein Client öffnet mit CALL(OP_SESSION) eine Sitzung (bekommt eine badged
+   Cap) und holt mit CALL(OP_ATTACH_FRAME) die geteilte Seite, die der Server
+   aus seinem eigenen Budget bezahlt. Anfragen sind CALLs; Antwort-Endpoints
+   pro Client gibt es nicht mehr.
+
+7. xlibc
+   - Die Datei-Sitzung entsteht selbsttätig über XERNEL_NAMES=<slot>
+     (XERNEL_VFS ist weg). xlibc nutzt die Slots 61–63 selbst.
+   - Native C-API (libs/xlibc/src/xernel.rs, include/xernel/*.h):
+     Slot-Verwaltung (32–60), Endpoints, send/call/recv/reply, Namensdienst,
+     spawn/resume/wait/kill/cap_grant, Fehlerkanal inkl. watch_self.
+
+8. Ein Kernel-Speicherleck, das dabei sichtbar wurde
+   Mit Namensdienst, VFS und zwei C-Kindern lief der feste 1-MiB-Kernel-Heap
+   über ("memory allocation of 65536 bytes failed"). Ursache: jeder Prozess
+   reservierte sofort 64 KiB Log-Puffer, und Kernel-Stacks toter Prozesse
+   wurden nie zurückgegeben. Jetzt wächst der Log-Puffer bei Bedarf, und beim
+   nächsten SPAWN gibt reap_stacks() die Stacks beendeter Prozesse frei (beim
+   exit selbst geht das nicht — der Prozess läuft dort noch auf seinem Stack).
+   Den Heap einfach zu vergrößern hätte das Leck nur verschoben.
+
+9. Version: KERNEL_VERSION = "0.34.0".
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+[xernel] image 2: names.elf (…)
+[xernel] image 3: vfs.elf (…)
+ Dienste: names.elf = Image 2, vfs.elf = Image 3 (per IMAGE_FIND)
+[names] bereit
+[vfs] bereit als "vfs": Ramdisk mit /bin /home /tmp /etc
+[cap] DENY send of Untyped (would duplicate budget; use UNTYPED_SPLIT)
+   Budget verschoben (nicht kopiert): ja, SEND von Untyped: verweigert
+   lookup("vfs"): gefunden, lookup("gibtsnicht") = -2, register("vfs") doppelt = -17, fremdes unregister = -1
+   Namensdienst — ok
+ xlibc-Demo: libctest.elf (Image 1) mit Namensdienst-Cap + 4 KiB Budget starten
+   [libctest] Absturzbericht per Selbstanmeldung: pid 8, Art 1, Adresse 0x50000000, ip 0x400079
+   [libctest] 104/104 Pruefungen bestanden
+   libctest (pid 6) beendet, Exit-Code 0 — xlibc-Test BESTANDEN
+ Dienste beendet
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+Die 13 neuen C-Prüfungen (über <xernel/*.h>): Endpoint aus eigenem Budget,
+Namensdienst anmelden/doppelt (EEXIST)/nachschlagen/abmelden/danach ENOENT,
+sich selbst als Echo-Kind spawnen (angehalten, Cap granten, starten),
+xernel_call mit Antwort vom Kind (Wort+1, Payload in Großbuchstaben), Kind
+endet mit 0; zweites Kind meldet sich per xernel_fault_watch_self selbst an
+und stürzt ab — Meldung kommt an, fault_info liefert Adresse und Vektor 14,
+Exit 256. Alle 91 Prüfungen der vorigen Phasen laufen unverändert weiter —
+jetzt über den Namensdienst statt über fest verdrahtete Slots.
+
+Gegenprobe (zwei Sabotagen in einem Lauf, danach zurück):
+- Namensdienst prüft beim Abmelden den Besitzer nicht mehr
+- CAP_GRANT kopiert Untyped wieder
+   Budget verschoben (nicht kopiert): NEIN, SEND von Untyped: verweigert
+   ... fremdes unregister = -0
+   Namensdienst — FEHLER
+[xernel] boot-test: root exited with Some(1) — FAILED
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Stirbt ein Server, während jemand in CALL auf ihn wartet, wartet der
+  Aufrufer für immer (es gibt noch keine Benachrichtigung über tote Prozesse).
+- Der Namensdienst ist flach (keine Verzeichnisse/Rechte pro Name) und
+  flüchtig; ein toter Anmelder hinterlässt seinen Eintrag.
+- Kurznachrichten sind auf 104 Bytes begrenzt; größere Daten gehen weiter über
+  geteilte Seiten.
+- Server werden im Test per KILL beendet — einen geordneten Shutdown-Ablauf
+  gibt es nicht (die Server halten noch keinen ungesicherten Zustand).
+- VFS-Sitzungen werden nie geschlossen; 96 KiB Budget reichen für 5 Sitzungen.
+- SPAWN selbst ist weiterhin nicht gated: jeder Prozess kann jedes Boot-Image
+  starten (nur mit den Caps, die er hat). Ein "Image"-Cap wäre die saubere Form.
+- Der Kernel-Heap ist fest 1 MiB; Adressraum, Frames und CSpace toter
+  Prozesse werden weiterhin nicht freigegeben (nur ihr Kernel-Stack).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/endpoint.rs        -> Message mit Payload und Aufrufer
+Xernel/kernel/src/process.rs         -> BlockReason::Reply, call_seq/reply,
+                                        begin_call/take_reply/deliver_reply,
+                                        Untyped-Split, reap_stacks, Log lazy
+Xernel/kernel/src/cap.rs             -> CapEntry::reply, CNode::is_free
+Xernel/kernel/src/syscall.rs         -> CALL, RECV_MSG, REPLY, UNTYPED_SPLIT,
+                                        IMAGE_FIND, FAULT_SET(SELF), Untyped
+                                        nicht senden / beim Grant verschieben
+Xernel/libs/xabi/src/{nr,cap,lib}.rs -> Nummern 42–46, SELF, CapType::Reply,
+                                        ipc::Msg
+Xernel/libs/xstd/src/names.rs        -> NEU: Namensdienst-Protokoll
+Xernel/libs/xstd/src/{lib,vfs}.rs    -> call/recv_msg/reply, spawn, image_find,
+                                        kill, fault_*, untyped_split; VFS-Sitzung
+Xernel/servers/names/                -> NEU: der Namensdienst
+Xernel/servers/vfs/src/main.rs       -> Selbstanmeldung, Sitzungen per CALL
+Xernel/libs/xlibc/src/xernel.rs      -> NEU: native C-API
+Xernel/libs/xlibc/include/xernel/    -> NEU: ipc.h, proc.h, fault.h
+Xernel/libs/xlibc/src/fs.rs          -> Sitzung über den Namensdienst
+Xernel/userland/init/src/main.rs     -> services_start/stop, Regelprüfungen
+Xernel/userland/libctest/main.c      -> test_native_api(), Kind-Rollen
+Xernel/xtask/src/main.rs, boot/limine.cfg, Cargo.toml -> names.elf
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md -> nachgezogen

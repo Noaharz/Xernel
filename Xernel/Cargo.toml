@@ -9,6 +9,7 @@ members = [
     "libs/xlibc",
     "servers/rootserver",
     "servers/vfs",
+    "servers/names",
     "servers/netstack",
     "servers/disp",
     "servers/pm",

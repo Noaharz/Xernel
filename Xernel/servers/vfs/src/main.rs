@@ -4,10 +4,11 @@
 //! VFS server — the first Xernel server that is its own program image.
 //!
 //! Serves a hierarchical in-memory file system (a ramdisk) over the protocol
-//! in `xstd::vfs`. Clients are told apart by the badge of their request
-//! endpoint cap — the kernel stamps it on every message, so a client cannot
-//! pose as another. Each client has its own fd table, reply endpoint and
-//! shared frame.
+//! in `xstd::vfs`. It publishes itself as `"vfs"` at the name service; a
+//! client that looks it up opens a session (`OP_SESSION`) and gets back its own
+//! **badged** cap — the kernel stamps that badge on every later message, so a
+//! client cannot pose as another — and a shared frame, paid from this server's
+//! own Untyped budget. Requests are `CALL`s; the answer comes with `REPLY`.
 //!
 //! Contents are volatile: the ramdisk lives as long as this process. The
 //! persistent XernelFS on virtio-blk still lives in `init` (it needs the block
@@ -18,18 +19,24 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use xstd::ipc::{self, Msg};
 use xstd::vfs::{self, err, flags::*, DirEntry, Request, Stat};
-use xstd::{io, ipc, process, shm};
+use xstd::{io, names, process, shm};
 
 #[global_allocator]
 static HEAP: xstd::heap::Heap = xstd::heap::Heap;
 
-/// Slot the root grants our request endpoint into.
-const REQ_EP: u64 = 6;
-/// Caps arriving with a message land here first, then get filed per client.
+/// Slots the parent fills: a badged cap to the name service, and our budget.
+const NAMES: u64 = 6;
+const _BUDGET: u64 = 7;
+/// Our own service endpoint (created at start, published as "vfs").
+const SERVICE_EP: u64 = 8;
+/// A cap arriving with a message, and the reply cap of the current call.
 const SCRATCH: u64 = 9;
-/// Per-client cap slots: frame at `CLIENT_SLOTS + 2b`, reply at `+ 2b + 1`.
-const CLIENT_SLOTS: u64 = 10;
+const REPLY: u64 = 10;
+/// Per-client slots: frame at `CLIENT_SLOTS + 2b`, the client's badged cap at
+/// `+ 2b + 1` (kept so the server can hand it out again on a repeated SESSION).
+const CLIENT_SLOTS: u64 = 16;
 const MAX_CLIENTS: usize = 16;
 const MAX_FDS: usize = 32;
 /// Cap on one file's size, so one client cannot eat all RAM in one write.
@@ -213,14 +220,13 @@ struct Fd {
 }
 
 struct Client {
-    frame: u64, // mapped address, 0 = not attached yet
-    reply: bool,
+    frame: u64, // mapped address, 0 = no session
     fds: [Option<Fd>; MAX_FDS],
 }
 
 impl Client {
     const fn new() -> Self {
-        Self { frame: 0, reply: false, fds: [None; MAX_FDS] }
+        Self { frame: 0, fds: [None; MAX_FDS] }
     }
 }
 
@@ -228,7 +234,7 @@ const fn frame_slot(b: usize) -> u64 {
     CLIENT_SLOTS + 2 * b as u64
 }
 
-const fn reply_slot(b: usize) -> u64 {
+const fn badge_slot(b: usize) -> u64 {
     CLIENT_SLOTS + 2 * b as u64 + 1
 }
 
@@ -380,49 +386,63 @@ fn seed(fs: &mut Fs) {
     }
 }
 
+fn answer(word: i64, cap: u64) {
+    let _ = ipc::reply(REPLY, &Msg::new(word as u64), cap);
+}
+
+/// A new client: mint its badge, give it a frame from our budget.
+fn open_session(srv: &mut Server) -> Result<usize, i64> {
+    let b = (vfs::FIRST_CLIENT_BADGE as usize..MAX_CLIENTS)
+        .find(|&b| srv.clients[b].frame == 0)
+        .ok_or(err::EMFILE)?;
+    ipc::mint(SERVICE_EP, badge_slot(b), b as u64).map_err(|_| err::EIO)?;
+    let va = shm::alloc(vfs::FRAME_PAGES, frame_slot(b)).map_err(|_| {
+        let _ = ipc::cap_delete(badge_slot(b));
+        err::ENOMEM
+    })?;
+    srv.clients[b].frame = va;
+    Ok(b)
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut srv = Server { fs: Fs::new(), clients: (0..MAX_CLIENTS).map(|_| Client::new()).collect() };
     seed(&mut srv.fs);
-    log("[vfs] bereit: Ramdisk mit /bin /home /tmp /etc\n");
+    if ipc::endpoint_new(SERVICE_EP).is_err() || names::register(NAMES, b"vfs", SERVICE_EP).is_err() {
+        log("[vfs] konnte mich nicht beim Namensdienst anmelden — Ende\n");
+        process::exit(1);
+    }
+    log("[vfs] bereit als \"vfs\": Ramdisk mit /bin /home /tmp /etc\n");
+    let mut m = Msg::new(0);
     loop {
-        let Ok((word, badge)) = ipc::recv_badged(REQ_EP, SCRATCH) else {
-            log("[vfs] kein Request-Endpoint — Ende\n");
+        let _ = ipc::cap_delete(SCRATCH);
+        let _ = ipc::cap_delete(REPLY);
+        if ipc::recv_msg(SERVICE_EP, &mut m, SCRATCH, REPLY).is_err() {
+            log("[vfs] Empfang fehlgeschlagen — Ende\n");
             process::exit(1);
-        };
-        let b = badge as usize;
-        if b == 0 || b >= MAX_CLIENTS {
-            let _ = ipc::cap_delete(SCRATCH); // unbadged / unknown: ignore
+        }
+        let b = m.badge as usize;
+        if b == 0 {
+            // The published (unbadged) cap can only open sessions.
+            match m.word {
+                vfs::OP_SESSION => match open_session(&mut srv) {
+                    Ok(b) => answer(b as i64, badge_slot(b)),
+                    Err(e) => answer(-e, ipc::NO_CAP),
+                },
+                _ => answer(-err::EPERM, ipc::NO_CAP),
+            }
             continue;
         }
-        match word {
-            vfs::OP_ATTACH_FRAME => {
-                if srv.clients[b].frame == 0 && ipc::cap_move(SCRATCH, frame_slot(b)).is_ok() {
-                    srv.clients[b].frame = shm::map(frame_slot(b)).unwrap_or(0);
-                }
-                let _ = ipc::cap_delete(SCRATCH);
-                continue;
-            }
-            vfs::OP_ATTACH_REPLY => {
-                if !srv.clients[b].reply && ipc::cap_move(SCRATCH, reply_slot(b)).is_ok() {
-                    srv.clients[b].reply = true;
-                }
-                let _ = ipc::cap_delete(SCRATCH);
-                continue;
-            }
-            vfs::OP_SHUTDOWN if b as u64 == vfs::ADMIN_BADGE => {
-                log("[vfs] Shutdown angefordert — Ende\n");
-                process::exit(0);
-            }
-            _ => {}
+        if b >= MAX_CLIENTS || srv.clients[b].frame == 0 {
+            answer(-err::EPERM, ipc::NO_CAP);
+            continue;
         }
-        let _ = ipc::cap_delete(SCRATCH); // requests carry no caps
-        let c = &srv.clients[b];
-        if c.frame == 0 || !c.reply {
-            continue; // not attached: there is nowhere to answer
+        if m.word == vfs::OP_ATTACH_FRAME {
+            answer(0, frame_slot(b));
+            continue;
         }
-        let res = srv.handle(b, word);
-        let _ = ipc::send(reply_slot(b), res as u64, ipc::NO_CAP);
+        let res = srv.handle(b, m.word);
+        answer(res, ipc::NO_CAP);
     }
 }
 

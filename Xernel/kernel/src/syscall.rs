@@ -13,6 +13,8 @@ use alloc::string::String;
 
 use spin::Mutex;
 
+use crate::cap::CapEntry;
+
 use crate::{arch, mm::frame, println};
 
 /// Next free virtual address for device-MMIO mappings (`SYS_IOMAP`). Each
@@ -177,8 +179,9 @@ pub const SYS_SYSINFO_STR: u64 = 33;
 /// bytes against the caller's `Untyped` budget (kernel memory is authority too).
 pub const SYS_ENDPOINT_NEW: u64 = 34;
 /// `FAULT_SET(proc_slot, ep_slot) -> 0` — route fatal faults of the process
-/// named by the `Process` cap in `proc_slot` to the endpoint in `ep_slot`
-/// (`u64::MAX` = stop reporting). **Gated** on both caps.
+/// named by the `Process` cap in `proc_slot` (or of the caller itself with
+/// `xabi::nr::SELF`) to the endpoint in `ep_slot` (`u64::MAX` = stop
+/// reporting). **Gated** on both caps (no Process cap needed for SELF).
 pub const SYS_FAULT_SET: u64 = 35;
 /// `FAULT_INFO(proc_slot, out_ptr) -> 0` — write `[kind, addr, ip, error_code,
 /// vector]` (5×u64) about the fault that killed the process in `proc_slot`.
@@ -202,6 +205,29 @@ pub const SYS_CAP_MOVE: u64 = 40;
 /// `CAP_DELETE(slot) -> 0` — drop the capability in one of the caller's slots.
 /// Only this copy goes; copies elsewhere are untouched (no revocation yet).
 pub const SYS_CAP_DELETE: u64 = 41;
+/// `CALL(ep_slot, msg_ptr, cap_slot, recv_slot) -> 0` — send the message at
+/// `msg_ptr` (`xabi::ipc::Msg`: word + up to 104 bytes, + the cap in
+/// `cap_slot` unless `u64::MAX`) and block until the receiver `REPLY`s. The
+/// reply overwrites the message; a cap in the reply lands in `recv_slot`.
+/// A reply word of `u64::MAX` with no payload means "nobody could answer".
+pub const SYS_CALL: u64 = 42;
+/// `RECV_MSG(ep_slot, msg_ptr, dst_slot, reply_slot) -> 0` — block for one
+/// message; write it (with the sender's badge) to `msg_ptr`, put a granted cap
+/// into `dst_slot` and — if the sender is waiting in `CALL` — a one-shot
+/// `Reply` cap into `reply_slot`. Both slots must be free (or `u64::MAX`).
+pub const SYS_RECV_MSG: u64 = 43;
+/// `REPLY(reply_slot, msg_ptr, cap_slot) -> 0` — answer the call named by the
+/// `Reply` cap in `reply_slot` (the cap is consumed) with the message at
+/// `msg_ptr` and optionally the cap in `cap_slot`.
+pub const SYS_REPLY: u64 = 44;
+/// `UNTYPED_SPLIT(src_slot, dst_slot, bytes) -> 0` — move `bytes` of budget
+/// from the `Untyped` cap in `src_slot` into a new `Untyped` cap in `dst_slot`.
+/// The only way to pass budget on: `SEND`/`CAP_GRANT` refuse `Untyped`, because
+/// a copy would double it.
+pub const SYS_UNTYPED_SPLIT: u64 = 45;
+/// `IMAGE_FIND(name_ptr, len) -> index` — boot-image index of the module
+/// called `name` (e.g. "vfs.elf"), for `SPAWN`. `u64::MAX` if there is none.
+pub const SYS_IMAGE_FIND: u64 = 46;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -226,7 +252,9 @@ const _: () = {
     assert!(SYS_FAULT_SET == nr::FAULT_SET && SYS_FAULT_INFO == nr::FAULT_INFO);
     assert!(SYS_RESUME == nr::RESUME && SYS_CAP_MINT == nr::CAP_MINT);
     assert!(SYS_RECV_BADGED == nr::RECV_BADGED && SYS_CAP_MOVE == nr::CAP_MOVE);
-    assert!(SYS_CAP_DELETE == nr::CAP_DELETE);
+    assert!(SYS_CAP_DELETE == nr::CAP_DELETE && SYS_CALL == nr::CALL);
+    assert!(SYS_RECV_MSG == nr::RECV_MSG && SYS_REPLY == nr::REPLY);
+    assert!(SYS_UNTYPED_SPLIT == nr::UNTYPED_SPLIT && SYS_IMAGE_FIND == nr::IMAGE_FIND);
 };
 
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
@@ -257,7 +285,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.33.0";
+const KERNEL_VERSION: &str = "0.34.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -321,6 +349,18 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_ENDPOINT_NEW => sys_endpoint_new(args[0]),
         SYS_CAP_MINT => sys_cap_mint(args[0], args[1], args[2]),
         SYS_CAP_MOVE => sys_cap_move(args[0], args[1]),
+        SYS_CALL => sys_call(args[0], args[1], args[2], args[3]),
+        SYS_RECV_MSG => sys_recv_msg(args[0], args[1], args[2], args[3]),
+        SYS_REPLY => sys_reply(args[0], args[1], args[2]),
+        SYS_UNTYPED_SPLIT => {
+            if crate::process::current_untyped_split(args[0] as usize, args[1] as usize, args[2]) {
+                0
+            } else {
+                println!("[cap] DENY untyped_split (no Untyped in slot {}, too little budget, or slot {} taken)", args[0], args[1]);
+                u64::MAX
+            }
+        }
+        SYS_IMAGE_FIND => sys_image_find(args[0], args[1]),
         SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
             Some(_) => 0,
             None => u64::MAX,
@@ -579,6 +619,10 @@ fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
         None
     } else {
         match crate::process::current_cap_get(cap_slot as usize) {
+            Some(c) if c.cap_type == xabi::cap::CapType::Untyped => {
+                println!("[cap] DENY send of Untyped (would duplicate budget; use UNTYPED_SPLIT)");
+                return u64::MAX;
+            }
             Some(c) => Some(c),
             None => return u64::MAX, // nothing to grant from that slot
         }
@@ -607,7 +651,13 @@ fn sys_recv_inner(ep_slot: u64, out_ptr: u64, dst_slot: u64, badged: bool) -> u6
         return u64::MAX;
     };
     loop {
-        if let Some((word, cap, badge)) = crate::endpoint::try_recv(id as usize) {
+        if let Some(m) = crate::endpoint::try_recv(id as usize) {
+            let (word, cap, badge) = (m.word, m.cap, m.badge);
+            if let Some((pid, seq)) = m.caller {
+                // A one-word RECV cannot reply. Fail the call instead of
+                // leaving the caller parked forever.
+                crate::process::deliver_reply(pid, seq, crate::endpoint::Message::word(u64::MAX, None, 0));
+            }
             if let Some(c) = cap {
                 if dst_slot != u64::MAX && !crate::process::current_cap_install(dst_slot as usize, c)
                 {
@@ -879,7 +929,7 @@ fn sys_endpoint_new(dst_slot: u64) -> u64 {
         crate::process::current_refund_untyped(ENDPOINT_COST);
         return u64::MAX;
     };
-    if crate::process::current_cap_install(dst_slot as usize, crate::cap::CapEntry::endpoint(id as u64)) {
+    if crate::process::current_cap_install(dst_slot as usize, CapEntry::endpoint(id as u64)) {
         0
     } else {
         // Slot taken: the endpoint stays allocated but unreachable, like any
@@ -890,7 +940,14 @@ fn sys_endpoint_new(dst_slot: u64) -> u64 {
 }
 
 fn sys_fault_set(proc_slot: u64, ep_slot: u64) -> u64 {
-    let Some(pid) = process_target(proc_slot, "fault_set") else {
+    // A process may route its OWN faults anywhere it can send to — that grants
+    // nobody anything new. Doing it for another process needs its Process cap.
+    let target = if proc_slot == xabi::nr::SELF {
+        Some(crate::process::getpid())
+    } else {
+        process_target(proc_slot, "fault_set")
+    };
+    let Some(pid) = target else {
         return u64::MAX;
     };
     let ep = if ep_slot == u64::MAX {
@@ -925,6 +982,147 @@ fn sys_fault_info(proc_slot: u64, out_ptr: u64) -> u64 {
     0
 }
 
+fn read_msg(ptr: u64) -> Option<(u64, usize, [u8; crate::endpoint::MSG_DATA])> {
+    let b = user_slice(ptr, xabi::ipc::MSG_BYTES as u64)?;
+    let word = u64::from_le_bytes(b[0..8].try_into().ok()?);
+    let len = (u64::from_le_bytes(b[16..24].try_into().ok()?) as usize).min(crate::endpoint::MSG_DATA);
+    let mut data = [0u8; crate::endpoint::MSG_DATA];
+    data[..len].copy_from_slice(&b[24..24 + len]);
+    Some((word, len, data))
+}
+
+fn write_msg(ptr: u64, m: &crate::endpoint::Message) -> bool {
+    let Some(b) = user_slice_mut(ptr, xabi::ipc::MSG_BYTES as u64) else {
+        return false;
+    };
+    b[0..8].copy_from_slice(&m.word.to_le_bytes());
+    b[8..16].copy_from_slice(&m.badge.to_le_bytes());
+    b[16..24].copy_from_slice(&(m.len as u64).to_le_bytes());
+    b[24..24 + m.len].copy_from_slice(&m.data[..m.len]);
+    true
+}
+
+/// Fetch the cap a message should carry: none for `u64::MAX`, refuse Untyped.
+fn cap_to_send(cap_slot: u64) -> Result<Option<CapEntry>, ()> {
+    if cap_slot == u64::MAX {
+        return Ok(None);
+    }
+    match crate::process::current_cap_get(cap_slot as usize) {
+        Some(c) if c.cap_type == xabi::cap::CapType::Untyped || c.cap_type == xabi::cap::CapType::Reply => {
+            println!("[cap] DENY sending an Untyped/Reply cap in a message");
+            Err(())
+        }
+        Some(c) => Ok(Some(c)),
+        None => Err(()),
+    }
+}
+
+fn sys_call(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64) -> u64 {
+    let Some((id, badge)) = crate::process::current_endpoint(ep_slot as usize) else {
+        println!("[cap] DENY call (no Endpoint capability in slot {ep_slot})");
+        return u64::MAX;
+    };
+    let Some((word, len, data)) = read_msg(msg_ptr) else {
+        return u64::MAX;
+    };
+    let Ok(cap) = cap_to_send(cap_slot) else {
+        return u64::MAX;
+    };
+    let (pid, seq) = crate::process::begin_call();
+    let m = crate::endpoint::Message { word, cap, badge, len, data, caller: Some((pid, seq)) };
+    if !crate::endpoint::enqueue(id as usize, m) {
+        return u64::MAX;
+    }
+    crate::process::wake(crate::process::BlockReason::Endpoint(id as usize));
+    let reply = loop {
+        if let Some(r) = crate::process::take_reply() {
+            break r;
+        }
+        crate::process::block_on(crate::process::BlockReason::Reply(pid));
+    };
+    if let Some(c) = reply.cap {
+        if recv_slot != u64::MAX {
+            let _ = crate::process::current_cap_install(recv_slot as usize, c);
+        }
+    }
+    if write_msg(msg_ptr, &reply) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_recv_msg(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64) -> u64 {
+    let Some(id) = crate::process::current_endpoint_id(ep_slot as usize) else {
+        println!("[cap] DENY recv_msg (no Endpoint capability in slot {ep_slot})");
+        return u64::MAX;
+    };
+    // Check the destination slots BEFORE taking a message, so a bad slot
+    // never loses one.
+    for slot in [dst_slot, reply_slot] {
+        if slot != u64::MAX && !crate::process::current_slot_free(slot as usize) {
+            return u64::MAX;
+        }
+    }
+    if user_slice_mut(msg_ptr, xabi::ipc::MSG_BYTES as u64).is_none() {
+        return u64::MAX;
+    }
+    loop {
+        if let Some(m) = crate::endpoint::try_recv(id as usize) {
+            if let Some(c) = m.cap {
+                if dst_slot != u64::MAX {
+                    let _ = crate::process::current_cap_install(dst_slot as usize, c);
+                }
+            }
+            if let Some((pid, seq)) = m.caller {
+                if reply_slot == u64::MAX {
+                    crate::process::deliver_reply(pid, seq, crate::endpoint::Message::word(u64::MAX, None, 0));
+                } else {
+                    let _ = crate::process::current_cap_install(reply_slot as usize, CapEntry::reply(pid, seq));
+                }
+            }
+            write_msg(msg_ptr, &m);
+            return 0;
+        }
+        crate::process::block_on(crate::process::BlockReason::Endpoint(id as usize));
+    }
+}
+
+fn sys_reply(reply_slot: u64, msg_ptr: u64, cap_slot: u64) -> u64 {
+    match crate::process::current_cap_get(reply_slot as usize) {
+        Some(c) if c.cap_type == xabi::cap::CapType::Reply => {}
+        _ => {
+            println!("[cap] DENY reply (no Reply capability in slot {reply_slot})");
+            return u64::MAX;
+        }
+    }
+    let Some((word, len, data)) = read_msg(msg_ptr) else {
+        return u64::MAX;
+    };
+    let Ok(cap) = cap_to_send(cap_slot) else {
+        return u64::MAX;
+    };
+    // One-shot: the reply cap is consumed whether or not the caller still waits.
+    let Some(rc) = crate::process::current_cap_delete(reply_slot as usize) else {
+        return u64::MAX;
+    };
+    let m = crate::endpoint::Message { word, cap, badge: 0, len, data, caller: None };
+    if crate::process::deliver_reply(rc.object, rc.badge, m) {
+        0
+    } else {
+        u64::MAX // the caller is gone or was already answered
+    }
+}
+
+fn sys_image_find(name_ptr: u64, len: u64) -> u64 {
+    let Some(name) = user_slice(name_ptr, len) else {
+        return u64::MAX;
+    };
+    (0..arch::module_count())
+        .find(|&i| arch::module_name(i).is_some_and(|n| n.as_bytes() == name))
+        .map_or(u64::MAX, |i| i as u64)
+}
+
 fn sys_cap_move(src_slot: u64, dst_slot: u64) -> u64 {
     if src_slot == dst_slot {
         return u64::MAX;
@@ -947,7 +1145,7 @@ fn sys_cap_mint(src_slot: u64, dst_slot: u64, badge: u64) -> u64 {
         println!("[cap] DENY cap_mint (needs an unbadged Endpoint cap and a non-zero badge)");
         return u64::MAX;
     }
-    let minted = crate::cap::CapEntry { badge, ..src };
+    let minted = CapEntry { badge, ..src };
     if crate::process::current_cap_install(dst_slot as usize, minted) {
         0
     } else {
@@ -963,7 +1161,13 @@ fn sys_cap_grant(proc_slot: u64, src_slot: u64, dst_slot: u64) -> u64 {
         println!("[cap] DENY cap_grant (nothing to grant in slot {src_slot})");
         return u64::MAX;
     };
+    // Every cap is copied — except Untyped, which MOVES: a copy would double
+    // the budget. To keep some, UNTYPED_SPLIT first and grant the split part.
+    let moves = cap.cap_type == xabi::cap::CapType::Untyped;
     if crate::process::grant_to(pid, cap, dst_slot as usize) {
+        if moves {
+            let _ = crate::process::current_cap_delete(src_slot as usize);
+        }
         0
     } else {
         println!("[cap] DENY cap_grant (slot {dst_slot} of pid {pid} not free)");

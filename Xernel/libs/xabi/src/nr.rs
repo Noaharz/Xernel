@@ -47,11 +47,20 @@ pub const CAP_MINT: u64 = 38;
 pub const RECV_BADGED: u64 = 39;
 pub const CAP_MOVE: u64 = 40;
 pub const CAP_DELETE: u64 = 41;
+pub const CALL: u64 = 42;
+pub const RECV_MSG: u64 = 43;
+pub const REPLY: u64 = 44;
+pub const UNTYPED_SPLIT: u64 = 45;
+pub const IMAGE_FIND: u64 = 46;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and
 /// set a fault handler with no race against the child's first instruction.
 pub const SPAWN_SUSPENDED: u64 = 1 << 63;
+
+/// `proc_slot` value meaning "the calling process itself". Accepted only where
+/// acting on yourself needs no authority: `FAULT_SET` (route MY faults).
+pub const SELF: u64 = u64::MAX - 1;
 
 /// The fault channel. When a process with a fault endpoint takes a fatal CPU
 /// exception, the kernel kills it and sends ONE message to that endpoint:

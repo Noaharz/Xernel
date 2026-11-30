@@ -40,6 +40,8 @@ pub mod time;
 #[allow(non_camel_case_types)] // C spells them this way; the names are the ABI
 pub mod types;
 pub mod unistd;
+#[allow(non_camel_case_types)] // C names: xernel_slot_t, xernel_fault
+pub mod xernel;
 
 /// A bug inside xlibc itself (e.g. an out-of-bounds index). C code cannot
 /// panic; there is nothing to unwind into, so report and terminate.

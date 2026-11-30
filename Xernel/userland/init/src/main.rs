@@ -2646,44 +2646,146 @@ fn fault_demo() -> bool {
     ok
 }
 
-/// Boot-module index of the C test program. The kernel orders modules
-/// `init.elf` first and the rest by file name, so `libctest.elf` is 1.
-const LIBCTEST_IMAGE: u64 = 1;
 /// Root's slot for the `Process` cap of the C test program.
 const LIBC_PROC_SLOT: u64 = PROC_SLOT_BASE + 3;
 
-/// xlibc demo: start a *different* program — a C binary linked against xlibc —
-/// and judge it by its exit status (0 = all of its checks passed). Returns
-/// whether it passed; the root turns a failure into its own exit status, which
-/// the kernel's boot test reports.
+// Root's slots for the system services (name service + file server).
+const NAMES_EP_SLOT: u64 = 23;
+const NAMES_PROC_SLOT: u64 = 24;
+const NAMES_ROOT_SLOT: u64 = 25; // badge 1: the root's own cap
+const NAMES_VFS_SLOT: u64 = 26; // badge 2: for the file server
+const NAMES_LIBC_SLOT: u64 = 27; // badge 3: for libctest
+const VFS_PROC_SLOT: u64 = 28;
+const BUDGET_TMP_SLOT: u64 = 29;
+const LOOKUP_SLOT: u64 = 30;
+/// Budget the file server gets for its endpoint and session frames.
+const VFS_BUDGET: u64 = 96 * 1024;
+/// Child slots by convention: 6 = name service cap, 7 = budget.
+const CHILD_NAMES_SLOT: u64 = 6;
+const CHILD_BUDGET_SLOT: u64 = 7;
+const UNTYPED_SLOT: u64 = 2;
+
+const SYS_CALL: u64 = 42;
+const SYS_UNTYPED_SPLIT: u64 = 45;
+const SYS_IMAGE_FIND: u64 = 46;
+const NAMES_OP_REGISTER: u64 = 1;
+const NAMES_OP_LOOKUP: u64 = 2;
+const NAMES_OP_UNREGISTER: u64 = 3;
+
+/// `xabi::ipc::Msg`.
+#[repr(C)]
+struct Msg {
+    word: u64,
+    badge: u64,
+    len: u64,
+    data: [u8; 104],
+}
+
+fn image(name: &[u8]) -> u64 {
+    syscall3(SYS_IMAGE_FIND, name.as_ptr() as u64, name.len() as u64, 0)
+}
+
+/// One name-service call; returns the reply word as i64 (0 / -errno).
+fn names_call(op: u64, name: &[u8], cap_slot: u64, recv_slot: u64) -> i64 {
+    let mut m = Msg { word: op, badge: 0, len: name.len() as u64, data: [0; 104] };
+    m.data[..name.len()].copy_from_slice(name);
+    let r = syscall4(SYS_CALL, NAMES_ROOT_SLOT, core::ptr::addr_of_mut!(m) as u64, cap_slot, recv_slot);
+    if r == u64::MAX {
+        return i64::MIN;
+    }
+    m.word as i64
+}
+
+fn slot_empty(slot: u64) -> bool {
+    let mut out = [0u64; 3];
+    syscall3(SYS_CAP_IDENTIFY, slot, out.as_mut_ptr() as u64, 0) == u64::MAX
+}
+
+/// Start the name service and the file server as their own images. Images are
+/// found by NAME (IMAGE_FIND), budget is SPLIT and MOVED, never copied; the
+/// file server publishes itself — the root wires nothing but the name service.
+fn services_start() -> bool {
+    let names_img = image(b"names.elf");
+    let vfs_img = image(b"vfs.elf");
+    print(" Dienste: names.elf = Image ");
+    print_u64(names_img);
+    print(", vfs.elf = Image ");
+    print_u64(vfs_img);
+    print(" (per IMAGE_FIND)\n");
+    if names_img == u64::MAX || vfs_img == u64::MAX {
+        return false;
+    }
+    let names_up = syscall3(SYS_ENDPOINT_NEW, NAMES_EP_SLOT, 0, 0) == 0
+        && spawn(names_img | SPAWN_SUSPENDED, NAMES_PROC_SLOT) != u64::MAX
+        && cap_grant(NAMES_PROC_SLOT, NAMES_EP_SLOT, 6) == 0
+        && syscall3(SYS_RESUME, NAMES_PROC_SLOT, 0, 0) == 0
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, NAMES_ROOT_SLOT, 1) == 0
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, NAMES_VFS_SLOT, 2) == 0
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, NAMES_LIBC_SLOT, 3) == 0;
+    if !names_up {
+        print("   Namensdienst-Start: FEHLER\n");
+        return false;
+    }
+    let vfs_up = spawn(vfs_img | SPAWN_SUSPENDED, VFS_PROC_SLOT) != u64::MAX
+        && cap_grant(VFS_PROC_SLOT, NAMES_VFS_SLOT, CHILD_NAMES_SLOT) == 0
+        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, VFS_BUDGET) == 0
+        && cap_grant(VFS_PROC_SLOT, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
+        && syscall3(SYS_RESUME, VFS_PROC_SLOT, 0, 0) == 0;
+    if !vfs_up {
+        print("   VFS-Start: FEHLER\n");
+        return false;
+    }
+    // Budget moves: the split-off part must be gone from the root.
+    let budget_moved = slot_empty(BUDGET_TMP_SLOT);
+    // Wait until the file server has published itself.
+    let mut found = false;
+    for _ in 0..1000 {
+        if names_call(NAMES_OP_LOOKUP, b"vfs", NO_CAP, LOOKUP_SLOT) == 0 {
+            found = true;
+            break;
+        }
+        syscall3(SYS_YIELD, 0, 0, 0);
+    }
+    // The rules, checked from outside:
+    let untyped_send = ipc_send(EP_SLOT, 0, UNTYPED_SLOT);
+    let missing = names_call(NAMES_OP_LOOKUP, b"gibtsnicht", NO_CAP, NO_CAP);
+    let dup = names_call(NAMES_OP_REGISTER, b"vfs", NOTIF_SLOT, NO_CAP);
+    let steal = names_call(NAMES_OP_UNREGISTER, b"vfs", NO_CAP, NO_CAP);
+    print("   Budget verschoben (nicht kopiert): ");
+    print(if budget_moved { "ja" } else { "NEIN" });
+    print(", SEND von Untyped: ");
+    print(if untyped_send == u64::MAX { "verweigert" } else { "ERLAUBT" });
+    print("\n   lookup(\"vfs\"): ");
+    print(if found { "gefunden" } else { "FEHLT" });
+    print(", lookup(\"gibtsnicht\") = -");
+    print_u64(missing.unsigned_abs());
+    print(", register(\"vfs\") doppelt = -");
+    print_u64(dup.unsigned_abs());
+    print(", fremdes unregister = -");
+    print_u64(steal.unsigned_abs());
+    print("\n");
+    let ok = budget_moved && untyped_send == u64::MAX && found && missing == -2 && dup == -17 && steal == -1;
+    print(if ok { "   Namensdienst — ok\n" } else { "   Namensdienst — FEHLER\n" });
+    ok
+}
+
+/// xlibc demo: start a C program that gets nothing but a cap to the name
+/// service; it finds the file server on its own.
 fn libc_demo() -> bool {
-    print(" xlibc-Demo: C-Programm (Image ");
-    print_u64(LIBCTEST_IMAGE);
-    print(") angehalten starten, Datei-Sitzung zum VFS einrichten\n");
-    // Session = badged request cap + own reply endpoint + shared frame, all
-    // made by the root (it holds the Untyped budget) and granted to the child.
-    let mut frame_va = 0u64;
-    let setup = syscall3(SYS_CAP_MINT, VFS_EP_SLOT, VFS_CLIENT_SLOT, VFS_CLIENT_BADGE) == 0
-        && syscall3(SYS_ENDPOINT_NEW, VFS_REPLY_SLOT, 0, 0) == 0
-        && frame_alloc(VFS_FRAME_PAGES, VFS_FRAME_SLOT, &mut frame_va) == 0
-        && ipc_send(VFS_CLIENT_SLOT, VFS_OP_ATTACH_FRAME, VFS_FRAME_SLOT) == 0
-        && ipc_send(VFS_CLIENT_SLOT, VFS_OP_ATTACH_REPLY, VFS_REPLY_SLOT) == 0;
-    if !setup {
-        print("   VFS-Sitzung: FEHLER\n");
-        return false;
-    }
-    let env = b"XLIBC_GREETING=hallo aus init\0XERNEL_VFS=6,7,8\0\0";
-    let pid = spawn_env(LIBCTEST_IMAGE | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, LIBC_PROC_SLOT);
-    if pid == u64::MAX {
-        print("   spawn_env(libctest): FEHLER (Image fehlt?)\n");
-        return false;
-    }
-    let granted = cap_grant(LIBC_PROC_SLOT, VFS_CLIENT_SLOT, 6) == 0
-        && cap_grant(LIBC_PROC_SLOT, VFS_REPLY_SLOT, 7) == 0
-        && cap_grant(LIBC_PROC_SLOT, VFS_FRAME_SLOT, 8) == 0
-        && syscall3(SYS_RESUME, LIBC_PROC_SLOT, 0, 0) == 0;
-    if !granted {
-        print("   Caps an libctest: FEHLER\n");
+    let img = image(b"libctest.elf");
+    print(" xlibc-Demo: libctest.elf (Image ");
+    print_u64(img);
+    print(") mit Namensdienst-Cap + 4 KiB Budget starten\n");
+    let env = b"XLIBC_GREETING=hallo aus init\0XERNEL_NAMES=6\0\0";
+    let pid = spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, LIBC_PROC_SLOT);
+    // A little budget of its own (moved, not copied): enough for endpoints.
+    if pid == u64::MAX
+        || cap_grant(LIBC_PROC_SLOT, NAMES_LIBC_SLOT, CHILD_NAMES_SLOT) != 0
+        || syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, 4096) != 0
+        || cap_grant(LIBC_PROC_SLOT, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) != 0
+        || syscall3(SYS_RESUME, LIBC_PROC_SLOT, 0, 0) != 0
+    {
+        print("   libctest-Start: FEHLER\n");
         return false;
     }
     let ec = wait_pid(LIBC_PROC_SLOT);
@@ -2699,50 +2801,18 @@ fn libc_demo() -> bool {
     ec == 0
 }
 
-/// Boot-module index of the file server (init.elf, libctest.elf, vfs.elf).
-const VFS_IMAGE: u64 = 2;
-/// Root's slots for the file service.
-const VFS_EP_SLOT: u64 = PROC_SLOT_BASE + 7;
-const VFS_PROC_SLOT: u64 = PROC_SLOT_BASE + 8;
-const VFS_CLIENT_SLOT: u64 = PROC_SLOT_BASE + 9;
-const VFS_ADMIN_SLOT: u64 = PROC_SLOT_BASE + 10;
-const VFS_REPLY_SLOT: u64 = PROC_SLOT_BASE + 11;
-const VFS_FRAME_SLOT: u64 = PROC_SLOT_BASE + 12;
-/// Protocol constants (xstd::vfs).
-const VFS_FRAME_PAGES: u64 = 4;
-const VFS_ADMIN_BADGE: u64 = 1;
-const VFS_CLIENT_BADGE: u64 = 2;
-const VFS_OP_ATTACH_FRAME: u64 = 100;
-const VFS_OP_ATTACH_REPLY: u64 = 101;
-const VFS_OP_SHUTDOWN: u64 = 99;
-
-/// Start the file server as its own program image, suspended, hand it its
-/// request endpoint, then let it run. Keeps an admin-badged cap to stop it.
-fn vfs_start() -> bool {
-    print(" VFS-Server (Image ");
-    print_u64(VFS_IMAGE);
-    print(") starten\n");
-    let ok = syscall3(SYS_ENDPOINT_NEW, VFS_EP_SLOT, 0, 0) == 0
-        && spawn(VFS_IMAGE | SPAWN_SUSPENDED, VFS_PROC_SLOT) != u64::MAX
-        && cap_grant(VFS_PROC_SLOT, VFS_EP_SLOT, 6) == 0
-        && syscall3(SYS_CAP_MINT, VFS_EP_SLOT, VFS_ADMIN_SLOT, VFS_ADMIN_BADGE) == 0
-        && syscall3(SYS_RESUME, VFS_PROC_SLOT, 0, 0) == 0;
-    if !ok {
-        print("   VFS-Start: FEHLER\n");
+/// Stop both services (SIGTERM) and check they are gone. Servers hold no
+/// unsaved state yet (ramdisk, in-memory table), so termination is the stop.
+fn services_stop() -> bool {
+    let mut ok = true;
+    for slot in [VFS_PROC_SLOT, NAMES_PROC_SLOT] {
+        if syscall3(SYS_GET_STATUS, slot, 0, 0) == 0 {
+            ok &= syscall3(SYS_KILL, slot, 15, 0) == 0;
+        }
+        ok &= wait_pid(slot) != u64::MAX;
     }
+    print(" Dienste beendet\n");
     ok
-}
-
-/// Ask the file server to exit (admin badge only) and check that it did.
-fn vfs_stop() -> bool {
-    if ipc_send(VFS_ADMIN_SLOT, VFS_OP_SHUTDOWN, NO_CAP) != 0 {
-        return false;
-    }
-    let ec = wait_pid(VFS_PROC_SLOT);
-    print(" VFS-Server beendet, Exit-Code ");
-    print_u64(ec);
-    print("\n");
-    ec == 0
 }
 
 #[no_mangle]
@@ -2849,10 +2919,10 @@ pub extern "C" fn _start() -> ! {
             }
             // Always stop a started server, even if the test failed — a
             // server left running would hang the boot test instead of failing it.
-            let vfs_up = vfs_start();
-            let libc_ok = vfs_up && libc_demo();
-            let vfs_down = vfs_up && vfs_stop();
-            if !(vfs_up && libc_ok && vfs_down) {
+            let up = services_start();
+            let libc_ok = up && libc_demo();
+            let down = services_stop();
+            if !(up && libc_ok && down) {
                 root_status = 1;
             }
 

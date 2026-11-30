@@ -2,19 +2,18 @@
 //! (`servers/vfs`) agree on. Not kernel ABI — a user-space contract built from
 //! kernel primitives:
 //!
-//! - a **badged request endpoint**: the server tells clients apart by the badge
-//!   the kernel stamps on each message (unforgeable);
-//! - a per-client **reply endpoint**;
-//! - a per-client **shared frame** ([`FRAME_PAGES`] pages) holding the request
-//!   header, the path and the data — bulk bytes never travel in IPC words.
+//! - the server is published as `"vfs"` at the name service (`xstd::names`);
+//! - `CALL(OP_SESSION)` on that cap returns the session number and a
+//!   **badged** cap: the kernel stamps the badge on every later message, so the
+//!   server tells clients apart unforgeably;
+//! - `CALL(OP_ATTACH_FRAME)` on the badged cap returns the session's **shared
+//!   frame** ([`FRAME_PAGES`] pages), paid from the server's budget. It holds
+//!   the request header, the path and the data — bulk bytes never travel in
+//!   IPC messages.
 //!
-//! A request: fill the header (+ path / data) in the frame, `SEND(op)` on the
-//! request endpoint, `RECV` the reply word. The reply is an `i64`: `>= 0` is
-//! the result, `< 0` is `-errno` (values in [`err`], shared with xlibc).
-//!
-//! Session setup (by whoever introduces client and server — today the root):
-//! send [`ATTACH_FRAME`] carrying the frame cap and [`ATTACH_REPLY`] carrying
-//! the reply-endpoint cap, both through the client's badged request cap.
+//! A request: fill the header (+ path / data) in the frame, `CALL(op)` on the
+//! badged cap. The reply word is an `i64`: `>= 0` is the result, `< 0` is
+//! `-errno` (values in [`err`], shared with xlibc).
 
 /// Pages in a session's shared frame.
 pub const FRAME_PAGES: u64 = 4;
@@ -72,14 +71,13 @@ pub const OP_READDIR: u64 = 7; // fd, offset = index   -> 1 + DirEntry, 0 = end
 pub const OP_MKDIR: u64 = 8; // path                  -> 0
 pub const OP_UNLINK: u64 = 9; // path, flags (UNLINK_DIR = rmdir) -> 0
 pub const OP_TRUNCATE: u64 = 10; // fd, len            -> 0
-/// Stop the server. Accepted only from the admin badge.
-pub const OP_SHUTDOWN: u64 = 99;
 pub const OP_ATTACH_FRAME: u64 = 100;
-pub const OP_ATTACH_REPLY: u64 = 101;
+/// On the published (unbadged) cap: open a session.
+pub const OP_SESSION: u64 = 102;
 
 pub const UNLINK_DIR: u64 = 1;
-/// Badge reserved for the session that may shut the server down.
-pub const ADMIN_BADGE: u64 = 1;
+/// Session badges start here (0 = unbadged, 1 reserved).
+pub const FIRST_CLIENT_BADGE: u64 = 2;
 
 /// Open flags — the values glibc uses on x86_64, so ported code needs no
 /// translation table.

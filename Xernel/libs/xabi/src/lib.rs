@@ -14,3 +14,42 @@ pub mod cap;
 pub mod errno;
 pub mod nr;
 pub mod syscall;
+
+/// IPC message layout shared by `CALL`, `RECV_MSG` and `REPLY`.
+pub mod ipc {
+    /// Inline payload bytes per message.
+    pub const MSG_DATA: usize = 104;
+
+    /// One message as user space sees it (128 bytes). `badge` is filled in by
+    /// the kernel on receive (the sender's cap badge) and ignored on send.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Msg {
+        pub word: u64,
+        pub badge: u64,
+        pub len: u64,
+        pub data: [u8; MSG_DATA],
+    }
+
+    impl Msg {
+        pub const fn new(word: u64) -> Self {
+            Self { word, badge: 0, len: 0, data: [0; MSG_DATA] }
+        }
+
+        /// Message with `bytes` as payload (truncated to MSG_DATA).
+        pub fn with_data(word: u64, bytes: &[u8]) -> Self {
+            let mut m = Self::new(word);
+            let n = bytes.len().min(MSG_DATA);
+            m.data[..n].copy_from_slice(&bytes[..n]);
+            m.len = n as u64;
+            m
+        }
+
+        pub fn payload(&self) -> &[u8] {
+            &self.data[..(self.len as usize).min(MSG_DATA)]
+        }
+    }
+
+    /// Size of [`Msg`] in bytes.
+    pub const MSG_BYTES: usize = core::mem::size_of::<Msg>();
+}
