@@ -82,6 +82,7 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
   xtask/src/main.rs    der Build/Run-Treiber (QEMU-Argumente, Disk-Image)
   servers/vfs/         der Datei-Server (seit 0.33): eigenes Boot-Image,
                        Ramdisk, Protokoll in libs/xstd/src/vfs.rs
+  servers/crashd/main.c  Absturzberichts-Dienst (seit 0.35), in C auf xlibc
   servers/names/       der Namensdienst (seit 0.34), Protokoll in
                        libs/xstd/src/names.rs. Images per Name starten
                        (IMAGE_FIND), nie per fester Nummer.
@@ -126,7 +127,10 @@ Hinweise:
   (pid 0) hat mit Exit-Code 0 beendet. Eine Selbstprüfung im Root, die
   fehlschlägt, soll den Root mit ≠ 0 beenden lassen — dann wird der Test rot.
   Mach nach einem neuen Test eine Gegenprobe (absichtlich brechen → muss rot werden).
-- Der Build braucht **clang** (für das C-Programm `userland/libctest`).
+- Der Build braucht **clang** (für `userland/libctest` und `servers/crashd`).
+- **Fremde Programme testen:** `cargo run --package xtask --release -- run --test
+  --app <elf>` (mehrfach möglich). init startet sie nach libctest unter dem vollen
+  System; ihr Exit-Code entscheidet über PASSED.
 - Es gibt KEINE Linux-`std` im Kernel/Userland — `#![no_std]`, `alloc` nur über
   eigene Allokatoren.
 

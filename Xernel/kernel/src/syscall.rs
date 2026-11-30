@@ -285,7 +285,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.34.0";
+const KERNEL_VERSION: &str = "0.35.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -953,11 +953,11 @@ fn sys_fault_set(proc_slot: u64, ep_slot: u64) -> u64 {
     let ep = if ep_slot == u64::MAX {
         None
     } else {
-        let Some(id) = crate::process::current_endpoint_id(ep_slot as usize) else {
+        let Some((id, badge)) = crate::process::current_endpoint(ep_slot as usize) else {
             println!("[cap] DENY fault_set (no Endpoint capability in slot {ep_slot})");
             return u64::MAX;
         };
-        Some(id as usize)
+        Some((id as usize, badge))
     };
     if crate::process::set_fault_endpoint(pid, ep) {
         0

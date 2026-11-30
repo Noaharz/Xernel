@@ -40,6 +40,13 @@ enum Cmd {
         /// without touching the kernel tree.
         #[arg(long, value_name = "PATH")]
         init: Option<PathBuf>,
+        /// Run this ELF as an application under the full system (name
+        /// service, file server, crash service, budget): it is put on the ISO
+        /// as `appN.elf`, started by init with `XERNEL_NAMES=6` and 4 KiB of
+        /// Untyped in slot 7, and its exit status decides the boot test.
+        /// May be given several times; apps run one after another.
+        #[arg(long = "app", value_name = "PATH")]
+        apps: Vec<PathBuf>,
     },
     /// Build the ISO and launch QEMU.
     Run {
@@ -61,6 +68,13 @@ enum Cmd {
         /// building `userland/init`.
         #[arg(long, value_name = "PATH")]
         init: Option<PathBuf>,
+        /// Run this ELF as an application under the full system (name
+        /// service, file server, crash service, budget): it is put on the ISO
+        /// as `appN.elf`, started by init with `XERNEL_NAMES=6` and 4 KiB of
+        /// Untyped in slot 7, and its exit status decides the boot test.
+        /// May be given several times; apps run one after another.
+        #[arg(long = "app", value_name = "PATH")]
+        apps: Vec<PathBuf>,
     },
     /// Fetch the Limine bootloader binaries into `boot/limine/`.
     FetchLimine,
@@ -94,11 +108,11 @@ fn main() -> Result<()> {
     let workspace = workspace_root()?;
     match cli.cmd {
         Cmd::Build { arch, release } => build_kernel(&workspace, arch, release, false).map(|_| ()),
-        Cmd::Iso { arch, release, init } => {
-            build_iso(&workspace, arch, release, false, init.as_deref()).map(|_| ())
+        Cmd::Iso { arch, release, init, apps } => {
+            build_iso(&workspace, arch, release, false, init.as_deref(), &apps).map(|_| ())
         }
-        Cmd::Run { arch, release, gdb, kvm, test, init } => {
-            run_qemu(&workspace, arch, release, gdb, kvm, test, init.as_deref())
+        Cmd::Run { arch, release, gdb, kvm, test, init, apps } => {
+            run_qemu(&workspace, arch, release, gdb, kvm, test, init.as_deref(), &apps)
         }
         Cmd::FetchLimine => fetch_limine(&workspace),
         Cmd::Clean => clean(&workspace),
@@ -204,10 +218,12 @@ fn find_rust_lld() -> Result<PathBuf> {
 /// `libxlibc.a` into a static Xernel ELF. The flags mirror the Rust user target
 /// (`x86_64-xernel-user.json`): no red zone, no SSE/x87 (soft-float), static,
 /// non-PIC, linked by the same linker script as `init`.
-fn build_c_program(workspace: &Path, user_dir: &Path, name: &str) -> Result<PathBuf> {
+/// `src_dir` is relative to the workspace (e.g. `userland/libctest`); the
+/// program is its `main.c`.
+fn build_c_program(workspace: &Path, user_dir: &Path, src_dir: &str, name: &str) -> Result<PathBuf> {
     let clang = which::which("clang")
-        .context("clang not found in PATH — needed to build the C test program for xlibc")?;
-    let src = workspace.join("userland").join(name).join("main.c");
+        .context("clang not found in PATH — needed to build the C programs on xlibc")?;
+    let src = workspace.join(src_dir).join("main.c");
     let include = workspace.join("libs").join("xlibc").join("include");
     let obj_dir = user_dir.join(name);
     fs_err::create_dir_all(&obj_dir)?;
@@ -263,6 +279,7 @@ fn build_iso(
     release: bool,
     test: bool,
     init_override: Option<&Path>,
+    apps: &[PathBuf],
 ) -> Result<PathBuf> {
     let elf = build_kernel(workspace, arch, release, test)?;
     // Always build the user-space crates: xlibc is needed for the C program
@@ -281,7 +298,14 @@ fn build_iso(
     };
     // The first C program: proves xlibc end to end. Booted as a second module;
     // init spawns it by image index and checks its exit status.
-    let libctest_elf = build_c_program(workspace, &user_dir, "libctest")?;
+    let libctest_elf = build_c_program(workspace, &user_dir, "userland/libctest", "libctest")?;
+    // The crash-report service, itself a C program on xlibc (since 0.35).
+    let crashd_elf = build_c_program(workspace, &user_dir, "servers/crashd", "crashd")?;
+    for app in apps {
+        if !app.exists() {
+            bail!("--app path does not exist: {}", app.display());
+        }
+    }
     let limine_dir = workspace.join("boot").join("limine");
     if !limine_dir.exists() {
         bail!(
@@ -299,10 +323,16 @@ fn build_iso(
     fs_err::copy(user_dir.join("vfs"), iso_root.join("boot").join("vfs.elf"))?;
     // The name service (since 0.34): how programs find each other.
     fs_err::copy(user_dir.join("names"), iso_root.join("boot").join("names.elf"))?;
-    fs_err::copy(
-        workspace.join("boot").join("limine.cfg"),
-        iso_root.join("limine.cfg"),
-    )?;
+    fs_err::copy(&crashd_elf, iso_root.join("boot").join("crashd.elf"))?;
+    // Applications: appN.elf, found by init through IMAGE_FIND.
+    let mut cfg = fs_err::read_to_string(workspace.join("boot").join("limine.cfg"))?;
+    for (i, app) in apps.iter().enumerate() {
+        let name = format!("app{i}.elf");
+        println!("xtask: app {} -> {name}", app.display());
+        fs_err::copy(app, iso_root.join("boot").join(&name))?;
+        cfg.push_str(&format!("    MODULE_PATH=boot:///boot/{name}\n"));
+    }
+    fs_err::write(iso_root.join("limine.cfg"), cfg)?;
     for f in ["limine-bios.sys", "limine-bios-cd.bin", "limine-uefi-cd.bin"] {
         let src = limine_dir.join(f);
         if src.exists() {
@@ -352,8 +382,9 @@ fn run_qemu(
     kvm: bool,
     test: bool,
     init_override: Option<&Path>,
+    apps: &[PathBuf],
 ) -> Result<()> {
-    let iso = build_iso(workspace, arch, release, test, init_override)?;
+    let iso = build_iso(workspace, arch, release, test, init_override, apps)?;
     let qemu = match arch {
         Arch::X86_64 => "qemu-system-x86_64",
         Arch::Aarch64 => "qemu-system-aarch64",

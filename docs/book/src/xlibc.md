@@ -8,7 +8,7 @@ steht auf Xernels **eigenen** Syscalls — keine Linux-Emulation, kein glibc-Erb
 C-Programm -> xlibc (C-ABI, errno) -> xstd (native Rust-API) -> xabi (Syscall-Nummern, `syscall`) -> Kernel
 ```
 
-Stand 0.34.0: ein Fundament, keine vollständige libc. Verifiziert durch
+Stand 0.35.0: ein Fundament, keine vollständige libc. Verifiziert durch
 `userland/libctest` (52 Prüfungen, läuft bei jedem `cargo xtask run --test`).
 
 ## Was es gibt
@@ -67,12 +67,24 @@ Damit C-Code keine rohen Syscalls absetzt und nicht am Register-ABI hängt:
 
 | Header | Inhalt |
 |---|---|
-| `xernel/ipc.h` | `xernel_slot_alloc/free`, `xernel_endpoint_new`, `xernel_send`, `xernel_call`, `xernel_recv`, `xernel_reply`, `struct xernel_msg` (Wort + 104 Bytes); Namensdienst: `xernel_name_register/lookup/unregister` |
+| `xernel/ipc.h` | `xernel_slot_alloc/free`, `xernel_endpoint_new`, `xernel_send`, `xernel_call`, `xernel_recv`, `xernel_reply`, `xernel_cap_mint`, `struct xernel_msg` (Wort + 104 Bytes); Namensdienst: `xernel_name_register/lookup/unregister` |
 | `xernel/proc.h` | `xernel_spawn(image, envp, XERNEL_SPAWN_SUSPENDED, &proc)`, `xernel_resume`, `xernel_wait`, `xernel_kill`, `xernel_cap_grant` |
+| `xernel/crashd.h` | `xernel_crashd_install(name, version)`: beim Absturzdienst anmelden — ein Absturz wird zu `/var/crash/<name>-<pid>.txt` |
 | `xernel/fault.h` | `xernel_fault_set` (Supervisor), `xernel_fault_watch_self` (Selbstanmeldung), `xernel_fault_parse`, `xernel_fault_info`, `struct xernel_fault` |
 
 Rückgabe: `0`/Wert oder `-1` + `errno`. Lehnt der Kernel ab, gibt es keinen
 Grund — xlibc meldet `EPERM` (fast immer eine fehlende Capability).
+
+## Ein eigenes Programm unter Xernel laufen lassen
+
+```sh
+cargo xtask run --test --app pfad/zu/prog.elf [--app noch_eins.elf …]
+```
+
+init startet Namensdienst, Dateiserver und `crashd`, dann jedes Programm der
+Reihe nach — mit `XERNEL_NAMES=6` (Cap zum Namensdienst in Slot 6) und 4 KiB
+Budget in Slot 7 — und schreibt `app beendet, Exit-Code N` auf die serielle
+Konsole. Alle Exit-Codes 0 ⇒ `boot-test PASSED`.
 
 ## Ein C-Programm bauen
 

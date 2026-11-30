@@ -18,8 +18,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
+#include <xernel/crashd.h>
 #include <xernel/fault.h>
 #include <xernel/ipc.h>
 #include <xernel/proc.h>
@@ -360,6 +362,12 @@ static int child_role(const char *role) {
         m.word += 1;
         return xernel_reply(reply, &m, XERNEL_NO_CAP) == 0 ? 0 : 2;
     }
+    if (strcmp(role, "crash_crashd") == 0) {
+        /* The one-call way: introduce ourselves to crashd, then crash. */
+        if (xernel_crashd_install("libctest-kind", "0.35.0") != 0) return 5;
+        *(volatile int *)0x50000000 = 1;
+        return 6; /* unreachable */
+    }
     if (strcmp(role, "crash_self") == 0) {
         /* Register MYSELF for crash reports, then crash. No supervisor setup. */
         if (xernel_fault_watch_self(CHILD_EP_SLOT) != 0) return 3;
@@ -416,6 +424,30 @@ static void test_native_api(void) {
     xernel_slot_free(cap);
     xernel_slot_free(child);
     xernel_slot_free(ep);
+
+    /* crashd: a crash becomes a report file. */
+    char *crashd_env[] = {"LIBCTEST_ROLE=crash_crashd", "XERNEL_NAMES=6", 0};
+    pid = xernel_spawn("libctest.elf", crashd_env, XERNEL_SPAWN_SUSPENDED, &child);
+    /* The child needs its own name-service cap: hand on a copy of ours. */
+    int started = pid > 0 && xernel_cap_grant(child, 6, 6) == 0 && xernel_resume(child) == 0;
+    check(started, "Kind fuer crashd gestartet");
+    check(xernel_wait(child) == 256, "crashd-Kind: Exit 256");
+    xernel_slot_free(child);
+    char path[64], line[64];
+    snprintf(path, sizeof path, "/var/crash/libctest-kind-%ld.txt", pid);
+    FILE *rep = 0;
+    for (int i = 0; i < 2000 && !rep; i++) {  /* crashd writes asynchronously */
+        rep = fopen(path, "r");
+        if (!rep) sched_yield();
+    }
+    int saw_addr = 0, saw_version = 0, saw_kind = 0;
+    while (rep && fgets(line, sizeof line, rep)) {
+        if (strcmp(line, "addr: 0x50000000\n") == 0) saw_addr = 1;
+        if (strcmp(line, "version: 0.35.0\n") == 0) saw_version = 1;
+        if (strcmp(line, "kind: page_fault\n") == 0) saw_kind = 1;
+    }
+    if (rep) fclose(rep);
+    check(rep && saw_addr && saw_version && saw_kind, "crashd: Bericht-Datei mit Version, Art, Adresse");
 }
 
 /* atexit handlers run last-registered-first. The second one sets a flag the

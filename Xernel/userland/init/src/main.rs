@@ -45,6 +45,7 @@ const SYS_FAULT_SET: u64 = 35;
 const SYS_FAULT_INFO: u64 = 36;
 const SYS_RESUME: u64 = 37;
 const SYS_CAP_MINT: u64 = 38;
+const SYS_CAP_DELETE: u64 = 41;
 /// OR into SPAWN's module index: create the child suspended (xabi::nr).
 const SPAWN_SUSPENDED: u64 = 1 << 63;
 const FAULT_TAG: u64 = 0xFA17 << 48;
@@ -2658,6 +2659,15 @@ const NAMES_LIBC_SLOT: u64 = 27; // badge 3: for libctest
 const VFS_PROC_SLOT: u64 = 28;
 const BUDGET_TMP_SLOT: u64 = 29;
 const LOOKUP_SLOT: u64 = 30;
+const MINT_TMP_SLOT: u64 = 31;
+const CRASHD_PROC_SLOT: u64 = 32;
+const APP_PROC_SLOT: u64 = 33;
+/// Budget for the crash service (one endpoint) and for each app.
+const CRASHD_BUDGET: u64 = 4096;
+const APP_BUDGET: u64 = 4096;
+/// Name-service badges for later children: 4 = crashd, 16+ = apps.
+const CRASHD_NAMES_BADGE: u64 = 4;
+const APP_NAMES_BADGE: u64 = 16;
 /// Budget the file server gets for its endpoint and session frames.
 const VFS_BUDGET: u64 = 96 * 1024;
 /// Child slots by convention: 6 = name service cap, 7 = budget.
@@ -2699,6 +2709,29 @@ fn names_call(op: u64, name: &[u8], cap_slot: u64, recv_slot: u64) -> i64 {
 fn slot_empty(slot: u64) -> bool {
     let mut out = [0u64; 3];
     syscall3(SYS_CAP_IDENTIFY, slot, out.as_mut_ptr() as u64, 0) == u64::MAX
+}
+
+/// Spawn image `img` suspended with `env`, give it a name-service cap with
+/// `badge` (slot 6) and `budget` bytes of Untyped (slot 7, moved), start it.
+fn start_child(img: u64, env: &[u8], proc_slot: u64, badge: u64, budget: u64) -> bool {
+    let ok = spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, proc_slot) != u64::MAX
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, MINT_TMP_SLOT, badge) == 0
+        && cap_grant(proc_slot, MINT_TMP_SLOT, CHILD_NAMES_SLOT) == 0
+        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, budget) == 0
+        && cap_grant(proc_slot, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0;
+    let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
+    ok && syscall3(SYS_RESUME, proc_slot, 0, 0) == 0
+}
+
+/// Wait (yielding) until `name` is published.
+fn await_name(name: &[u8]) -> bool {
+    for _ in 0..1000 {
+        if names_call(NAMES_OP_LOOKUP, name, NO_CAP, NO_CAP) == 0 {
+            return true;
+        }
+        syscall3(SYS_YIELD, 0, 0, 0);
+    }
+    false
 }
 
 /// Start the name service and the file server as their own images. Images are
@@ -2766,7 +2799,55 @@ fn services_start() -> bool {
     print("\n");
     let ok = budget_moved && untyped_send == u64::MAX && found && missing == -2 && dup == -17 && steal == -1;
     print(if ok { "   Namensdienst — ok\n" } else { "   Namensdienst — FEHLER\n" });
-    ok
+    // The crash-report service (a C program); it needs the file server.
+    let crashd_img = image(b"crashd.elf");
+    let crashd_ok = crashd_img != u64::MAX
+        && start_child(crashd_img, b"XERNEL_NAMES=6\0\0", CRASHD_PROC_SLOT, CRASHD_NAMES_BADGE, CRASHD_BUDGET)
+        && await_name(b"crashd");
+    print(if crashd_ok { "   crashd — gestartet\n" } else { "   crashd — FEHLER\n" });
+    ok && crashd_ok
+}
+
+/// Run every `appN.elf` (put on the ISO by `xtask run --app`) under the full
+/// system. Each gets a name-service cap and a little budget, like libctest.
+/// Returns whether all of them exited with 0.
+fn run_apps() -> bool {
+    let mut all_ok = true;
+    let mut name = *b"app00.elf";
+    for i in 0..100u8 {
+        // "app0.elf" … "app99.elf" without an allocator.
+        let n = if i < 10 {
+            name[3] = b'0' + i;
+            name[4..].copy_from_slice(b".elf\0");
+            8
+        } else {
+            name[3] = b'0' + i / 10;
+            name[4] = b'0' + i % 10;
+            name[5..].copy_from_slice(b".elf");
+            9
+        };
+        let img = image(&name[..n]);
+        if img == u64::MAX {
+            break;
+        }
+        print(" app ");
+        print_u64(u64::from(i));
+        print(" (Image ");
+        print_u64(img);
+        print(") starten\n");
+        if !start_child(img, b"XERNEL_NAMES=6\0\0", APP_PROC_SLOT, APP_NAMES_BADGE + u64::from(i), APP_BUDGET) {
+            print("   app-Start: FEHLER\n");
+            all_ok = false;
+            break;
+        }
+        let ec = wait_pid(APP_PROC_SLOT);
+        print("app beendet, Exit-Code ");
+        print_u64(ec);
+        print("\n");
+        all_ok &= ec == 0;
+        let _ = syscall3(SYS_CAP_DELETE, APP_PROC_SLOT, 0, 0);
+    }
+    all_ok
 }
 
 /// xlibc demo: start a C program that gets nothing but a cap to the name
@@ -2805,7 +2886,7 @@ fn libc_demo() -> bool {
 /// unsaved state yet (ramdisk, in-memory table), so termination is the stop.
 fn services_stop() -> bool {
     let mut ok = true;
-    for slot in [VFS_PROC_SLOT, NAMES_PROC_SLOT] {
+    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, NAMES_PROC_SLOT] {
         if syscall3(SYS_GET_STATUS, slot, 0, 0) == 0 {
             ok &= syscall3(SYS_KILL, slot, 15, 0) == 0;
         }
@@ -2921,8 +3002,9 @@ pub extern "C" fn _start() -> ! {
             // server left running would hang the boot test instead of failing it.
             let up = services_start();
             let libc_ok = up && libc_demo();
+            let apps_ok = up && run_apps();
             let down = services_stop();
-            if !(up && libc_ok && down) {
+            if !(up && libc_ok && apps_ok && down) {
                 root_status = 1;
             }
 

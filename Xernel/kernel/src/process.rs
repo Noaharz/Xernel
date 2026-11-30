@@ -130,7 +130,9 @@ struct Process {
     exit_code: u64,
     /// Endpoint the kernel reports a fatal fault of this process to (set by a
     /// holder of its `Process` cap via `FAULT_SET`).
-    fault_ep: Option<usize>,
+    /// `(endpoint id, badge)`: the badge of the cap given to FAULT_SET is
+    /// stamped on the report, so the handler knows unforgeably whose it is.
+    fault_ep: Option<(usize, u64)>,
     /// The fatal fault that killed this process, if any (`FAULT_INFO`).
     fault: Option<Fault>,
     /// Sequence number of this process's current/last `CALL`. A reply is
@@ -714,14 +716,14 @@ pub fn fault_exit(what: &str, fault: Fault) -> ! {
         let s = guard.as_mut().expect("no scheduler");
         let p = &mut s.procs[s.current];
         p.fault = Some(fault);
-        p.fault_ep.map(|ep| (ep, p.pid))
+        p.fault_ep.map(|(ep, badge)| (ep, badge, p.pid))
     };
     // Report BEFORE the process is gone from the run queue, outside the
     // scheduler lock (`wake` takes it). The message carries a `Process` cap for
     // the dead process: the handler needs no prior handle to ask for details.
-    if let Some((ep, pid)) = report {
+    if let Some((ep, badge, pid)) = report {
         let word = xabi::nr::fault::TAG | (fault.kind << 40) | (pid & xabi::nr::fault::PID_MASK);
-        if crate::endpoint::send(ep, word, Some(CapEntry::process(pid)), 0) {
+        if crate::endpoint::send(ep, word, Some(CapEntry::process(pid)), badge) {
             wake(BlockReason::Endpoint(ep));
         }
     }
@@ -784,7 +786,7 @@ pub fn resume(target_pid: u64) -> bool {
 }
 
 /// Route fatal faults of `target_pid` to endpoint `ep` (`None` = stop).
-pub fn set_fault_endpoint(target_pid: u64, ep: Option<usize>) -> bool {
+pub fn set_fault_endpoint(target_pid: u64, ep: Option<(usize, u64)>) -> bool {
     let mut guard = SCHED.lock();
     let Some(s) = guard.as_mut() else {
         return false;

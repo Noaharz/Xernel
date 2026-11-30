@@ -239,6 +239,26 @@ pub unsafe extern "C" fn xernel_name_unregister(name: *const c_char) -> c_int {
     }
 }
 
+/// Copy the unbadged endpoint cap `ep` with a fixed `badge` (≠ 0) into a
+/// fresh slot. Whoever sends through the copy is identified by that badge.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_cap_mint(ep: xernel_slot_t, badge: u64, out: *mut xernel_slot_t) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return -1;
+    }
+    if ipc::mint(ep, s, badge).is_err() {
+        xernel_slot_free(s);
+        return fail(errno::EPERM, -1);
+    }
+    // SAFETY: checked non-null.
+    unsafe { *out = s };
+    0
+}
+
 // ------------------------------------------------------------------ proc.h
 
 pub const XERNEL_SPAWN_SUSPENDED: c_int = 1;
@@ -396,4 +416,42 @@ pub unsafe extern "C" fn xernel_fault_parse(word: u64, kind: *mut u64, pid: *mut
         }
     }
     1
+}
+
+// ---------------------------------------------------------------- crashd.h
+
+/// Protocol of the crash-report service (`include/xernel/crashd.h`).
+pub const CRASHD_OP_HELLO: u64 = 1;
+
+/// Register with the crash-report service published as "crashd": tell it who
+/// we are, get a badged cap back, and route our own faults to it. A crash then
+/// becomes a file `/var/crash/<name>-<pid>.txt`. `name`/`version` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_crashd_install(name: *const c_char, version: *const c_char) -> c_int {
+    let mut svc = NO_CAP;
+    // SAFETY: valid C string literal.
+    if unsafe { xernel_name_lookup(c"crashd".as_ptr(), &raw mut svc) } != 0 {
+        return -1; // errno from the lookup (ENOENT: no crash service)
+    }
+    // Payload: "name\0version\0".
+    let mut m = Msg::new(CRASHD_OP_HELLO);
+    let mut at = 0usize;
+    for p in [name, version] {
+        // SAFETY: C contract — NUL-terminated or NULL.
+        let bytes: &[u8] = if p.is_null() { b"?" } else { unsafe { core::slice::from_raw_parts(p.cast::<u8>(), cstr_len(p)) } };
+        let n = bytes.len().min(xabi::ipc::MSG_DATA.saturating_sub(at + 1) / 2);
+        m.data[at..at + n].copy_from_slice(&bytes[..n]);
+        m.data[at + n] = 0;
+        at += n + 1;
+    }
+    m.len = at as u64;
+    let mut badged = NO_CAP;
+    // SAFETY: `m` is a valid message.
+    let r = unsafe { xernel_call(svc, &raw mut m, NO_CAP, &raw mut badged) };
+    xernel_slot_free(svc);
+    if r != 0 || (m.word as i64) < 0 || badged == NO_CAP {
+        return fail(errno::EIO, -1);
+    }
+    // Keep `badged` for the rest of our life: the kernel reports through it.
+    xernel_fault_watch_self(badged)
 }

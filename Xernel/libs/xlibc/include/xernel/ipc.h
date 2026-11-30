@@ -32,6 +32,8 @@ int xernel_call(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t cap,
 int xernel_recv(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t *cap,
                 xernel_slot_t *reply);
 int xernel_reply(xernel_slot_t reply, const struct xernel_msg *m, xernel_slot_t cap);
+/* Copy the unbadged endpoint cap `ep` with a fixed badge (!= 0) into *out. */
+int xernel_cap_mint(xernel_slot_t ep, uint64_t badge, xernel_slot_t *out);
 
 /* The name service (found via XERNEL_NAMES; ENOSYS without it).
  * Errors: ENOENT (no such name), EEXIST (taken), EPERM (not yours), EINVAL. */

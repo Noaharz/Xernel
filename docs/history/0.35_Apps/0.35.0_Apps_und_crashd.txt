@@ -1,0 +1,127 @@
+================================================================================
+0.35.0 — FREMDE PROGRAMME UNTER DEM VOLLEN SYSTEM, ABSTÜRZE ALS BERICHTE
+================================================================================
+
+Zeitraum:      2026-11-30
+Ergebnis:      `cargo xtask run --test --app prog.elf` lässt beliebige Programme
+               unter dem vollständigen System laufen — mit Namensdienst,
+               Dateiserver, Absturzdienst und eigenem Budget — und ihr Exit-Code
+               entscheidet über den Boot-Test. Neu ist der Dienst crashd, der
+               Abstürze angemeldeter Programme als Datei /var/crash/<name>-<pid>.txt
+               festhält; er ist selbst ein C-Programm auf xlibc. Damit ein
+               Berichtsdienst weiß, WESSEN Absturz gemeldet wird, trägt die
+               Fault-Meldung jetzt die Badge des Fault-Caps.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Bisher gab es zwei Wege, ein fremdes Programm zu starten: als nacktes init
+(`--init`), dann ohne jeden Dienst, oder indem man den Code von init ändert.
+Wer gegen Xernel entwickelt, braucht einen dritten: "starte mein Programm so,
+wie es ein echtes System täte, und sag mir, ob es geklappt hat". Genau das
+macht --app — für jeden, nicht für ein bestimmtes Projekt.
+
+Absturzberichte sind die allgemeine Form von "was ist schiefgegangen, als ich
+nicht hingeschaut habe". Seit 0.32 kann der Kernel melden, seit 0.34 kann sich
+ein Programm selbst anmelden; es fehlte ein Dienst, der aus der Meldung etwas
+Dauerhaftes macht, und ein fälschungssicherer Weg, die Meldung einem Programm
+zuzuordnen.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Kernel: Badge auf der Fault-Meldung
+   FAULT_SET merkt sich (Endpoint, Badge des übergebenen Caps); fault_exit
+   stempelt diese Badge auf die Meldung. Wie in seL4: wer mehrere Programme
+   überwacht, gibt jedem einen eigenen badged Cap und weiß bei der Meldung,
+   von wem sie kommt — das Programm kann sie nicht fälschen.
+
+2. crashd (servers/crashd/main.c — C auf xlibc)
+   Legt einen Endpoint an, registriert ihn als "crashd", legt /var/crash an.
+   HELLO ("name\0version\0") -> mintet eine neue Badge, merkt sich Name und
+   Version dazu, antwortet mit dem badged Cap. Eine Fault-Meldung -> Badge ->
+   Name/Version, Details per xernel_fault_info, Bericht per fopen/fprintf:
+       app, version, pid, kind, addr, ip, code, vector
+   Namen werden für den Dateinamen auf [A-Za-z0-9._-] beschränkt.
+
+3. xlibc
+   xernel_cap_mint (C-API) und xernel_crashd_install(name, version): Name
+   nachschlagen, HELLO, xernel_fault_watch_self mit dem badged Cap — eine Zeile
+   für ein Programm. <xernel/crashd.h> beschreibt Protokoll und Ablageort.
+
+4. xtask --app (mehrfach) und init
+   xtask legt jede ELF als appN.elf auf die ISO und hängt die Module an die
+   Limine-Konfiguration an. init findet sie über IMAGE_FIND("app0.elf", …),
+   startet sie nacheinander mit start_child() — Namensdienst-Cap (eigene Badge)
+   in Slot 6, 4 KiB Budget (verschoben) in Slot 7, XERNEL_NAMES=6 — und
+   schreibt "app beendet, Exit-Code N". Ein Exit-Code != 0 macht den Root und
+   damit den Boot-Test rot. build_c_program ist allgemein geworden (Quell-
+   verzeichnis als Parameter) und baut auch crashd.
+
+5. Version: KERNEL_VERSION = "0.35.0".
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test --app testapp.elf)
+--------------------------------------------------------------------------------
+
+xtask: app …/testapp.elf -> app0.elf
+[xernel] image 2: crashd.elf (…)
+   Namensdienst — ok
+   crashd — gestartet
+[crashd] bereit: Berichte nach /var/crash
+[crashd] Bericht geschrieben: /var/crash/libctest-kind-10.txt
+   [libctest] 107/107 Pruefungen bestanden
+   libctest (pid 7) beendet, Exit-Code 0 — xlibc-Test BESTANDEN
+ app 0 (Image 1) starten
+[testapp] Datei geschrieben und gelesen: alles in Ordnung
+app beendet, Exit-Code 0
+ Dienste beendet
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+testapp ist ein beliebiges C-Programm außerhalb des Repos (fopen/fputs/fgets
+auf /tmp). Die 3 neuen libctest-Prüfungen: ein Kind meldet sich mit
+xernel_crashd_install an und stürzt ab (Exit 256), danach liegt
+/var/crash/libctest-kind-<pid>.txt mit "version: 0.35.0", "kind: page_fault"
+und "addr: 0x50000000" vor.
+
+Gegenprobe (zweite App endet absichtlich mit 7):
+ app 1 (Image 2) starten
+[badapp] ich scheitere absichtlich
+app beendet, Exit-Code 7
+[xernel] boot-test: root exited with Some(1) — FAILED
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Kein argv: --app kann (noch) keine Argumente übergeben; nur die Umgebung,
+  und die setzt init fest (XERNEL_NAMES=6).
+- Apps laufen nacheinander, nicht gleichzeitig.
+- Berichte liegen auf der flüchtigen Ramdisk: sie überleben das Programm,
+  nicht einen Neustart.
+- crashd merkt sich höchstens 32 Programme (Badges werden nicht recycelt).
+- Ein Programm, das sich nicht anmeldet, erzeugt keinen Bericht (Absicht:
+  kein ambientes Überwachen).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/process.rs, syscall.rs -> Fault-Endpoint mit Badge; Version
+Xernel/servers/crashd/main.c          -> NEU: der Absturzdienst (C)
+Xernel/libs/xlibc/src/xernel.rs       -> xernel_cap_mint, xernel_crashd_install
+Xernel/libs/xlibc/include/xernel/     -> crashd.h (neu), ipc.h
+Xernel/userland/init/src/main.rs      -> start_child(), await_name(), crashd,
+                                         run_apps()
+Xernel/userland/libctest/main.c       -> crashd-Test
+Xernel/xtask/src/main.rs              -> --app, build_c_program(src_dir), crashd
+Xernel/boot/limine.cfg                -> crashd.elf
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md -> nachgezogen
