@@ -228,6 +228,29 @@ pub const SYS_UNTYPED_SPLIT: u64 = 45;
 /// `IMAGE_FIND(name_ptr, len) -> index` — boot-image index of the module
 /// called `name` (e.g. "vfs.elf"), for `SPAWN`. `u64::MAX` if there is none.
 pub const SYS_IMAGE_FIND: u64 = 46;
+/// `THREAD_CREATE(entry, stack_top, arg) -> tid` — a new thread in the
+/// caller's process (shared address space, caps, heap), starting at `entry`
+/// with `rsp = stack_top` and `arg` in `rdi`. `stack_top % 16` must be 8 —
+/// the System V state at a function's first instruction (as after a `call`),
+/// the same as for a process entry. At most 16 live threads.
+pub const SYS_THREAD_CREATE: u64 = 47;
+/// `THREAD_EXIT(code)` — end the calling thread. The main thread may not (it
+/// ends the process with `EXIT`, which stops every thread): `u64::MAX`.
+pub const SYS_THREAD_EXIT: u64 = 48;
+/// `THREAD_JOIN(tid) -> code` — wait for a thread of the own process.
+pub const SYS_THREAD_JOIN: u64 = 49;
+/// `SET_TLS(base) -> 0` — set the calling thread's thread pointer (FS base).
+pub const SYS_SET_TLS: u64 = 50;
+/// `WAIT_ON(addr, expected, timeout_ns) -> 0 | 1 | 2` — if the u32 at `addr`
+/// still equals `expected`, sleep until `WAKE(addr)` (0) or until `timeout_ns`
+/// passed (1; `u64::MAX` = no limit). 2 = the value differed (no sleep).
+/// The futex primitive: locks, condition variables, timed waits are built on it.
+pub const SYS_WAIT_ON: u64 = 51;
+/// `WAKE(addr, n) -> woken` — wake up to `n` threads in `WAIT_ON(addr)` of the
+/// caller's address space.
+pub const SYS_WAKE: u64 = 52;
+/// `GETTID() -> tid` — the calling thread's id (`GETPID` is the process's).
+pub const SYS_GETTID: u64 = 53;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -255,6 +278,9 @@ const _: () = {
     assert!(SYS_CAP_DELETE == nr::CAP_DELETE && SYS_CALL == nr::CALL);
     assert!(SYS_RECV_MSG == nr::RECV_MSG && SYS_REPLY == nr::REPLY);
     assert!(SYS_UNTYPED_SPLIT == nr::UNTYPED_SPLIT && SYS_IMAGE_FIND == nr::IMAGE_FIND);
+    assert!(SYS_THREAD_CREATE == nr::THREAD_CREATE && SYS_THREAD_EXIT == nr::THREAD_EXIT);
+    assert!(SYS_THREAD_JOIN == nr::THREAD_JOIN && SYS_SET_TLS == nr::SET_TLS);
+    assert!(SYS_WAIT_ON == nr::WAIT_ON && SYS_WAKE == nr::WAKE && SYS_GETTID == nr::GETTID);
 };
 
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
@@ -285,7 +311,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.35.0";
+const KERNEL_VERSION: &str = "0.36.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -361,6 +387,35 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
             }
         }
         SYS_IMAGE_FIND => sys_image_find(args[0], args[1]),
+        SYS_THREAD_CREATE => {
+            if args[0] >= USER_ADDR_MAX || args[1] >= USER_ADDR_MAX || args[1] % 16 != 8 {
+                u64::MAX
+            } else {
+                crate::process::thread_create(args[0], args[1], args[2]).unwrap_or(u64::MAX)
+            }
+        }
+        SYS_THREAD_EXIT => {
+            let _ = crate::process::thread_exit(args[0]);
+            u64::MAX // only reached for the main thread
+        }
+        SYS_THREAD_JOIN => crate::process::thread_join(args[0]).unwrap_or(u64::MAX),
+        SYS_SET_TLS => {
+            if args[0] >= USER_ADDR_MAX {
+                u64::MAX
+            } else {
+                crate::process::set_tls(args[0]);
+                0
+            }
+        }
+        SYS_WAIT_ON => sys_wait_on(args[0], args[1], args[2]),
+        SYS_WAKE => {
+            if args[0] >= USER_ADDR_MAX || args[0] % 4 != 0 {
+                u64::MAX
+            } else {
+                crate::process::futex_wake(args[0], args[1])
+            }
+        }
+        SYS_GETTID => crate::process::gettid(),
         SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
             Some(_) => 0,
             None => u64::MAX,
@@ -1111,6 +1166,30 @@ fn sys_reply(reply_slot: u64, msg_ptr: u64, cap_slot: u64) -> u64 {
         0
     } else {
         u64::MAX // the caller is gone or was already answered
+    }
+}
+
+fn sys_wait_on(addr: u64, expected: u64, timeout_ns: u64) -> u64 {
+    if addr % 4 != 0 {
+        return u64::MAX;
+    }
+    let Some(word) = user_slice(addr, 4) else {
+        return u64::MAX;
+    };
+    // Checked and slept on without anything running in between: the kernel is
+    // not preempted (interrupts are off in a syscall) — no lost wake-up.
+    let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+    if u64::from(value) != expected & 0xffff_ffff {
+        return 2;
+    }
+    let deadline = if timeout_ns == u64::MAX || arch::tick_ns() == 0 {
+        None
+    } else {
+        Some(arch::clock_ns().saturating_add(timeout_ns))
+    };
+    match crate::process::futex_wait(addr, deadline) {
+        crate::process::WaitOutcome::Woken => 0,
+        crate::process::WaitOutcome::TimedOut => 1,
     }
 }
 

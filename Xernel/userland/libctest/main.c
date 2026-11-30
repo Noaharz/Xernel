@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -450,6 +451,166 @@ static void test_native_api(void) {
     check(rep && saw_addr && saw_version && saw_kind, "crashd: Bericht-Datei mit Version, Art, Adresse");
 }
 
+/* ---------------------------------------------------------------- threads */
+
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
+static long counter;
+
+static void *count_up(void *arg) {
+    long n = (long)arg;
+    for (long i = 0; i < n; i++) {
+        pthread_mutex_lock(&counter_lock);
+        long v = counter;
+        if (i % 97 == 0) sched_yield(); /* invite a race if the lock were broken */
+        counter = v + 1;
+        pthread_mutex_unlock(&counter_lock);
+    }
+    return (void *)(n * 2);
+}
+
+/* A bounded queue: producer thread, consumer = main thread. */
+static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t q_nonempty = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t q_nonfull = PTHREAD_COND_INITIALIZER;
+static int queue[4], q_len, q_head;
+
+static void *produce(void *arg) {
+    (void)arg;
+    for (int i = 1; i <= 100; i++) {
+        pthread_mutex_lock(&q_lock);
+        while (q_len == 4) pthread_cond_wait(&q_nonfull, &q_lock);
+        queue[(q_head + q_len) % 4] = i;
+        q_len++;
+        pthread_cond_signal(&q_nonempty);
+        pthread_mutex_unlock(&q_lock);
+    }
+    return 0;
+}
+
+static void *errno_thread(void *arg) {
+    (void)arg;
+    errno = 0;
+    strtol("1", 0, 1); /* sets EINVAL in THIS thread */
+    return (void *)(long)errno;
+}
+
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static int once_runs;
+static void once_fn(void) { once_runs++; }
+static void *call_once(void *arg) { (void)arg; pthread_once(&once, once_fn); return 0; }
+
+static void *file_writer(void *arg) {
+    long id = (long)arg;
+    char path[32], buf[16];
+    snprintf(path, sizeof path, "/tmp/thr%ld.txt", id);
+    for (int round = 0; round < 10; round++) {
+        FILE *f = fopen(path, "w");
+        if (!f) return (void *)1;
+        fprintf(f, "t%ld r%d", id, round);
+        fclose(f);
+        f = fopen(path, "r");
+        if (!f || !fgets(buf, sizeof buf, f)) return (void *)2;
+        fclose(f);
+        char want[16];
+        snprintf(want, sizeof want, "t%ld r%d", id, round);
+        if (strcmp(buf, want) != 0) return (void *)3;
+    }
+    remove(path);
+    return 0;
+}
+
+static void test_threads(void) {
+    pthread_t t[4];
+    int ok = 1;
+    for (long i = 0; i < 4; i++) ok &= pthread_create(&t[i], 0, count_up, (void *)2500L) == 0;
+    long rets = 0;
+    for (int i = 0; i < 4; i++) {
+        void *r = 0;
+        ok &= pthread_join(t[i], &r) == 0;
+        rets += (long)r;
+    }
+    check(ok && counter == 10000, "4 Threads x 2500 unter Mutex = 10000");
+    check(rets == 4 * 5000, "pthread_join liefert Rueckgabewerte");
+
+    pthread_t prod;
+    long sum = 0;
+    pthread_create(&prod, 0, produce, 0);
+    for (int got = 0; got < 100; got++) {
+        pthread_mutex_lock(&q_lock);
+        while (q_len == 0) pthread_cond_wait(&q_nonempty, &q_lock);
+        sum += queue[q_head];
+        q_head = (q_head + 1) % 4;
+        q_len--;
+        pthread_cond_signal(&q_nonfull);
+        pthread_mutex_unlock(&q_lock);
+    }
+    pthread_join(prod, 0);
+    check(sum == 5050, "Erzeuger/Verbraucher mit Condition Variables (Summe 5050)");
+
+    errno = 0;
+    pthread_t e;
+    void *their = 0;
+    pthread_create(&e, 0, errno_thread, 0);
+    pthread_join(e, &their);
+    check((long)their == EINVAL && errno == 0, "errno ist pro Thread");
+
+    pthread_t o[3];
+    for (int i = 0; i < 3; i++) pthread_create(&o[i], 0, call_once, 0);
+    for (int i = 0; i < 3; i++) pthread_join(o[i], 0);
+    check(once_runs == 1, "pthread_once laeuft genau einmal");
+
+    pthread_mutex_t rm;
+    pthread_mutexattr_t ra;
+    pthread_mutexattr_init(&ra);
+    pthread_mutexattr_settype(&ra, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&rm, &ra);
+    check(pthread_mutex_lock(&rm) == 0 && pthread_mutex_lock(&rm) == 0 && pthread_mutex_unlock(&rm) == 0 &&
+              pthread_mutex_unlock(&rm) == 0 && pthread_mutex_trylock(&rm) == 0,
+          "rekursiver Mutex");
+    pthread_mutex_unlock(&rm);
+    check(pthread_mutex_trylock(&counter_lock) == 0 && pthread_mutex_trylock(&counter_lock) == EBUSY,
+          "trylock auf belegtem Mutex -> EBUSY");
+    pthread_mutex_unlock(&counter_lock);
+
+    pthread_t w[3];
+    long bad = 0;
+    for (long i = 0; i < 3; i++) pthread_create(&w[i], 0, file_writer, (void *)i);
+    for (int i = 0; i < 3; i++) {
+        void *r = 0;
+        pthread_join(w[i], &r);
+        bad += (long)r;
+    }
+    check(bad == 0, "3 Threads nutzen gleichzeitig Dateien (eine Sitzung)");
+
+    /* Timed waits: the futex timeout is real time. */
+    uint64_t t0 = now_ns();
+    struct timespec d = {0, 30 * 1000000};
+    check(nanosleep(&d, 0) == 0, "nanosleep");
+    uint64_t slept = now_ns() - t0;
+    check(slept >= 30000000u && slept < 500000000u, "nanosleep(30 ms) dauert >= 30 ms");
+
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+    struct timespec abs;
+    clock_gettime(CLOCK_MONOTONIC, &abs);
+    abs.tv_nsec += 40 * 1000000;
+    if (abs.tv_nsec >= 1000000000) { abs.tv_sec++; abs.tv_nsec -= 1000000000; }
+    t0 = now_ns();
+    pthread_mutex_lock(&m);
+    int r = pthread_cond_timedwait(&c, &m, &abs);
+    pthread_mutex_unlock(&m);
+    uint64_t waited = now_ns() - t0;
+    check(r == ETIMEDOUT && waited >= 30000000u, "pthread_cond_timedwait -> ETIMEDOUT nach Ablauf");
+    printf("   [libctest] Threads: Zaehler %ld, Summe %ld, nanosleep %lu us, timedwait %lu us\n", counter, sum,
+           (unsigned long)(slept / 1000), (unsigned long)(waited / 1000));
+}
+
 /* atexit handlers run last-registered-first. The second one sets a flag the
  * first one checks; a wrong order turns into exit status 99. */
 static int second_ran;
@@ -474,6 +635,7 @@ int main(int argc, char **argv, char **envp) {
     test_time_and_sysinfo();
     test_files();
     test_native_api();
+    test_threads();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

@@ -1,0 +1,165 @@
+================================================================================
+0.36.0 — THREADS UND DAS FUTEX: WARTEN MIT ZEITLIMIT
+================================================================================
+
+Zeitraum:      2026-11-30
+Ergebnis:      Ein Prozess kann mehrere Threads haben — gemeinsamer Adressraum,
+               gemeinsame Caps und gemeinsamer Heap, eigener Kernel-Stack, eigene
+               Register, eigener Thread-Zeiger. Neu ist das futex-Primitiv
+               WAIT_ON/WAKE mit Zeitlimit in Nanosekunden. Darauf baut xlibc
+               pthread (Threads, Mutex, Condition Variables mit timedwait, once,
+               Keys) und nanosleep/sleep/usleep. errno gilt pro Thread; Heap,
+               Datei-Sitzung und Slot-Vergabe sind threadsicher. Nebenbei:
+               WAIT_PID blockiert endlich echt, und ein hängender Boot-Test
+               bricht nach einer Zeitgrenze ab, statt ewig zu hängen.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Nebenläufigkeit innerhalb eines Programms — ein Thread rechnet, einer wartet
+auf I/O, einer zeichnet — ist eine Grundannahme fast jeder größeren Software.
+Ebenso das Warten MIT Zeitlimit: Timeouts, Sleep, "warte höchstens 100 ms auf
+Daten". Seit 0.31 hat Xernel eine kalibrierte Uhr; jetzt kann man auf sie
+warten.
+
+Das futex (fast userspace mutex) ist die allgemeinste Form davon: der Kernel
+kennt nur "schlafe, solange dieses Wort diesen Wert hat" und "wecke n
+Schläfer". Locks, Condition Variables, Semaphoren, Once und Sleep entstehen
+daraus vollständig im User-Space — der Kernel braucht kein Wissen über sie.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Thread-Gruppen (kernel/src/process.rs)
+   Ein Thread ist ein eigener Scheduler-Eintrag mit eigenem Kernel-Stack und
+   gleicher Page-Table (`space`). Neues Feld `tgid`: die pid des Führers.
+   Scheduler::lead() liefert den Führer des laufenden Threads; ALLE Zugriffe
+   auf geteilten Zustand (Caps, Heap-Break, Umgebung, Log, Fehlerkanal) gehen
+   jetzt über ihn. GETPID liefert die tgid, GETTID die eigene Id.
+   - EXIT, Absturz und KILL beenden die ganze Gruppe (POSIX-Semantik).
+   - THREAD_EXIT beendet nur den Thread; der Hauptthread darf nicht.
+   - THREAD_JOIN blockiert auf BlockReason::Join(tid), das Thread-Ende weckt.
+   - Höchstens 16 lebende Threads pro Prozess (Kernel-Heap ist fest 1 MiB).
+   - Thread-Einstieg: enter_user_arg() mit arg in rdi; rsp % 16 == 8 wie nach
+     einem call (sonst stimmt die Stack-Ausrichtung der ABI nicht).
+
+2. Thread-Zeiger: SET_TLS speichert die FS-Base im Eintrag, activate()
+   schaltet sie bei jedem Wechsel. Nicht-kanonische Werte werden abgewiesen
+   (VirtAddr::new würde sonst im Kernel panicen).
+
+3. WAIT_ON / WAKE
+   - WAIT_ON(addr, expected, timeout): u32 lesen und vergleichen, dann
+     schlafen — beides im Syscall ohne Unterbrechung (Interrupts aus), also
+     kein verlorenes Wecken. Schlüssel: (Adressraum, Adresse).
+   - Zeitlimit: Feld `deadline`; pick_next() macht Wartende mit abgelaufener
+     Deadline lauffähig. Gibt es sonst nichts zu tun, wartet der Kernel mit
+     idle_once() (sti; hlt; cli) — mit gesperrten Interrupts würde der Timer
+     nie ticken und die Deadline nie kommen. Dasselbe in exit_common, damit ein
+     sterbender letzter "Läufer" nicht "alle beendet" meldet, solange noch ein
+     zeitbegrenzter Warter existiert.
+   - WAKE(addr, n) weckt bis zu n Schläfer im eigenen Adressraum.
+
+4. Ein alter Fehler, den Threads sichtbar machten: WAIT_PID
+   WAIT_PID wartete in einer Yield-Schleife IM KERNEL. Interrupts sind dort
+   aus — solange der Root auf libctest wartete, tickte kein Timer, die Uhr
+   stand, und nanosleep(30 ms) in libctest lief nie ab. Jetzt blockiert
+   WAIT_PID auf BlockReason::Exit(pid); Prozessende und KILL wecken.
+
+5. xstd: thread (create/exit/join/set_tls/id), futex (wait/wake),
+   sync::RawMutex (Drepper: 0 frei, 1 belegt, 2 belegt mit Wartenden).
+   heap: jede Operation unter einem RawMutex.
+
+6. xlibc (pthread.rs, errno.rs, fs.rs, xernel.rs, Header)
+   - Thread-Control-Block an der FS-Base (fs:0 = Selbstzeiger): errno, Keys,
+     Start/Rückgabewert, Stack. Der Hauptthread bekommt ihn beim ersten
+     pthread_create bzw. Key-Gebrauch; bis dahin gilt ein globales errno.
+   - pthread_create/join/detach/self/equal/exit, Attribute, Mutex
+     (normal/rekursiv/errorcheck, trylock), Condition Variables (Sequenz-
+     zähler + futex; timedwait auf CLOCK_MONOTONIC), pthread_once (futex),
+     Keys mit Destruktoren; nanosleep/sleep/usleep über WAIT_ON mit Timeout
+     auf einem privaten Wort.
+   - Datei-Sitzung: ein FsGuard hält die Sperre über die GANZE POSIX-Funktion
+     (Anfrage + Lesen der Antwort aus der geteilten Seite); Funktionen, die
+     andere gesperrte aufrufen (remove, creat, opendir, …), sperren selbst
+     nicht (der Mutex ist nicht rekursiv).
+
+7. xtask: --test bricht nach 300 s ab (XERNEL_TEST_TIMEOUT) und meldet
+   "FAILED (timeout … — guest hung)". Genau damit wurde der WAIT_PID-Fehler
+   gefunden, statt dass der Lauf ewig hing.
+
+8. Version: KERNEL_VERSION = "0.36.0".
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+   [libctest] Threads: Zaehler 10000, Summe 5050, nanosleep 39127 us, timedwait 48552 us
+   [libctest] 118/118 Pruefungen bestanden
+   libctest (pid 7) beendet, Exit-Code 0 — xlibc-Test BESTANDEN
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+Die 11 neuen Prüfungen: 4 Threads × 2500 Inkremente unter Mutex (mit
+sched_yield im kritischen Abschnitt, um Wettläufe zu provozieren) = 10000;
+join-Rückgabewerte; Erzeuger/Verbraucher über eine 4er-Queue mit zwei
+Condition Variables (Summe 1..100 = 5050); errno pro Thread; pthread_once aus
+3 Threads genau einmal; rekursiver Mutex; trylock -> EBUSY; 3 Threads
+schreiben/lesen gleichzeitig Dateien über die eine Sitzung; nanosleep(30 ms)
+dauert >= 30 ms; cond_timedwait(40 ms) -> ETIMEDOUT nach Ablauf.
+
+Auf dem Weg (Eingrenzung, nicht im Repo): ein Thread allein und 4 Threads mit
+Mutex liefen als --app grün; der volle Test hing — die neue Zeitgrenze
+meldete "FAILED (timeout after 150 s — guest hung)", die Einzelausgabe der
+Prüfungen zeigte nanosleep, die Ursache war WAIT_PID (Punkt 4).
+
+Gegenprobe (pthread_mutex_lock sperrt absichtlich nicht, danach zurück):
+   [libctest] FEHLER: 4 Threads x 2500 unter Mutex = 10000
+   [libctest] Threads: Zaehler 2500, …
+   [libctest] 117/118 Pruefungen bestanden
+[xernel] boot-test: root exited with Some(1) — FAILED
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Eine CPU. Threads laufen verzahnt, nicht parallel; die Locks sind trotzdem
+  SMP-korrekt formuliert (Atomics), der Kernel-Teil (futex ohne Sperre über
+  "prüfen und schlafen") ist es nur, weil der Kernel nicht unterbrochen wird.
+- Höchstens 16 Threads pro Prozess; der Kernel-Heap ist fest 1 MiB.
+- Kein preemptiver Wechsel INNERHALB des Kernels: ein Syscall, der lange
+  rechnet, hält alle Threads auf.
+- pthread_exit im Hauptthread beendet den Prozess; Stacks abgekoppelter
+  Threads werden nicht wiederverwendet; Destruktoren von Keys laufen nur bei
+  pthread_exit/Rückkehr, nicht bei exit().
+- timedwait misst auf CLOCK_MONOTONIC (keine Wanduhr). Keine Signale, also
+  auch kein pthread_kill/pthread_cancel.
+- printf aus mehreren Threads kann sich in 128-Byte-Stücken mischen.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/process.rs         -> tgid/lead(), Thread-Erzeugung/Join/
+                                        Exit, futex_wait/wake, Deadlines in
+                                        pick_next, idle_once-Warten, WAIT_PID
+                                        blockiert echt, Gruppenende
+Xernel/kernel/src/syscall.rs         -> Syscalls 47–53, Version 0.36.0
+Xernel/kernel/src/arch/{x86_64,aarch64,riscv64}/, arch/mod.rs
+                                     -> enter_user_arg, set_tls, idle_once
+Xernel/libs/xabi/src/nr.rs           -> Nummern 47–53
+Xernel/libs/xstd/src/{lib,heap,vfs}.rs -> thread, futex, sync::RawMutex,
+                                        Heap-Sperre, errno-Werte
+Xernel/libs/xlibc/src/pthread.rs     -> NEU: pthread, nanosleep/sleep/usleep
+Xernel/libs/xlibc/src/{errno,fs,xernel,lib}.rs -> errno pro Thread, FsGuard,
+                                        Slot-Sperre
+Xernel/libs/xlibc/include/pthread.h  -> NEU; time.h, unistd.h, errno.h
+Xernel/userland/libctest/main.c      -> test_threads()
+Xernel/xtask/src/main.rs             -> Zeitgrenze für --test
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md -> nachgezogen

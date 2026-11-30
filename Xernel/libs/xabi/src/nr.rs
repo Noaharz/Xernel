@@ -52,6 +52,13 @@ pub const RECV_MSG: u64 = 43;
 pub const REPLY: u64 = 44;
 pub const UNTYPED_SPLIT: u64 = 45;
 pub const IMAGE_FIND: u64 = 46;
+pub const THREAD_CREATE: u64 = 47;
+pub const THREAD_EXIT: u64 = 48;
+pub const THREAD_JOIN: u64 = 49;
+pub const SET_TLS: u64 = 50;
+pub const WAIT_ON: u64 = 51;
+pub const WAKE: u64 = 52;
+pub const GETTID: u64 = 53;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and

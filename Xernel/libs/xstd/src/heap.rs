@@ -5,15 +5,25 @@
 //!
 //! An allocated block's header holds [`USED`] instead of a free-list link, so
 //! freeing something that is not a live allocation is detected (heuristic).
-//! Memory is never returned to the kernel. Single-threaded by design (one
-//! thread per Xernel process); this becomes a lock once threads exist.
+//! Memory is never returned to the kernel. Thread-safe since 0.36: every
+//! operation holds [`LOCK`] (a futex mutex — uncontended it costs one atomic).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
 struct Cell(UnsafeCell<usize>);
-// SAFETY: one thread per process.
+// SAFETY: only touched while holding LOCK.
 unsafe impl Sync for Cell {}
+
+static LOCK: crate::sync::RawMutex = crate::sync::RawMutex::new();
+
+/// Run `f` with the heap lock held.
+fn locked<R>(f: impl FnOnce() -> R) -> R {
+    LOCK.lock();
+    let r = f();
+    LOCK.unlock();
+    r
+}
 
 /// Address of the first free block (0 = empty list).
 static FREE: Cell = Cell(UnsafeCell::new(0));
@@ -142,8 +152,8 @@ pub fn alloc(n: usize) -> *mut u8 {
     let Some(size) = round_up(n.max(1)) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: allocator state is process-global and single-threaded.
-    unsafe {
+    // SAFETY: allocator state is only touched under the heap lock.
+    locked(|| unsafe {
         let mut h = take_fit(size);
         if h.is_null() {
             if !grow(size) {
@@ -155,7 +165,7 @@ pub fn alloc(n: usize) -> *mut u8 {
             }
         }
         h.cast::<u8>().add(HDR)
-    }
+    })
 }
 
 /// Header of a live allocation, or `None` if `p` is not one.
@@ -174,8 +184,8 @@ unsafe fn header_of(p: *mut u8) -> Option<*mut Header> {
 /// # Safety
 /// `p` must be null or come from [`alloc`] and not be freed.
 pub unsafe fn usable_size(p: *mut u8) -> Option<usize> {
-    // SAFETY: forwarded.
-    unsafe { header_of(p).map(|h| (*h).size) }
+    // SAFETY: forwarded; under the heap lock.
+    locked(|| unsafe { header_of(p).map(|h| (*h).size) })
 }
 
 /// Free a live allocation. `Err(())` if `p` is not one (double free, foreign
@@ -184,12 +194,12 @@ pub unsafe fn usable_size(p: *mut u8) -> Option<usize> {
 /// # Safety
 /// `p` must come from [`alloc`] (the check catches common misuse, not all).
 pub unsafe fn free(p: *mut u8) -> Result<(), ()> {
-    // SAFETY: forwarded.
-    unsafe {
+    // SAFETY: forwarded; under the heap lock.
+    locked(|| unsafe {
         let h = header_of(p).ok_or(())?;
         insert_free(h);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Rust's global allocator on the same heap. Alignments above 16 are refused

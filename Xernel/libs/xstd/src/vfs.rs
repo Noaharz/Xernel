@@ -100,6 +100,7 @@ pub mod err {
     pub const ENOENT: i64 = 2;
     pub const EIO: i64 = 5;
     pub const EBADF: i64 = 9;
+    pub const EAGAIN: i64 = 11;
     pub const ENOMEM: i64 = 12;
     pub const EACCES: i64 = 13;
     pub const EFAULT: i64 = 14;
@@ -116,4 +117,6 @@ pub mod err {
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
+    pub const EDEADLK: i64 = 35;
+    pub const ETIMEDOUT: i64 = 110;
 }

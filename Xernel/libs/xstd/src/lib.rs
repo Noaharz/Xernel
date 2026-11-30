@@ -349,3 +349,129 @@ pub mod proc {
         check(unsafe { syscall3(nr::WAIT_PID, proc, 0, 0) })
     }
 }
+
+/// Threads of the calling process (shared address space, caps and heap).
+pub mod thread {
+    use super::{check, nr, syscall3, Result};
+
+    /// Start a thread at `entry` with `rsp = stack_top` (`% 16 == 8`, as after
+    /// a `call`) and
+    /// `arg` as its first argument. Returns the thread id.
+    ///
+    /// # Safety
+    /// `entry` must be a function that never returns (it ends with
+    /// [`exit`]) and `stack_top` the top of memory reserved for this thread.
+    pub unsafe fn create(entry: u64, stack_top: u64, arg: u64) -> Result<u64> {
+        // SAFETY: forwarded contract; the kernel validates the addresses.
+        check(unsafe { syscall3(nr::THREAD_CREATE, entry, stack_top, arg) })
+    }
+
+    /// End the calling thread (not the main thread — use `process::exit`).
+    pub fn exit(code: u64) -> ! {
+        // SAFETY: no pointers.
+        unsafe { syscall3(nr::THREAD_EXIT, code, 0, 0) };
+        // Only the main thread gets here: end the whole process instead.
+        crate::process::exit(code)
+    }
+
+    /// Wait for thread `tid` of this process; its exit code.
+    pub fn join(tid: u64) -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::THREAD_JOIN, tid, 0, 0) })
+    }
+
+    /// Set this thread's thread pointer (x86_64: FS base).
+    pub fn set_tls(base: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::SET_TLS, base, 0, 0) }).map(|_| ())
+    }
+
+    pub fn id() -> u64 {
+        // SAFETY: no pointers.
+        unsafe { syscall3(nr::GETTID, 0, 0, 0) }
+    }
+}
+
+/// The futex primitive: sleep on a 32-bit word, wake sleepers on it.
+pub mod futex {
+    use core::sync::atomic::AtomicU32;
+
+    use super::{nr, syscall3};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Wait {
+        Woken,
+        TimedOut,
+        /// The word no longer held `expected`: nothing to wait for.
+        Changed,
+        Error,
+    }
+
+    /// Sleep while `*word == expected`, until `wake` or `timeout_ns` (None =
+    /// no limit).
+    pub fn wait(word: &AtomicU32, expected: u32, timeout_ns: Option<u64>) -> Wait {
+        // SAFETY: `word` is a live, aligned u32 in our address space.
+        let r = unsafe { syscall3(nr::WAIT_ON, word.as_ptr() as u64, u64::from(expected), timeout_ns.unwrap_or(u64::MAX)) };
+        match r {
+            0 => Wait::Woken,
+            1 => Wait::TimedOut,
+            2 => Wait::Changed,
+            _ => Wait::Error,
+        }
+    }
+
+    /// Wake up to `n` threads waiting on `word`; how many were woken.
+    pub fn wake(word: &AtomicU32, n: u64) -> u64 {
+        // SAFETY: `word` is a live, aligned u32 in our address space.
+        let r = unsafe { syscall3(nr::WAKE, word.as_ptr() as u64, n, 0) };
+        if r == nr::ERR { 0 } else { r }
+    }
+}
+
+/// Locks built on the futex.
+pub mod sync {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// A mutual-exclusion lock (Drepper's three-state futex mutex:
+    /// 0 = free, 1 = held, 2 = held with waiters). Not recursive.
+    pub struct RawMutex {
+        state: AtomicU32,
+    }
+
+    impl RawMutex {
+        pub const fn new() -> Self {
+            Self { state: AtomicU32::new(0) }
+        }
+
+        pub fn try_lock(&self) -> bool {
+            self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        }
+
+        pub fn lock(&self) {
+            if self.try_lock() {
+                return;
+            }
+            // Contended: mark "waiters" and sleep until handed the lock.
+            while self.state.swap(2, Ordering::Acquire) != 0 {
+                crate::futex::wait(&self.state, 2, None);
+            }
+        }
+
+        pub fn unlock(&self) {
+            if self.state.swap(0, Ordering::Release) == 2 {
+                crate::futex::wake(&self.state, 1);
+            }
+        }
+
+        /// The word the lock lives in (for C layouts that embed it).
+        pub const fn word(&self) -> &AtomicU32 {
+            &self.state
+        }
+    }
+
+    impl Default for RawMutex {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+}

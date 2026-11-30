@@ -10,6 +10,7 @@ int *__errno_location(void);
 #define ENOENT        2
 #define EIO           5
 #define EBADF         9
+#define EAGAIN       11
 #define ENOMEM       12
 #define EACCES       13
 #define EFAULT       14
@@ -26,5 +27,7 @@ int *__errno_location(void);
 #define ENAMETOOLONG 36
 #define ENOSYS       38
 #define ENOTEMPTY    39
+#define EDEADLK      35
+#define ETIMEDOUT   110
 
 #endif

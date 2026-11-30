@@ -31,6 +31,8 @@ int     unlink(const char *path);
 int     rmdir(const char *path);
 int     access(const char *path, int mode);  /* existence only */
 char   *getcwd(char *buf, size_t size);      /* always "/" */
+unsigned sleep(unsigned secs);
+int     usleep(unsigned usecs);
 _Noreturn void _exit(int status);
 pid_t   getpid(void);
 void   *sbrk(intptr_t delta);

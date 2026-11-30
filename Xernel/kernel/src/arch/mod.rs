@@ -8,7 +8,7 @@
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::{
-    clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, exit, halt_forever, hhdm_offset, init, init_module,
+    clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, enter_user_arg, exit, idle_once, set_tls, halt_forever, hhdm_offset, init, init_module,
     framebuffer_info, init_syscalls, init_thread_stack, keyboard_read, keyboard_read_nb,
     keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name,
     paging_selftest, pci_config_read, port_in,
@@ -24,7 +24,7 @@ pub const NAME: &str = "x86_64";
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::{
-    clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, exit, halt_forever, hhdm_offset, init, init_module,
+    clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, enter_user_arg, exit, idle_once, set_tls, halt_forever, hhdm_offset, init, init_module,
     framebuffer_info, init_syscalls, init_thread_stack, keyboard_read, keyboard_read_nb,
     keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name,
     paging_selftest, pci_config_read, port_in,
@@ -40,7 +40,7 @@ pub const NAME: &str = "aarch64";
 mod riscv64;
 #[cfg(target_arch = "riscv64")]
 pub use self::riscv64::{
-    clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, exit, halt_forever, hhdm_offset, init, init_module,
+    clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, enter_user_arg, exit, idle_once, set_tls, halt_forever, hhdm_offset, init, init_module,
     framebuffer_info, init_syscalls, init_thread_stack, keyboard_read, keyboard_read_nb,
     keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name,
     paging_selftest, pci_config_read, port_in,

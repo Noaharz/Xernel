@@ -79,6 +79,13 @@ pub enum BlockReason {
     Notification(usize),
     /// Waiting in `CALL` for the reply addressed to process `pid`.
     Reply(u64),
+    /// `THREAD_JOIN`: waiting for thread `tid` to finish.
+    Join(u64),
+    /// `WAIT_PID`: waiting for process `pid` to end.
+    Exit(u64),
+    /// `WAIT_ON`: waiting on the word at user address `addr` of address space
+    /// `space` (threads of one process share it).
+    Futex(u64, u64),
 }
 
 #[derive(PartialEq, Eq)]
@@ -141,6 +148,27 @@ struct Process {
     call_seq: u64,
     /// The reply to the current `CALL`, once a server delivered it.
     reply: Option<crate::endpoint::Message>,
+    /// Thread-group id: the pid of the process this thread belongs to (its
+    /// own pid for the main thread). Caps, heap, environment, log and fault
+    /// channel are the group's and live in the leader's entry.
+    tgid: u64,
+    /// First argument (`rdi`) for the thread's entry function.
+    user_arg: u64,
+    /// The thread pointer (x86_64: FS base), switched with the thread.
+    tls: u64,
+    /// `WAIT_ON` timeout: wake at this `clock_ns` even if nobody calls WAKE.
+    deadline: Option<u64>,
+    /// Set by `WAKE` (as opposed to a timeout).
+    futex_woken: bool,
+}
+
+impl Scheduler {
+    /// Index of the current thread's group leader — where the shared process
+    /// state (caps, heap, environment, log, fault channel) lives.
+    fn lead(&self) -> usize {
+        let tgid = self.procs[self.current].tgid;
+        self.procs.iter().position(|p| p.pid == tgid).unwrap_or(self.current)
+    }
 }
 
 struct Scheduler {
@@ -165,15 +193,15 @@ fn page_up(x: u64) -> u64 {
 /// this process current (CR3, kernel stack set), so just drop into its user
 /// space.
 extern "C" fn trampoline() -> ! {
-    let (entry, stack_top) = {
+    let (entry, stack_top, arg) = {
         let guard = SCHED.lock();
         let s = guard.as_ref().expect("no scheduler");
         let p = &s.procs[s.current];
-        (p.entry, p.user_stack_top)
+        (p.entry, p.user_stack_top, p.user_arg)
     };
     // SAFETY: CR3 is this process's space; entry/stack are user-mapped; syscall
-    // MSRs initialised.
-    unsafe { arch::enter_user(entry, stack_top) }
+    // MSRs initialised. `arg` arrives in rdi (0 for a process's main thread).
+    unsafe { arch::enter_user_arg(entry, stack_top, arg) }
 }
 
 fn create(pid: u64, module: &[u8]) -> Option<Process> {
@@ -211,6 +239,11 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         fault: None,
         call_seq: 0,
         reply: None,
+        tgid: pid,
+        user_arg: 0,
+        tls: 0,
+        deadline: None,
+        futex_woken: false,
     })
 }
 
@@ -243,7 +276,7 @@ pub fn current_authorizes_port(port: u16, size: u8) -> bool {
     let guard = SCHED.lock();
     guard
         .as_ref()
-        .is_some_and(|s| s.procs[s.current].caps.authorizes_port(port, size))
+        .is_some_and(|s| s.procs[s.lead()].caps.authorizes_port(port, size))
 }
 
 /// Does the currently running process hold a capability authorizing a mapping
@@ -252,7 +285,7 @@ pub fn current_authorizes_mmio(phys: u64, len: u64) -> bool {
     let guard = SCHED.lock();
     guard
         .as_ref()
-        .is_some_and(|s| s.procs[s.current].caps.authorizes_mmio(phys, len))
+        .is_some_and(|s| s.procs[s.lead()].caps.authorizes_mmio(phys, len))
 }
 
 /// Charge `amount` bytes against the current process's `Untyped` budget,
@@ -261,7 +294,7 @@ pub fn current_authorizes_mmio(phys: u64, len: u64) -> bool {
 pub fn current_charge_untyped(amount: u64) -> bool {
     let mut guard = SCHED.lock();
     guard.as_mut().is_some_and(|s| {
-        let cur = s.current;
+        let cur = s.lead();
         s.procs[cur].caps.charge_untyped(amount)
     })
 }
@@ -271,7 +304,7 @@ pub fn current_charge_untyped(amount: u64) -> bool {
 pub fn current_refund_untyped(amount: u64) {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
-        let cur = s.current;
+        let cur = s.lead();
         s.procs[cur].caps.refund_untyped(amount);
     }
 }
@@ -282,7 +315,7 @@ pub fn current_refund_untyped(amount: u64) {
 pub fn current_cap_describe(slot: usize) -> Option<(u8, u64, u64)> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
-    s.procs[s.current].caps.get(slot).ok().map(|c| c.describe())
+    s.procs[s.lead()].caps.get(slot).ok().map(|c| c.describe())
 }
 
 /// If the current process holds an `Endpoint` capability in slot `slot`, return
@@ -296,7 +329,7 @@ pub fn current_endpoint_id(slot: usize) -> Option<u64> {
 pub fn current_endpoint(slot: usize) -> Option<(u64, u64)> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
-    let cap = s.procs[s.current].caps.get(slot).ok()?;
+    let cap = s.procs[s.lead()].caps.get(slot).ok()?;
     (cap.cap_type == CapType::Endpoint).then_some((cap.object, cap.badge))
 }
 
@@ -306,7 +339,7 @@ pub fn current_endpoint(slot: usize) -> Option<(u64, u64)> {
 pub fn current_notification_id(slot: usize) -> Option<u64> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
-    let cap = s.procs[s.current].caps.get(slot).ok()?;
+    let cap = s.procs[s.lead()].caps.get(slot).ok()?;
     (cap.cap_type == CapType::Notification).then_some(cap.object)
 }
 
@@ -316,7 +349,7 @@ pub fn current_notification_id(slot: usize) -> Option<u64> {
 pub fn current_frame_cap(slot: usize) -> Option<(u64, u64)> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
-    let cap = s.procs[s.current].caps.get(slot).ok()?;
+    let cap = s.procs[s.lead()].caps.get(slot).ok()?;
     (cap.cap_type == CapType::Frame).then_some((cap.object, cap.badge))
 }
 
@@ -329,7 +362,7 @@ pub fn current_frame_cap(slot: usize) -> Option<(u64, u64)> {
 pub fn current_process_pid(slot: usize) -> Option<u64> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
-    s.procs[s.current].caps.get(slot).ok()?.process_pid()
+    s.procs[s.lead()].caps.get(slot).ok()?.process_pid()
 }
 
 /// Copy `cap` into slot `dst_slot` of the process `target_pid`. Backs
@@ -352,7 +385,7 @@ pub fn grant_to(target_pid: u64, cap: CapEntry, dst_slot: usize) -> bool {
 pub fn current_cap_get(slot: usize) -> Option<CapEntry> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
-    s.procs[s.current].caps.get(slot).ok()
+    s.procs[s.lead()].caps.get(slot).ok()
 }
 
 /// Remove and return the capability in slot `slot` of the current process, or
@@ -361,7 +394,7 @@ pub fn current_cap_get(slot: usize) -> Option<CapEntry> {
 pub fn current_cap_delete(slot: usize) -> Option<CapEntry> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
-    let cur = s.current;
+    let cur = s.lead();
     s.procs[cur].caps.delete(slot).ok()
 }
 
@@ -371,7 +404,7 @@ pub fn current_cap_delete(slot: usize) -> Option<CapEntry> {
 /// Is `slot` an existing, empty slot of the current process?
 pub fn current_slot_free(slot: usize) -> bool {
     let guard = SCHED.lock();
-    guard.as_ref().is_some_and(|s| s.procs[s.current].caps.is_free(slot))
+    guard.as_ref().is_some_and(|s| s.procs[s.lead()].caps.is_free(slot))
 }
 
 /// Move `bytes` of budget from the `Untyped` cap in `src` into a new `Untyped`
@@ -382,7 +415,8 @@ pub fn current_untyped_split(src: usize, dst: usize, bytes: u64) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
-    let caps = &mut s.procs[s.current].caps;
+    let lead = s.lead();
+    let caps = &mut s.procs[lead].caps;
     let Ok(mut u) = caps.get(src) else {
         return false;
     };
@@ -401,7 +435,7 @@ pub fn current_untyped_split(src: usize, dst: usize, bytes: u64) -> bool {
 pub fn current_cap_install(slot: usize, cap: CapEntry) -> bool {
     let mut guard = SCHED.lock();
     guard.as_mut().is_some_and(|s| {
-        let cur = s.current;
+        let cur = s.lead();
         s.procs[cur].caps.insert(slot, cap).is_ok()
     })
 }
@@ -414,6 +448,7 @@ fn activate(s: &mut Scheduler, i: usize) -> u64 {
     s.current = i;
     let p = &s.procs[i];
     arch::set_kernel_stack(p.kstack_top);
+    arch::set_tls(p.tls);
     // SAFETY: `p.space` is a valid address space (kernel half shared). We are
     // running on the kernel stack in the shared higher half, so the CR3 change
     // keeps our code and stack mapped.
@@ -424,7 +459,16 @@ fn activate(s: &mut Scheduler, i: usize) -> u64 {
 /// Index of the next **ready** process after `current` (round-robin), or `None`
 /// if nobody is runnable. Blocked and Done processes are skipped — this is what
 /// makes blocking real: a parked waiter is simply not a candidate.
-fn pick_next(s: &Scheduler) -> Option<usize> {
+fn pick_next(s: &mut Scheduler) -> Option<usize> {
+    // A timed waiter whose deadline has passed is runnable again.
+    if s.procs.iter().any(|p| p.deadline.is_some()) {
+        let now = arch::clock_ns();
+        for p in s.procs.iter_mut() {
+            if matches!(p.state, State::Blocked(_)) && p.deadline.is_some_and(|d| now >= d) {
+                p.state = State::Ready;
+            }
+        }
+    }
     let n = s.procs.len();
     (1..=n)
         .map(|off| (s.current + off) % n)
@@ -524,7 +568,7 @@ fn install_process_cap(s: &mut Scheduler, pid: u64, cap_slot: u64) -> Option<()>
     if cap_slot == u64::MAX {
         return Some(());
     }
-    let cur = s.current;
+    let cur = s.lead();
     s.procs[cur]
         .caps
         .insert(cap_slot as usize, CapEntry::process(pid))
@@ -623,7 +667,7 @@ pub fn current_getenvp() -> (u64, u64) {
     let guard = SCHED.lock();
     guard
         .as_ref()
-        .map_or((0, 0), |s| (s.procs[s.current].envp_user, s.procs[s.current].envp_len))
+        .map_or((0, 0), |s| (s.procs[s.lead()].envp_user, s.procs[s.lead()].envp_len))
 }
 
 /// Yield the CPU to the next ready process.
@@ -663,8 +707,17 @@ pub fn block_on(reason: BlockReason) {
         let s = guard.as_mut().expect("no scheduler");
         let cur = s.current;
         s.procs[cur].state = State::Blocked(reason);
-        let Some(next) = pick_next(s) else {
+        let next = pick_next(s);
+        let Some(next) = next.filter(|&n| n != cur) else {
+            // Nobody else can run (or our own deadline just passed). Return so
+            // the caller re-checks — and if we wait with a timeout, let time
+            // pass with interrupts on, or the clock would never reach it.
             s.procs[cur].state = State::Ready;
+            let timed = s.procs[cur].deadline.is_some();
+            drop(guard);
+            if timed {
+                arch::idle_once();
+            }
             return;
         };
         let save_ptr = core::ptr::addr_of_mut!(s.procs[cur].ksp);
@@ -714,7 +767,8 @@ pub fn fault_exit(what: &str, fault: Fault) -> ! {
     let report = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
-        let p = &mut s.procs[s.current];
+        let lead = s.lead();
+        let p = &mut s.procs[lead];
         p.fault = Some(fault);
         p.fault_ep.map(|(ep, badge)| (ep, badge, p.pid))
     };
@@ -769,6 +823,140 @@ pub fn deliver_reply(pid: u64, seq: u64, reply: crate::endpoint::Message) -> boo
     true
 }
 
+/// Most threads one process may have alive (bounds kernel-stack memory).
+const MAX_THREADS: usize = 16;
+
+/// Create a thread in the caller's process: same address space and shared
+/// state, its own kernel stack, entering user mode at `entry` with stack
+/// `stack_top` and `arg` in rdi. Returns the thread id.
+pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<u64> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut()?;
+    reap_stacks(s);
+    let me = s.current;
+    let (tgid, space) = (s.procs[me].tgid, s.procs[me].space);
+    let alive = s.procs.iter().filter(|p| p.tgid == tgid && p.state != State::Done).count();
+    if alive >= MAX_THREADS {
+        return None;
+    }
+    let tid = s.next_pid;
+    let mut kstack = vec![0u64; KSTACK_WORDS];
+    let ksp = arch::init_thread_stack(&mut kstack, trampoline);
+    let kstack_top = kstack.as_ptr_range().end as u64 & !0xf;
+    s.procs.push(Box::new(Process {
+        pid: tid,
+        space,
+        entry,
+        user_stack_top: stack_top,
+        heap_break: 0, // the group's heap lives on the leader
+        _kstack: kstack,
+        ksp,
+        kstack_top,
+        state: State::Ready,
+        caps: CNode::new(0), // the group's caps live on the leader
+        envp_user: 0,
+        envp_len: 0,
+        log_buf: VecDeque::new(),
+        exit_code: 0,
+        fault_ep: None,
+        fault: None,
+        call_seq: 0,
+        reply: None,
+        tgid,
+        user_arg: arg,
+        tls: 0,
+        deadline: None,
+        futex_woken: false,
+    }));
+    s.next_pid += 1;
+    Some(tid)
+}
+
+/// Wait for thread `tid` of the caller's own process to finish; its exit code.
+/// `None` if `tid` is not a thread of this process (or is the caller).
+pub fn thread_join(tid: u64) -> Option<u64> {
+    loop {
+        {
+            let guard = SCHED.lock();
+            let s = guard.as_ref()?;
+            let me = &s.procs[s.current];
+            let t = s.procs.iter().find(|p| p.pid == tid)?;
+            if t.tgid != me.tgid || t.pid == t.tgid || t.pid == me.pid {
+                return None;
+            }
+            if t.state == State::Done {
+                return Some(t.exit_code);
+            }
+        }
+        block_on(BlockReason::Join(tid));
+    }
+}
+
+/// Set the calling thread's thread pointer (x86_64: FS base).
+pub fn set_tls(base: u64) {
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        let me = s.current;
+        s.procs[me].tls = base;
+    }
+    arch::set_tls(base);
+}
+
+/// Outcome of [`futex_wait`].
+pub enum WaitOutcome {
+    Woken,
+    TimedOut,
+}
+
+/// Sleep on `(space, addr)` until [`futex_wake`] or until `deadline` (clock
+/// ns). The caller has already checked the word's value.
+pub fn futex_wait(addr: u64, deadline: Option<u64>) -> WaitOutcome {
+    let space = {
+        let mut guard = SCHED.lock();
+        let s = guard.as_mut().expect("no scheduler");
+        let me = s.current;
+        s.procs[me].deadline = deadline;
+        s.procs[me].futex_woken = false;
+        s.procs[me].space
+    };
+    loop {
+        block_on(BlockReason::Futex(space, addr));
+        let mut guard = SCHED.lock();
+        let s = guard.as_mut().expect("no scheduler");
+        let me = s.current;
+        if s.procs[me].futex_woken {
+            s.procs[me].deadline = None;
+            return WaitOutcome::Woken;
+        }
+        if s.procs[me].deadline.is_some_and(|d| arch::clock_ns() >= d) {
+            s.procs[me].deadline = None;
+            return WaitOutcome::TimedOut;
+        }
+    }
+}
+
+/// Wake up to `n` threads sleeping on `addr` in the caller's address space.
+/// Returns how many were woken.
+pub fn futex_wake(addr: u64, n: u64) -> u64 {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else {
+        return 0;
+    };
+    let space = s.procs[s.current].space;
+    let mut woken = 0;
+    for p in s.procs.iter_mut() {
+        if woken >= n {
+            break;
+        }
+        if p.state == State::Blocked(BlockReason::Futex(space, addr)) {
+            p.state = State::Ready;
+            p.futex_woken = true;
+            woken += 1;
+        }
+    }
+    woken
+}
+
 /// Start a process created with `SPAWN_SUSPENDED`. False if it is not
 /// suspended (already running, exited, or unknown).
 pub fn resume(target_pid: u64) -> bool {
@@ -807,18 +995,71 @@ pub fn fault_of(target_pid: u64) -> Option<Fault> {
 }
 
 fn exit_inner(code: u64, fault: Option<&str>) -> ! {
-    let (next_ksp, root_code) = {
+    exit_common(code, fault, false)
+}
+
+/// End only the calling thread (`THREAD_EXIT`). The main thread may not: it
+/// ends the process with `EXIT`, which takes every thread along.
+pub fn thread_exit(code: u64) -> bool {
+    {
+        let guard = SCHED.lock();
+        let Some(s) = guard.as_ref() else {
+            return false;
+        };
+        let p = &s.procs[s.current];
+        if p.pid == p.tgid {
+            return false;
+        }
+    }
+    exit_common(code, None, true)
+}
+
+fn exit_common(code: u64, fault: Option<&str>, only_thread: bool) -> ! {
+    let root_code = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
-        let pid = s.procs[s.current].pid;
-        s.procs[s.current].exit_code = code;
-        s.procs[s.current].state = State::Done;
-        match fault {
-            Some(what) => println!("[user pid {pid}] killed by {what}"),
-            None => println!("[user pid {pid}] exit({code})"),
+        let me = s.current;
+        let (pid, tgid) = (s.procs[me].pid, s.procs[me].tgid);
+        s.procs[me].exit_code = code;
+        s.procs[me].state = State::Done;
+        if !only_thread {
+            // The process ends: its exit code is recorded on the leader, and
+            // every thread of the group stops with it.
+            for p in s.procs.iter_mut().filter(|p| p.tgid == tgid) {
+                if p.pid == tgid {
+                    p.exit_code = code;
+                }
+                p.state = State::Done;
+            }
+            match fault {
+                Some(what) => println!("[user pid {tgid}] killed by {what}"),
+                None => println!("[user pid {tgid}] exit({code})"),
+            }
         }
-        let root_code = s.procs.iter().find(|p| p.pid == 0).map(|p| p.exit_code);
-        (pick_next(s).map(|i| activate(s, i)), root_code)
+        // Whoever joins this thread — or waits for this process — may go on.
+        for p in s.procs.iter_mut() {
+            if p.state == State::Blocked(BlockReason::Join(pid))
+                || (!only_thread && p.state == State::Blocked(BlockReason::Exit(tgid)))
+            {
+                p.state = State::Ready;
+            }
+        }
+        s.procs.iter().find(|p| p.pid == 0).map(|p| p.exit_code)
+    };
+    // Pick a successor. If nobody is runnable but a timed waiter exists, let
+    // time pass with interrupts on — its deadline will make it runnable.
+    let next_ksp = loop {
+        let mut guard = SCHED.lock();
+        let s = guard.as_mut().expect("no scheduler");
+        if let Some(i) = pick_next(s) {
+            break Some(activate(s, i));
+        }
+        let timed = s.procs.iter().any(|p| p.deadline.is_some() && matches!(p.state, State::Blocked(_)));
+        drop(guard);
+        if !timed {
+            break None;
+        }
+        arch::idle_once();
     };
     if let Some(ksp) = next_ksp {
         let mut discard = 0u64;
@@ -847,7 +1088,13 @@ fn exit_inner(code: u64, fault: Option<&str>) -> ! {
 }
 
 /// PID of the currently running process.
+/// For a thread this is its process's pid (POSIX: all threads share getpid).
 pub fn getpid() -> u64 {
+    SCHED.lock().as_ref().map_or(0, |s| s.procs[s.current].tgid)
+}
+
+/// The calling thread's own id (== getpid for the main thread).
+pub fn gettid() -> u64 {
     SCHED.lock().as_ref().map_or(0, |s| s.procs[s.current].pid)
 }
 
@@ -859,7 +1106,8 @@ const LOG_BUF_CAP: usize = 65536;
 pub fn log_write(data: &[u8]) {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
-        let p = &mut s.procs[s.current];
+        let lead = s.lead();
+        let p = &mut s.procs[lead];
         for &b in data {
             if p.log_buf.len() >= LOG_BUF_CAP {
                 p.log_buf.pop_front();
@@ -923,6 +1171,14 @@ pub fn kill(target_pid: u64, signal: u64) -> u64 {
     };
     p.exit_code = code;
     p.state = State::Done;
+    // A process dies with all its threads; its waiters may go on.
+    for t in s.procs.iter_mut() {
+        if t.tgid == target_pid {
+            t.state = State::Done;
+        } else if t.state == State::Blocked(BlockReason::Exit(target_pid)) {
+            t.state = State::Ready;
+        }
+    }
     println!("[kernel] kill(pid={}, sig={}) → exit_code={}", target_pid, signal, code);
     0
 }
@@ -934,8 +1190,9 @@ pub fn wait_pid(target_pid: u64) -> u64 {
     if target_pid == 0 {
         return u64::MAX;
     }
-    // Busy-wait with yield: check, yield, repeat. Not elegant, but correct for
-    // single-tenant where children exit quickly.
+    // Really block until the target's exit (or a kill) wakes us. A yield loop
+    // here kept the CPU in the kernel with interrupts off — the timer stopped,
+    // and with it every timed wait in the system.
     loop {
         {
             let guard = SCHED.lock();
@@ -944,7 +1201,7 @@ pub fn wait_pid(target_pid: u64) -> u64 {
                 None => return u64::MAX,
             };
             // Don't wait for yourself.
-            if s.procs[s.current].pid == target_pid {
+            if s.procs[s.current].tgid == target_pid {
                 return u64::MAX;
             }
             if let Some(p) = s.procs.iter().find(|p| p.pid == target_pid) {
@@ -955,8 +1212,7 @@ pub fn wait_pid(target_pid: u64) -> u64 {
                 return u64::MAX; // PID unknown
             }
         }
-        // Release lock, yield, then re-check.
-        crate::process::yield_now();
+        block_on(BlockReason::Exit(target_pid));
     }
 }
 
@@ -964,7 +1220,7 @@ pub fn wait_pid(target_pid: u64) -> u64 {
 pub fn sbrk(delta: i64) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
-    let cur = s.current;
+    let cur = s.lead();
     let old = s.procs[cur].heap_break;
     if delta == 0 {
         return Some(old);

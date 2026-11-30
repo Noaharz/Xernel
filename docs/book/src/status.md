@@ -39,7 +39,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 46 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 53 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -137,6 +137,14 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   Aufspaltung des kombinierten Service-Hosts (FS+Net) in eigene Server-Crates
   (Ticket #5).
 
+- **Threads (seit 0.36):** mehrere Threads pro Prozess (gemeinsamer
+  Adressraum, Caps, Heap; eigener Kernel-Stack, eigene Register, eigener
+  Thread-Zeiger), das futex-Primitiv `WAIT_ON`/`WAKE` mit Zeitlimit in ns.
+  Darauf in xlibc: `pthread_create/join/detach`, Mutex (auch rekursiv),
+  Condition Variables mit `timedwait`, `pthread_once`, Keys, `nanosleep`/
+  `sleep`/`usleep`; `errno` pro Thread; Heap, Datei-Sitzung und Slot-Vergabe
+  sind threadsicher. Ein hängender Boot-Test bricht nach 300 s mit `FAILED`
+  ab (`XERNEL_TEST_TIMEOUT`).
 - **Programme unter dem vollen System testen (seit 0.35):**
   `cargo xtask run --test --app prog.elf` (mehrfach möglich) legt fremde
   Programme als `appN.elf` auf die ISO; init startet sie mit
@@ -222,6 +230,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.33.0 VFS | **Dateien + erster Server als eigenes Image:** `servers/vfs` (Ramdisk, Verzeichnisse, per-Client-fd-Tabelle) als Boot-Image 2; badged Endpoints (`CAP_MINT` 38, `RECV_BADGED` 39), `CAP_MOVE` (40), `CAP_DELETE` (41); Heap nach `xstd::heap` (eine Implementierung für Rust und C); xlibc-Dateien mit glibc-Layout für `stat`/`dirent` und glibc-Werten für `O_*`/errno |
 | 0.34.0 Namensdienst | **Programme finden sich selbst:** `servers/names` (Image per Name), `CALL`/`RECV_MSG`/`REPLY` mit Reply-Cap und Kurz-Nachrichten (42–44), `UNTYPED_SPLIT` (45) + Untyped wird verschoben statt kopiert (Budget-Verdopplung behoben), `IMAGE_FIND` (46), `FAULT_SET(SELF)`; VFS meldet sich als \"vfs\" an, Sitzungen per Call; C-API `<xernel/*.h>`; Kernel-Stacks toter Prozesse werden zurückgegeben |
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
+| 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 
 ## XOS — das erste OS auf Xernel
 

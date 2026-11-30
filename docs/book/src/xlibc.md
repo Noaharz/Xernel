@@ -8,7 +8,7 @@ steht auf Xernels **eigenen** Syscalls — keine Linux-Emulation, kein glibc-Erb
 C-Programm -> xlibc (C-ABI, errno) -> xstd (native Rust-API) -> xabi (Syscall-Nummern, `syscall`) -> Kernel
 ```
 
-Stand 0.35.0: ein Fundament, keine vollständige libc. Verifiziert durch
+Stand 0.36.0: ein Fundament, keine vollständige libc. Verifiziert durch
 `userland/libctest` (52 Prüfungen, läuft bei jedem `cargo xtask run --test`).
 
 ## Was es gibt
@@ -19,9 +19,10 @@ Stand 0.35.0: ein Fundament, keine vollständige libc. Verifiziert durch
 | `ctype.h` | `is{alpha,digit,alnum,xdigit,upper,lower,space,punct,graph,print,cntrl}`, `to{upper,lower}` („C"-Locale) |
 | `stdlib.h` | `malloc`, `calloc`, `realloc`, `free`, `exit`, `_Exit`, `abort`, `atexit`, `getenv`, `atoi`, `atol`, `strto{l,ll,ul,ull}`, `abs`, `labs`, `llabs`, `qsort`, `bsearch` |
 | `stdio.h` | `stdin`/`stdout`/`stderr`; `printf`, `fprintf`, `snprintf`, `sprintf` + `v`-Varianten; `fopen`, `fclose`, `fread`, `fwrite`, `fseek`, `ftell`, `rewind`, `feof`, `ferror`, `clearerr`, `fileno`, `remove`; `fputc`, `putc`, `putchar`, `fputs`, `puts`, `fflush`, `fgetc`, `getc`, `getchar`, `fgets`, `perror` |
-| `unistd.h` | `read`, `write`, `pread`, `pwrite`, `lseek`, `close`, `ftruncate`, `fsync`, `unlink`, `rmdir`, `access`, `getcwd`, `_exit`, `getpid`, `sbrk`, `isatty`, `sysconf` (`_SC_PAGESIZE`, `_SC_NPROCESSORS_CONF`/`_ONLN`, `_SC_PHYS_PAGES`/`_SC_AVPHYS_PAGES`), `environ` |
+| `unistd.h` | `sleep`, `usleep`, `read`, `write`, `pread`, `pwrite`, `lseek`, `close`, `ftruncate`, `fsync`, `unlink`, `rmdir`, `access`, `getcwd`, `_exit`, `getpid`, `sbrk`, `isatty`, `sysconf` (`_SC_PAGESIZE`, `_SC_NPROCESSORS_CONF`/`_ONLN`, `_SC_PHYS_PAGES`/`_SC_AVPHYS_PAGES`), `environ` |
 | `sched.h` | `sched_yield` |
-| `time.h` | `clock_gettime`, `clock_getres` für `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`; `CLOCK_REALTIME` → `EINVAL` (keine Wanduhr) |
+| `pthread.h` | `pthread_create/join/detach/self/equal/exit`, Attribute (detach, Stackgröße), Mutex (normal/rekursiv/errorcheck, `trylock`), Condition Variables (`wait`, `timedwait` auf `CLOCK_MONOTONIC`, `signal`, `broadcast`), `pthread_once`, Keys (`getspecific`/`setspecific`, Destruktoren) |
+| `time.h` | `nanosleep`, `clock_gettime`, `clock_getres` für `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`; `CLOCK_REALTIME` → `EINVAL` (keine Wanduhr) |
 | `sys/utsname.h` | `uname` (`sysname` "Xernel", `release` = Phase, `version` = CPU-Name, `machine`) |
 | `fcntl.h` | `open` (`O_RDONLY/WRONLY/RDWR/CREAT/EXCL/TRUNC/APPEND/DIRECTORY`, glibc-Werte), `creat` |
 | `sys/stat.h` | `stat`, `lstat`, `fstat`, `mkdir`, `S_IS*`; `struct stat` im x86_64-glibc-Layout (Zeiten und uid/gid = 0) |
@@ -59,7 +60,12 @@ Eine nicht unterstützte Konvertierung wird wörtlich ausgegeben.
 - **malloc:** First-Fit, verschmilzt freie Nachbarn, 16-Byte-Ausrichtung, gibt
   nie Speicher ans System zurück. `free` auf etwas, das keine lebende
   Allokation ist, bricht mit Meldung ab (Heuristik).
-- **Ein Thread pro Prozess** — Heap und `errno` sind ohne Lock.
+- **Threads:** bis 16 lebende Threads pro Prozess. `errno` ist pro Thread
+  (Thread-Control-Block an der FS-Basis, angelegt beim ersten
+  `pthread_create`). Heap, Datei-Sitzung und Slot-Vergabe sind gesperrt;
+  `printf` aus mehreren Threads kann sich in 128-Byte-Stücken mischen.
+  `pthread_exit` im Hauptthread beendet den Prozess; die Stacks
+  abgekoppelter Threads werden nicht wiederverwendet.
 
 ## Native Xernel-API für C
 
@@ -111,7 +117,7 @@ per `SPAWN`/`SPAWN_ENV` mit diesem Index.
 
 ## Was fehlt (ehrlich)
 
-Gleitkomma, `scanf`, `rename`, `dup`, Arbeitsverzeichnis, Pipes, Wanduhr und `nanosleep`, `signal.h`,
+Gleitkomma, `scanf`, `rename`, `dup`, Arbeitsverzeichnis, Pipes, Wanduhr, `signal.h`,
 `setjmp`/`longjmp`, `math.h`, Locale/`wchar`, Threads. Die nächsten Hebel sind
-Threads (dann auch Locks in malloc/stdio), XernelFS hinter dem VFS (persistente
-Dateien) und ein argv-Transport in `SPAWN`.
+XernelFS hinter dem VFS (persistente Dateien), ein argv-Transport in `SPAWN`
+und eine Wanduhr (RTC).

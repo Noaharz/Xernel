@@ -75,6 +75,10 @@ fn connect() -> Option<Session> {
     Some(Session { req: SLOT_SESSION, frame })
 }
 
+/// Serializes everything that touches the shared frame or the fd table: one
+/// session per process, used by any number of threads.
+static FS_LOCK: xstd::sync::RawMutex = xstd::sync::RawMutex::new();
+
 fn session() -> Result<Session, c_int> {
     // SAFETY: single-threaded process.
     let st = unsafe { &mut *STATE.get() };
@@ -94,6 +98,24 @@ fn session() -> Result<Session, c_int> {
 
 /// One round trip. `path` and `data` are copied into the shared frame; the
 /// reply's data (if any) is read back by the caller from [`data_area`].
+/// Holds [`FS_LOCK`] for the whole POSIX call: request AND reading the reply
+/// back out of the shared frame must not interleave with another thread.
+struct FsGuard;
+
+impl FsGuard {
+    fn new() -> Self {
+        FS_LOCK.lock();
+        Self
+    }
+}
+
+impl Drop for FsGuard {
+    fn drop(&mut self) {
+        FS_LOCK.unlock();
+    }
+}
+
+/// One round trip. Callers hold an [`FsGuard`].
 fn call(op: u64, mut req: Request, path: &[u8], data: &[u8]) -> Result<u64, c_int> {
     let s = session()?;
     if path.len() > vfs::PATH_MAX {
@@ -172,6 +194,7 @@ pub(crate) fn is_file(fd: c_int) -> bool {
 /// Xernel has no users yet, authority comes from holding the session caps.
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, fl: c_int, _mode: ...) -> c_int {
+    let _guard = FsGuard::new();
     // SAFETY: forwarded C contract.
     let r = unsafe { path_of(path) }.and_then(|p| {
         // SAFETY: single-threaded.
@@ -194,6 +217,7 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: u32) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
+    let _guard = FsGuard::new();
     if (0..FIRST_FILE_FD as c_int).contains(&fd) {
         return 0; // the console stays; closing it is a no-op
     }
@@ -245,6 +269,7 @@ fn file_size(d: Desc) -> Result<u64, c_int> {
 
 /// `read()` for a file descriptor (called from `unistd::read`).
 pub(crate) fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t {
+    let _guard = FsGuard::new();
     let r = desc(fd).and_then(|mut d| {
         let got = pread_desc(d, buf.cast(), n, d.off)?;
         d.off += got;
@@ -256,6 +281,7 @@ pub(crate) fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t {
 
 /// `write()` for a file descriptor (called from `unistd::write`).
 pub(crate) fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t {
+    let _guard = FsGuard::new();
     let r = desc(fd).and_then(|mut d| {
         let put = pwrite_desc(d, buf.cast(), n, d.off)?;
         // With O_APPEND the server wrote at the end; the offset follows it.
@@ -268,6 +294,7 @@ pub(crate) fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t {
 
 #[no_mangle]
 pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: size_t, off: i64) -> ssize_t {
+    let _guard = FsGuard::new();
     let r = desc(fd).and_then(|d| {
         let off = u64::try_from(off).map_err(|_| errno::EINVAL)?;
         pread_desc(d, buf.cast(), n, off)
@@ -277,6 +304,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: size_t, off: i64)
 
 #[no_mangle]
 pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: size_t, off: i64) -> ssize_t {
+    let _guard = FsGuard::new();
     let r = desc(fd).and_then(|d| {
         let off = u64::try_from(off).map_err(|_| errno::EINVAL)?;
         pwrite_desc(d, buf.cast(), n, off)
@@ -290,6 +318,7 @@ pub const SEEK_END: c_int = 2;
 
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, off: i64, whence: c_int) -> i64 {
+    let _guard = FsGuard::new();
     if (0..FIRST_FILE_FD as c_int).contains(&fd) {
         errno::set(errno::ESPIPE);
         return -1;
@@ -311,6 +340,7 @@ pub extern "C" fn lseek(fd: c_int, off: i64, whence: c_int) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
+    let _guard = FsGuard::new();
     let r = desc(fd).and_then(|d| {
         let len = u64::try_from(len).map_err(|_| errno::EINVAL)?;
         call(vfs::OP_TRUNCATE, Request { fd: d.sfd, len, ..Request::default() }, &[], &[])
@@ -377,6 +407,7 @@ unsafe fn fill_from(out: *mut stat, s: Stat) -> Result<u64, c_int> {
 
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const c_char, out: *mut stat) -> c_int {
+    let _guard = FsGuard::new();
     // SAFETY: forwarded C contract.
     let r = unsafe { path_of(path) }.and_then(|p| {
         call(vfs::OP_STAT, Request::default(), p, &[])?;
@@ -388,6 +419,7 @@ pub unsafe extern "C" fn stat(path: *const c_char, out: *mut stat) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut stat) -> c_int {
+    let _guard = FsGuard::new();
     if (0..FIRST_FILE_FD as c_int).contains(&fd) {
         // SAFETY: forwarded C contract.
         return ret(unsafe { fill(out, 0, S_IFCHR | 0o620, 1, 0) });
@@ -410,6 +442,7 @@ pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut stat) -> c_int {
 /// Existence check only: there are no permission bits to test yet.
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, _mode: c_int) -> c_int {
+    let _guard = FsGuard::new();
     // SAFETY: forwarded C contract.
     let r = unsafe { path_of(path) }.and_then(|p| call(vfs::OP_STAT, Request::default(), p, &[]).map(|_| 0));
     ret(r)
@@ -417,6 +450,7 @@ pub unsafe extern "C" fn access(path: *const c_char, _mode: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: u32) -> c_int {
+    let _guard = FsGuard::new();
     // SAFETY: forwarded C contract.
     let r = unsafe { path_of(path) }.and_then(|p| call(vfs::OP_MKDIR, Request::default(), p, &[]));
     ret(r)
@@ -424,6 +458,7 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    let _guard = FsGuard::new();
     // SAFETY: forwarded C contract.
     let r = unsafe { path_of(path) }.and_then(|p| call(vfs::OP_UNLINK, Request::default(), p, &[]));
     ret(r)
@@ -431,6 +466,7 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let _guard = FsGuard::new();
     // SAFETY: forwarded C contract.
     let r = unsafe { path_of(path) }
         .and_then(|p| call(vfs::OP_UNLINK, Request { flags: vfs::UNLINK_DIR, ..Request::default() }, p, &[]));
@@ -513,6 +549,7 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut DIR {
 
 #[no_mangle]
 pub unsafe extern "C" fn readdir(dir: *mut DIR) -> *mut dirent {
+    let _guard = FsGuard::new();
     if dir.is_null() {
         errno::set(errno::EBADF);
         return core::ptr::null_mut();

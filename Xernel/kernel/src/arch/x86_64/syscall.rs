@@ -131,6 +131,29 @@ pub unsafe fn enter_user(entry: u64, user_stack_top: u64) -> ! {
     }
 }
 
+/// Like [`enter_user`], with `arg` in `rdi` — the first argument of a thread's
+/// entry function (System V ABI).
+///
+/// # Safety
+/// Same contract as [`enter_user`].
+pub unsafe fn enter_user_arg(entry: u64, user_stack_top: u64, arg: u64) -> ! {
+    // Same GS discipline as `enter_user` (see there).
+    GsBase::write(VirtAddr::new(0));
+    KernelGsBase::write(VirtAddr::new(core::ptr::addr_of!(PERCPU) as u64));
+    // SAFETY: drop to ring 3 at a user-mapped entry with a user stack.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {stack}",
+            "sysretq",
+            stack = in(reg) user_stack_top,
+            in("rcx") entry,
+            in("r11") 0x202u64,
+            in("rdi") arg,
+            options(noreturn),
+        )
+    }
+}
+
 /// Force the GS-base pair into the canonical **"inside the kernel"** state:
 /// `GS.base = &PERCPU`, `KERNEL_GS_BASE = 0` — exactly what the entry stub's
 /// closing `swapgs` expects to undo.

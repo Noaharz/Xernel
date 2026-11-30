@@ -149,3 +149,11 @@ pub fn unmap_user(_virt: u64) -> bool {
 pub unsafe fn enter_user(_entry: u64, _user_stack_top: u64) -> ! {
     unimplemented!("riscv64 user mode")
 }
+
+pub unsafe fn enter_user_arg(_entry: u64, _stack: u64, _arg: u64) -> ! {
+    unimplemented!("{} user mode", "this architecture")
+}
+
+pub fn set_tls(_base: u64) {}
+
+pub fn idle_once() {}

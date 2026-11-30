@@ -32,6 +32,8 @@ pub mod errno;
 #[allow(non_camel_case_types)] // C names: stat, dirent, DIR
 pub mod fs;
 pub mod malloc;
+#[allow(non_camel_case_types)] // C names: pthread_t, pthread_mutex_t, …
+pub mod pthread;
 pub mod stdio;
 pub mod stdlib;
 pub mod string;

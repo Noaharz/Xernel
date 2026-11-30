@@ -370,6 +370,12 @@ fn build_iso(
     Ok(iso_out)
 }
 
+/// Upper bound for one `--test` run; override with `XERNEL_TEST_TIMEOUT`
+/// (seconds).
+fn test_timeout_secs() -> u64 {
+    std::env::var("XERNEL_TEST_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(300)
+}
+
 /// Exit status QEMU reports when the kernel writes `ExitCode::Success` (0x10)
 /// to the isa-debug-exit port: `(0x10 << 1) | 1`.
 const QEMU_TEST_SUCCESS: i32 = 33;
@@ -434,7 +440,25 @@ fn run_qemu(
     if gdb {
         cmd.args(["-s", "-S"]);
     }
-    let status = cmd.status().context("invoke qemu")?;
+    let status = if test {
+        // A hung guest must fail the test, not hang it: bounded wait.
+        let mut child = cmd.spawn().context("invoke qemu")?;
+        let limit = std::time::Duration::from_secs(test_timeout_secs());
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(st) = child.try_wait().context("wait for qemu")? {
+                break st;
+            }
+            if start.elapsed() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("boot-test FAILED (timeout after {} s — guest hung)", limit.as_secs());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    } else {
+        cmd.status().context("invoke qemu")?
+    };
     if test {
         return match status.code() {
             Some(QEMU_TEST_SUCCESS) => {

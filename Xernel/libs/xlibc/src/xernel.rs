@@ -30,19 +30,28 @@ fn fail<T>(e: c_int, v: T) -> T {
     v
 }
 
+static SLOT_LOCK: xstd::sync::RawMutex = xstd::sync::RawMutex::new();
+
 /// Reserve a free slot (`XERNEL_NO_CAP` + `EMFILE` when none is left).
 #[no_mangle]
 pub extern "C" fn xernel_slot_alloc() -> xernel_slot_t {
-    // SAFETY: single-threaded process.
+    SLOT_LOCK.lock();
+    // SAFETY: under SLOT_LOCK.
     let used = unsafe { &mut *USED.get() };
+    let mut found = NO_CAP;
     for s in SLOT_FIRST..=SLOT_LAST {
         let bit = 1u64 << (s - SLOT_FIRST);
         if *used & bit == 0 && !ipc::cap_present(s) {
             *used |= bit;
-            return s;
+            found = s;
+            break;
         }
     }
-    fail(errno::EMFILE, NO_CAP)
+    SLOT_LOCK.unlock();
+    if found == NO_CAP {
+        return fail(errno::EMFILE, NO_CAP);
+    }
+    found
 }
 
 /// Drop whatever cap is in `slot` and return the slot to the pool.
@@ -50,8 +59,10 @@ pub extern "C" fn xernel_slot_alloc() -> xernel_slot_t {
 pub extern "C" fn xernel_slot_free(slot: xernel_slot_t) {
     let _ = ipc::cap_delete(slot);
     if (SLOT_FIRST..=SLOT_LAST).contains(&slot) {
-        // SAFETY: single-threaded process.
+        SLOT_LOCK.lock();
+        // SAFETY: under SLOT_LOCK.
         unsafe { *USED.get() &= !(1u64 << (slot - SLOT_FIRST)) };
+        SLOT_LOCK.unlock();
     }
 }
 

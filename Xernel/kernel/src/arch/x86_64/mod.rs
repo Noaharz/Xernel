@@ -343,6 +343,30 @@ pub unsafe fn enter_user(entry: u64, user_stack_top: u64) -> ! {
     unsafe { syscall::enter_user(entry, user_stack_top) }
 }
 
+/// Enter user mode with `arg` in the first argument register.
+///
+/// # Safety
+/// See [`syscall::enter_user`].
+pub unsafe fn enter_user_arg(entry: u64, user_stack_top: u64, arg: u64) -> ! {
+    unsafe { syscall::enter_user_arg(entry, user_stack_top, arg) }
+}
+
+/// Set the thread pointer (FS base) user code sees. A non-canonical value is
+/// ignored (it would fault on write); callers validate user input first.
+pub fn set_tls(base: u64) {
+    if let Ok(va) = x86_64::VirtAddr::try_new(base) {
+        x86_64::registers::model_specific::FsBase::write(va);
+    }
+}
+
+/// Let time pass once: enable interrupts, halt until the next one (the timer
+/// tick at the latest), disable again. Used when only timed waiters remain.
+pub fn idle_once() {
+    // SAFETY: `sti; hlt; cli` only waits for an interrupt; the handlers are set
+    // up and the kernel tolerates a tick here (ring-0 path: tick + EOI).
+    unsafe { core::arch::asm!("sti; hlt; cli", options(nomem, nostack)) };
+}
+
 /// Switch CPU context: save current to `*save_rsp`, resume `next_rsp`.
 ///
 /// # Safety

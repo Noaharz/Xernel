@@ -184,7 +184,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 46).
+     Nimm die nächste freie Nummer (heute zuletzt 53).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -341,6 +341,16 @@ nicht pushen, melden.
   Prozesse gleichzeitig startet, prüft den Heap (in 0.34 einmal übergelaufen).
 - **Ein gestarteter Server muss im Test wieder enden** (KILL + WAIT_PID im
   Root), sonst hängt der Boot-Test statt rot zu werden.
+- **Threads teilen den Zustand des Führers (seit 0.36).** Caps, Heap,
+  Umgebung, Log und Fehlerkanal liegen am Gruppenführer (`tgid`); im Kernel
+  immer `s.procs[s.lead()]` statt `s.procs[s.current]` für diese Felder.
+- **Nie im Kernel im Kreis warten.** Syscalls laufen mit gesperrten
+  Interrupts; eine Yield-Schleife im Kernel hält den Timer an und damit die Uhr
+  und jedes Zeitlimit (so geschehen mit `WAIT_PID` bis 0.36). Warten heißt:
+  `block_on` mit eigenem `BlockReason` und ein passendes Wecken.
+- **Hängende Tests:** `--test` bricht nach 300 s ab (`XERNEL_TEST_TIMEOUT=<s>`)
+  und meldet `FAILED (timeout …)`. Zum Eingrenzen Prüfungen kurz einzeln
+  ausgeben lassen.
 - **Arbeitsverzeichnis driftet** nach `git`-Befehlen zur Repo-Wurzel → Cargo
   findet `Cargo.toml` nicht. Immer mit `cd <repo>/Xernel &&` absichern.
 - **Versionsnummern divergieren:** GitHub-Release-Versionen ≠ interne Phasen-

@@ -30,6 +30,7 @@ errnos! {
     ENOENT = "No such file or directory",
     EIO = "I/O error",
     EBADF = "Bad file descriptor",
+    EAGAIN = "Resource temporarily unavailable",
     ENOMEM = "Out of memory",
     EACCES = "Permission denied",
     EFAULT = "Bad address",
@@ -46,18 +47,30 @@ errnos! {
     ENAMETOOLONG = "File name too long",
     ENOSYS = "Function not implemented",
     ENOTEMPTY = "Directory not empty",
+    EDEADLK = "Resource deadlock avoided",
+    ETIMEDOUT = "Connection timed out",
 }
 
 static ERRNO: Global<c_int> = Global::new(0);
 
-/// The C `errno` lvalue: `include/errno.h` defines `errno` as
-/// `(*__errno_location())`.
-#[no_mangle]
-pub extern "C" fn __errno_location() -> *mut c_int {
+/// The process-wide errno used until the first thread exists.
+pub(crate) fn global_errno() -> *mut c_int {
     ERRNO.get()
 }
 
+/// The C `errno` lvalue: `include/errno.h` defines `errno` as
+/// `(*__errno_location())`. Per thread once threads exist (it lives in the
+/// thread control block), one global before that.
+#[no_mangle]
+pub extern "C" fn __errno_location() -> *mut c_int {
+    match crate::pthread::tcb() {
+        // SAFETY: the TCB of the calling thread lives as long as the thread.
+        Some(t) => unsafe { &raw mut (*t).errno },
+        None => ERRNO.get(),
+    }
+}
+
 pub(crate) fn set(e: c_int) {
-    // SAFETY: single-threaded process; the cell is always valid.
-    unsafe { *ERRNO.get() = e };
+    // SAFETY: the location is valid for the calling thread.
+    unsafe { *__errno_location() = e };
 }
