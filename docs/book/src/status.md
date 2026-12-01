@@ -39,7 +39,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 53 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 57 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -145,6 +145,12 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   `sleep`/`usleep`; `errno` pro Thread; Heap, Datei-Sitzung und Slot-Vergabe
   sind threadsicher. Ein hängender Boot-Test bricht nach 300 s mit `FAILED`
   ab (`XERNEL_TEST_TIMEOUT`).
+- **Warten mit Zeitlimit und poll (seit 0.37):** `RECV_TIMEOUT` empfängt
+  mit Zeitlimit, `WAIT_TIMEOUT` wartet so auf eine Notification,
+  `NOTIFICATION_NEW` legt eigene Notifications an, `EP_BIND` bindet
+  Endpunkte daran (ein Bit pro Endpunkt) — ein Warten deckt viele Quellen ab.
+  In C: `xernel_recv_timeout`, `xernel_notify_wait`, `xernel_bind`. Dazu
+  `printf` mit `%f %e %g` (korrekt gerundet).
 - **Programme unter dem vollen System testen (seit 0.35):**
   `cargo xtask run --test --app prog.elf` (mehrfach möglich) legt fremde
   Programme als `appN.elf` auf die ISO; init startet sie mit
@@ -231,6 +237,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.34.0 Namensdienst | **Programme finden sich selbst:** `servers/names` (Image per Name), `CALL`/`RECV_MSG`/`REPLY` mit Reply-Cap und Kurz-Nachrichten (42–44), `UNTYPED_SPLIT` (45) + Untyped wird verschoben statt kopiert (Budget-Verdopplung behoben), `IMAGE_FIND` (46), `FAULT_SET(SELF)`; VFS meldet sich als \"vfs\" an, Sitzungen per Call; C-API `<xernel/*.h>`; Kernel-Stacks toter Prozesse werden zurückgegeben |
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
+| 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
 
 ## XOS — das erste OS auf Xernel
 

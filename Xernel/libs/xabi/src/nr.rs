@@ -59,6 +59,10 @@ pub const SET_TLS: u64 = 50;
 pub const WAIT_ON: u64 = 51;
 pub const WAKE: u64 = 52;
 pub const GETTID: u64 = 53;
+pub const NOTIFICATION_NEW: u64 = 54;
+pub const WAIT_TIMEOUT: u64 = 55;
+pub const RECV_TIMEOUT: u64 = 56;
+pub const EP_BIND: u64 = 57;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and

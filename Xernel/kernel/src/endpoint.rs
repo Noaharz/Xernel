@@ -44,14 +44,21 @@ impl Message {
     }
 }
 
-type Queue = VecDeque<Message>;
+/// One endpoint: its message queue and an optional binding to a
+/// notification (`EP_BIND`): `(notification id, bits)` signalled on every
+/// message that arrives.
+#[derive(Default)]
+struct Queue {
+    q: VecDeque<Message>,
+    bound: Option<(usize, u64)>,
+}
 
 static ENDPOINTS: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
 
 fn with<R>(f: impl FnOnce(&mut Vec<Queue>) -> R) -> R {
     let mut t = ENDPOINTS.lock();
     while t.len() < NUM_SEEDED {
-        t.push(VecDeque::new());
+        t.push(Queue::default());
     }
     f(&mut t)
 }
@@ -62,7 +69,7 @@ pub fn create() -> Option<usize> {
         if t.len() >= MAX_ENDPOINTS {
             return None;
         }
-        t.push(VecDeque::new());
+        t.push(Queue::default());
         Some(t.len() - 1)
     })
 }
@@ -72,18 +79,49 @@ pub fn send(id: usize, word: u64, cap: Option<CapEntry>, badge: u64) -> bool {
     enqueue(id, Message::word(word, cap, badge))
 }
 
-/// Enqueue any message. Returns false if `id` is invalid.
+/// Enqueue any message. Returns false if `id` is invalid. The caller then
+/// calls [`arrived`] (outside any scheduler lock) to wake the receivers.
 pub fn enqueue(id: usize, m: Message) -> bool {
     with(|t| match t.get_mut(id) {
-        Some(q) => {
-            q.push_back(m);
+        Some(e) => {
+            e.q.push_back(m);
             true
         }
         None => false,
     })
 }
 
+/// A message was enqueued on `id`: wake whoever blocks in `RECV` there, and
+/// signal the bound notification, if any (which wakes its `WAIT`ers).
+pub fn arrived(id: usize) {
+    crate::process::wake(crate::process::BlockReason::Endpoint(id));
+    if let Some((n, bits)) = with(|t| t.get(id).and_then(|e| e.bound)) {
+        if crate::notification::signal(n, bits) {
+            crate::process::wake(crate::process::BlockReason::Notification(n));
+        }
+    }
+}
+
+/// Bind endpoint `id` to notification `n` with `bits` (`None` unbinds). If
+/// messages are already queued the bits are signalled at once, so nothing
+/// that arrived before the bind is missed. False if `id` is invalid.
+pub fn bind(id: usize, to: Option<(usize, u64)>) -> bool {
+    let pending = with(|t| {
+        let e = t.get_mut(id)?;
+        e.bound = to;
+        Some(!e.q.is_empty())
+    });
+    match pending {
+        None => false,
+        Some(true) => {
+            arrived(id);
+            true
+        }
+        Some(false) => true,
+    }
+}
+
 /// Try to dequeue one message from endpoint `id`.
 pub fn try_recv(id: usize) -> Option<Message> {
-    with(|t| t.get_mut(id)?.pop_front())
+    with(|t| t.get_mut(id)?.q.pop_front())
 }

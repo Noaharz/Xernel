@@ -146,6 +146,24 @@ pub unsafe extern "C" fn xernel_call(ep: xernel_slot_t, m: *mut Msg, cap: xernel
 /// `reply` — answer with `xernel_reply`.
 #[no_mangle]
 pub unsafe extern "C" fn xernel_recv(ep: xernel_slot_t, m: *mut Msg, cap: *mut xernel_slot_t, reply: *mut xernel_slot_t) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { xernel_recv_timeout(ep, m, cap, reply, XERNEL_FOREVER) }
+}
+
+/// `timeout_ns` value for "no time limit".
+pub const XERNEL_FOREVER: u64 = u64::MAX;
+
+/// Like `xernel_recv`, but give up after `timeout_ns` nanoseconds
+/// (`XERNEL_FOREVER` = never, 0 = just look): then -1 with `ETIMEDOUT`,
+/// and `*cap`/`*reply` are `XERNEL_NO_CAP`.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_recv_timeout(
+    ep: xernel_slot_t,
+    m: *mut Msg,
+    cap: *mut xernel_slot_t,
+    reply: *mut xernel_slot_t,
+    timeout_ns: u64,
+) -> c_int {
     if m.is_null() {
         return fail(errno::EFAULT, -1);
     }
@@ -162,14 +180,74 @@ pub unsafe extern "C" fn xernel_recv(ep: xernel_slot_t, m: *mut Msg, cap: *mut x
             return fail(e, -1);
         }
     };
+    let t = if timeout_ns == XERNEL_FOREVER { None } else { Some(timeout_ns) };
     // SAFETY: C contract — `m` is a valid message.
-    let r = ipc::recv_msg(ep, unsafe { &mut *m }, cs, rs);
+    let r = ipc::recv_timeout(ep, unsafe { &mut *m }, cs, rs, t);
     // SAFETY: forwarded.
     unsafe {
         settle(cap, cs);
         settle(reply, rs);
     }
-    kernel(r)
+    match r {
+        Ok(true) => 0,
+        Ok(false) => fail(errno::ETIMEDOUT, -1),
+        Err(_) => fail(errno::EPERM, -1),
+    }
+}
+
+/// Create a notification: a word of readiness bits (needs Untyped budget).
+#[no_mangle]
+pub unsafe extern "C" fn xernel_notification_new(out: *mut xernel_slot_t) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return -1;
+    }
+    if xstd::notify::create(s).is_err() {
+        xernel_slot_free(s);
+        return fail(errno::EPERM, -1);
+    }
+    // SAFETY: checked non-null.
+    unsafe { *out = s };
+    0
+}
+
+/// OR `bits` into notification `n`; wakes its waiter.
+#[no_mangle]
+pub extern "C" fn xernel_notify_signal(n: xernel_slot_t, bits: u64) -> c_int {
+    kernel(xstd::notify::signal(n, bits))
+}
+
+/// Wait until notification `n` has bits, at most `timeout_ns`
+/// (`XERNEL_FOREVER` = never give up). Takes all bits into `*bits`; on
+/// timeout -1 with `ETIMEDOUT`.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_notify_wait(n: xernel_slot_t, timeout_ns: u64, bits: *mut u64) -> c_int {
+    let t = if timeout_ns == XERNEL_FOREVER { None } else { Some(timeout_ns) };
+    match xstd::notify::wait_timeout(n, t) {
+        Ok(0) => fail(errno::ETIMEDOUT, -1),
+        Ok(b) => {
+            if !bits.is_null() {
+                // SAFETY: C contract — non-null `bits` is writable.
+                unsafe { *bits = b };
+            }
+            0
+        }
+        Err(_) => fail(errno::EPERM, -1),
+    }
+}
+
+/// Bind endpoint `ep` to notification `n`: every message arriving at `ep`
+/// signals `bits` on `n` (`n = XERNEL_NO_CAP` unbinds). One `xernel_wait`
+/// then covers many endpoints — the `poll` of Xernel.
+#[no_mangle]
+pub extern "C" fn xernel_bind(ep: xernel_slot_t, n: xernel_slot_t, bits: u64) -> c_int {
+    if n != NO_CAP && bits == 0 {
+        return fail(errno::EINVAL, -1);
+    }
+    kernel(ipc::bind(ep, n, bits))
 }
 
 /// Answer a call; the reply cap is consumed (its slot is freed).

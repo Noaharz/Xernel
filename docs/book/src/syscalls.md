@@ -74,8 +74,12 @@ diese Schnittstelle — der Kernel wird **nie** von Hand verändert.
 | 51 | `WAIT_ON` | addr, expected, timeout_ns | 0 / 1 / 2 / `u64::MAX` | Das futex-Primitiv: steht an `addr` (u32, 4-ausgerichtet) noch `expected`, schläft der Thread bis `WAKE(addr)` (0) oder bis `timeout_ns` vergangen sind (1; `u64::MAX` = ohne Grenze). 2 = der Wert war schon ein anderer. Prüfen und Einschlafen sind atomar. |
 | 52 | `WAKE` | addr, n | geweckt | Weckt bis zu `n` Threads, die im selben Adressraum auf `addr` warten. |
 | 53 | `GETTID` | — | tid | Id des aufrufenden Threads (`GETPID` liefert in jedem Thread die Prozess-Id). |
+| 54 | `NOTIFICATION_NEW` | dst_slot | 0 / `u64::MAX` | Legt eine Notification an (keine Bits gesetzt) und legt eine `Notification`-Cap in `dst_slot`. **Gated:** kostet 64 Bytes des eigenen `Untyped`. Höchstens 256 Notifications. |
+| 55 | `WAIT_TIMEOUT` | notif_slot, timeout_ns | Bits / 0 / `u64::MAX` | Wie `WAIT`, aber höchstens `timeout_ns` lang (`u64::MAX` = ohne Grenze, 0 = nur nachsehen). 0 = Zeit abgelaufen; `u64::MAX` = keine Notification-Cap. |
+| 56 | `RECV_TIMEOUT` | ep_slot, msg_ptr, dst_slot, reply_slot, timeout_ns | 0 / 1 / `u64::MAX` | `RECV_MSG` mit Zeitlimit: 0 = Nachricht empfangen, 1 = keine kam in `timeout_ns` (`u64::MAX` = ohne Grenze, 0 = nur nachsehen). Bei 1 wird nichts aus der Warteschlange genommen. |
+| 57 | `EP_BIND` | ep_slot, notif_slot, bits | 0 / `u64::MAX` | Bindet einen Endpunkt an eine Notification: jede dort ankommende Nachricht signalisiert zusätzlich `bits` (≠ 0). Ein `WAIT` deckt so viele Endpunkte ab (`poll`). Schon wartende Nachrichten signalisieren sofort. `notif_slot = u64::MAX` löst die Bindung; eine neue Bindung ersetzt die alte. Braucht beide Caps. |
 
-Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–38, 42–45) prüfen
+Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–38, 42–45, 54, 57) prüfen
 eine Capability des aufrufenden Prozesses und liefern `u64::MAX` ohne Wirkung,
 wenn sie fehlt — es gibt keine ambiente Hardware-Autorität. Mit `CAP_IDENTIFY` kann
 ein Prozess seine eigenen Capabilities aufzählen (nur die eigenen — keine

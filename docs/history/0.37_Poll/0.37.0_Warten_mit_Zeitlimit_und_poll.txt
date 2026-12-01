@@ -1,0 +1,159 @@
+================================================================================
+0.37.0 — WARTEN MIT ZEITLIMIT UND POLL UEBER VIELE QUELLEN
+================================================================================
+
+Zeitraum:      2026-12-01
+Ergebnis:      Ein Prozess kann auf eine Nachricht mit Zeitlimit warten
+               (RECV_TIMEOUT), auf eine Notification ebenso (WAIT_TIMEOUT),
+               eigene Notifications anlegen (NOTIFICATION_NEW) und Endpunkte an
+               eine Notification binden (EP_BIND). Damit deckt EIN Warten viele
+               Endpunkte ab und endet spaetestens nach einer Frist — das poll/
+               epoll von Xernel. Dazu kann printf in xlibc Gleitkomma
+               (%f %F %e %E %g %G, korrekt gerundet).
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Fast jeder Dienst mit mehr als einer Verbindung hat dieselbe Hauptschleife:
+"warte, bis irgendeine meiner Quellen etwas hat, aber hoechstens N ms". Bis
+0.36 ging das auf Xernel nur auf Umwegen: ein RECV blockierte fuer immer, und
+mehrere Endpunkte gleichzeitig zu beobachten brauchte einen Thread pro
+Endpunkt plus pthread_cond_timedwait.
+
+Die allgemeine Form sind zwei Bausteine, die beide schon halb da waren:
+  - eine Frist fuer jedes blockierende Warten (die Deadline-Maschinerie aus
+    0.36, bisher nur fuer das futex genutzt),
+  - die Notification (0.21) als Sammelpunkt: jeder Endpunkt setzt bei Ankunft
+    sein eigenes Bit, ein WAIT nimmt alle Bits auf einmal.
+Ein Byte-Strom (Socket) wird bewusst NICHT in den Kernel gebaut. Er ist ein
+Protokoll im User-Space ueber Namensdienst, Call/Reply oder geteilte Seiten;
+der Kernel liefert nur das Warten.
+
+Gleitkomma in printf: jede Messung, jede Statistik, jede Testausgabe will
+Zahlen mit Nachkommastellen ausgeben.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Fristen fuer jedes Warten (kernel/src/process.rs)
+   set_deadline(Some(t)) / deadline_passed() — dasselbe Feld `deadline`, das
+   pick_next() schon auswertet (abgelaufene Wartende werden lauffaehig) und
+   das block_on() per idle_once() verstreichen laesst, wenn sonst niemand
+   laufen kann. Muster in jedem zeitbegrenzten Syscall:
+       set_deadline(frist)
+       loop { if bedingung { set_deadline(None); return ok }
+              if deadline_passed() { set_deadline(None); return timeout }
+              block_on(grund) }
+   Ohne kalibrierte Uhr wird ein endliches Limit zu "nur nachsehen" statt zu
+   "ewig" — wer ein Limit verlangt, haengt nie.
+
+2. RECV_TIMEOUT (56) (kernel/src/syscall.rs)
+   RECV_MSG ist jetzt RECV_TIMEOUT mit timeout = u64::MAX; dieselben Regeln
+   (Ziel-Slots werden VOR dem Entnehmen geprueft, Reply-Cap fuer CALLs). Bei
+   Zeitablauf wird nichts entnommen. 0 = nur nachsehen.
+
+3. Notifications zur Laufzeit (kernel/src/notification.rs)
+   Die feste Tabelle mit 4 Eintraegen wurde dynamisch (wie die Endpunkte in
+   0.32): 4 vorbelegt, hoechstens 256, NOTIFICATION_NEW (54) kostet 64 Bytes
+   Untyped. WAIT_TIMEOUT (55) ist WAIT mit Frist (0 = abgelaufen).
+
+4. Bindung Endpunkt -> Notification (kernel/src/endpoint.rs)
+   Jeder Endpunkt hat optional `bound: (notification, bits)`. Neu ist
+   endpoint::arrived(id): weckt RECV-Wartende UND signalisiert die gebundene
+   Notification. SEND, CALL und die Fehlermeldungen des Kernels gehen alle
+   darueber. Beim Binden signalisieren schon wartende Nachrichten sofort —
+   sonst ginge verloren, was vor dem Binden kam. EP_BIND (57) braucht beide
+   Caps; notif_slot = u64::MAX loest die Bindung.
+   Typische Schleife:
+       bind(ep_i, n, 1 << i)  fuer jeden Endpunkt
+       loop { bits = wait_timeout(n, 100 ms)
+              fuer jedes gesetzte Bit: recv_timeout(ep_i, 0) bis leer }
+
+5. User-Space
+   xabi::nr 54-57; xstd::ipc::{recv_timeout, bind}, neues xstd::notify
+   {create, signal, wait_timeout}; xlibc <xernel/ipc.h>:
+   xernel_recv_timeout (-1 + ETIMEDOUT, XERNEL_FOREVER),
+   xernel_notification_new, xernel_notify_signal, xernel_notify_wait,
+   xernel_bind. (Der Name xernel_wait war schon fuer das Warten auf einen
+   Prozess vergeben, daher notify_*.)
+
+6. printf mit Gleitkomma (libs/xlibc/src/stdio.rs)
+   C-Code wird mit -mgeneral-regs-only uebersetzt (soft-float). clang
+   uebergibt ein double dann als Bitmuster in einem Allzweckregister — die
+   va_list liest es als u64, f64::from_bits macht die Zahl daraus. Die Ziffern
+   liefert core::fmt (korrekt gerundet); xlibc setzt C-Regeln darauf:
+   Exponent als e+05, %g mit Stilwahl nach ISO C und Nullen-Kuerzung, Flags
+   - + space # 0, Breite, inf/nan. Zwei Durchlaeufe (erst zaehlen, dann
+   schreiben), damit die Breite ohne grossen Puffer stimmt.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+   [libctest] Xernel 0.37.0 x86_64, 2 CPU(s), "QEMU Virtual CPU version 2.5+", Uhr-Aufloesung 17 ns
+   [libctest] Threads: Zaehler 10000, Summe 5050, nanosleep 43622 us, timedwait 46636 us
+   [libctest] poll: Zeitlimit 30667 us, Wecken nach 33440 us
+   [libctest] 144/144 Pruefungen bestanden
+   xtask: boot-test PASSED
+
+Neue Pruefungen (26): printf mit %f/%e/%g/Flags/inf/nan/float-Argument;
+recv_timeout auf leerem Endpunkt -> ETIMEDOUT nach >= 20 ms, nichts
+entnommen; recv_timeout(0); wait_timeout ohne Signal; Nachricht VOR dem
+Binden signalisiert sofort; ein Thread sendet nach 30 ms auf b, waehrend der
+Hauptthread mit 2 s Frist auf die Notification wartet -> wacht mit Bit 2
+nach ~33 ms auf (nicht erst nach 2 s); unbind; bind ohne Notification-Cap ->
+EPERM.
+
+Gegenprobe: endpoint::arrived signalisiert die gebundene Notification nicht
+mehr UND printf nimmt Praezision 5 statt 6 als Standard ->
+   [libctest] FEHLER: printf "%f|%.2f|%.0f|%.3f", ...
+   [libctest] FEHLER: wartende Nachricht vor bind -> Bit 1
+   [libctest] FEHLER: wait weckt bei Nachricht auf b (Bit 2)
+   [libctest] FEHLER: wait endet bei Ankunft, nicht beim Zeitlimit
+   [libctest] 137/144 Pruefungen bestanden
+   Error: boot-test FAILED
+Danach zurueckgesetzt, wieder gruen.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Ein Endpunkt hat hoechstens EINE Bindung; Bits sind ein u64 -> hoechstens
+  64 Quellen pro Notification (mehr: mehrere Notifications oder Bits teilen).
+- Die Bindung meldet "es kam etwas", nicht "wie viel" — der Empfaenger leert
+  mit recv_timeout(0), bis 1 (leer) kommt.
+- Kein Senden mit Zeitlimit: SEND blockiert nie (die Warteschlange ist
+  unbegrenzt — auch das ist eine Grenze: kein Gegendruck).
+- Kein Byte-Strom im Kernel (gewollt), noch kein fertiges Socket-Protokoll im
+  User-Space und kein Netz-Server (der TCP/IP-Stack liegt weiter in init).
+- Wer auf einen toten Server wartet, merkt es nur ueber das Zeitlimit oder
+  den Fehlerkanal; CALL selbst hat noch keine Frist.
+- printf: kein %a, kein long double (%Lf); kein strtod/scanf.
+- Notifications und Endpunkte werden nie freigegeben (keine Revocation).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/syscall.rs        NOTIFICATION_NEW/WAIT_TIMEOUT/RECV_TIMEOUT/
+                                    EP_BIND (54-57), RECV_MSG = RECV_TIMEOUT
+                                    ohne Frist, deadline_after(), 0.37.0
+Xernel/kernel/src/process.rs        set_deadline/deadline_passed; Fehler-
+                                    meldung ueber endpoint::arrived
+Xernel/kernel/src/endpoint.rs       Bindung pro Endpunkt, arrived(), bind()
+Xernel/kernel/src/notification.rs   dynamische Tabelle, create()
+Xernel/libs/xabi/src/nr.rs          Nummern 54-57
+Xernel/libs/xstd/src/lib.rs         ipc::recv_timeout/bind, mod notify
+Xernel/libs/xlibc/src/xernel.rs     xernel_recv_timeout, xernel_notify_*,
+                                    xernel_bind, xernel_notification_new
+Xernel/libs/xlibc/include/xernel/ipc.h   Deklarationen, XERNEL_FOREVER
+Xernel/libs/xlibc/src/stdio.rs      %f %F %e %E %g %G
+Xernel/userland/libctest/main.c     test_poll, Gleitkomma-Pruefungen
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md

@@ -265,6 +265,49 @@ pub mod ipc {
         // SAFETY: no pointers.
         check(unsafe { syscall3(nr::CAP_MINT, src, dst, badge) }).map(|_| ())
     }
+
+    /// Like [`recv_msg`], but give up after `timeout_ns` (`None` = never,
+    /// `Some(0)` = just look). `Ok(true)` = a message arrived, `Ok(false)` =
+    /// timed out (nothing was taken).
+    pub fn recv_timeout(ep: u64, msg: &mut Msg, dst_slot: u64, reply_slot: u64, timeout_ns: Option<u64>) -> Result<bool> {
+        let t = timeout_ns.unwrap_or(u64::MAX);
+        // SAFETY: `msg` is a live, writable Msg.
+        let r = unsafe { super::syscall6(nr::RECV_TIMEOUT, ep, core::ptr::from_mut(msg) as u64, dst_slot, reply_slot, t, 0) };
+        check(r).map(|r| r == 0)
+    }
+
+    /// From now on, every message arriving at `ep` also signals `bits` on the
+    /// notification in `notif` (`notif = NO_CAP` unbinds). With one bit per
+    /// endpoint, one [`notify::wait_timeout`] covers them all — `poll`.
+    pub fn bind(ep: u64, notif: u64, bits: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::EP_BIND, ep, notif, bits) }).map(|_| ())
+    }
+}
+
+/// Notifications: a word of readiness bits; signals accumulate, a wait takes
+/// them all.
+pub mod notify {
+    use super::{check, nr, syscall3, Result};
+
+    /// Create a notification (costs Untyped); its cap goes to `dst_slot`.
+    pub fn create(dst_slot: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::NOTIFICATION_NEW, dst_slot, 0, 0) }).map(|_| ())
+    }
+
+    /// OR `bits` into the notification in `slot`.
+    pub fn signal(slot: u64, bits: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::SIGNAL, slot, bits, 0) }).map(|_| ())
+    }
+
+    /// Wait for bits, at most `timeout_ns` (`None` = forever). Returns the
+    /// bits taken, 0 on timeout.
+    pub fn wait_timeout(slot: u64, timeout_ns: Option<u64>) -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::WAIT_TIMEOUT, slot, timeout_ns.unwrap_or(u64::MAX), 0) })
+    }
 }
 
 /// Memory shared between processes (`Frame` capabilities).

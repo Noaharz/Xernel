@@ -6,10 +6,12 @@
 //! a handful of writes, not one per character.
 //!
 //! Format support: flags `- + space # 0`, width and precision (also `*`),
-//! length modifiers `hh h l ll z j t`, conversions `d i u o x X c s p n %`.
-//! **No floating point** (`%f %e %g %a`): Xernel user code is built soft-float
-//! with general-purpose registers only, so C cannot pass a `double` here yet.
-//! An unsupported conversion is printed verbatim instead of guessed at.
+//! length modifiers `hh h l ll z j t`, conversions `d i u o x X c s p n %`
+//! and (since 0.37) `f F e E g G` for `double`, correctly rounded (the digits
+//! come from `core::fmt`). User code is soft-float: C passes a `double` in a
+//! general-purpose register as its bit pattern, so it is read as a `u64`.
+//! Not supported: `%a`, `%Lf` (long double). An unsupported conversion is
+//! printed verbatim instead of guessed at.
 
 use core::ffi::VaList;
 
@@ -207,6 +209,182 @@ fn int<S: Sink>(out: &mut S, spec: &Spec, neg: bool, mag: u64, base: u64, upper:
     emit(out, spec, prefix, zeros, body)
 }
 
+// ------------------------------------------------------------ floating point
+
+use core::fmt::Write as _;
+
+/// Counts what would be written (first pass: padding needs the length).
+struct Count(usize);
+impl core::fmt::Write for Count {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
+}
+
+/// Forwards to a sink (second pass).
+struct Fwd<'a, S: Sink>(&'a mut S);
+impl<S: Sink> core::fmt::Write for Fwd<'_, S> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.put(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// A fixed buffer (for `%g`, which must strip zeros before writing).
+struct Buf {
+    b: [u8; 512],
+    n: usize,
+}
+impl core::fmt::Write for Buf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let room = self.b.len() - self.n;
+        let k = s.len().min(room);
+        self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+        self.n += k;
+        Ok(())
+    }
+}
+
+/// Rewrites Rust's exponent (`1.5e-7`) into C's (`1.5e-07`): passes the
+/// mantissa through, keeps the exponent back until [`ExpFix::finish`].
+struct ExpFix<'a, W: core::fmt::Write> {
+    w: &'a mut W,
+    upper: bool,
+    /// `#` with precision 0: C still prints the point (`1.e+00`).
+    dot: bool,
+    in_exp: bool,
+    exp: i32,
+    neg: bool,
+}
+impl<W: core::fmt::Write> core::fmt::Write for ExpFix<'_, W> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for b in s.bytes() {
+            if self.in_exp {
+                match b {
+                    b'-' => self.neg = true,
+                    b'0'..=b'9' => self.exp = self.exp * 10 + i32::from(b - b'0'),
+                    _ => {}
+                }
+            } else if b == b'e' {
+                self.in_exp = true;
+            } else {
+                self.w.write_char(char::from(b))?;
+            }
+        }
+        Ok(())
+    }
+}
+impl<W: core::fmt::Write> ExpFix<'_, W> {
+    fn finish(self) -> core::fmt::Result {
+        if self.dot {
+            self.w.write_char('.')?;
+        }
+        let e = if self.neg { -self.exp } else { self.exp };
+        let sign = if e < 0 { '-' } else { '+' };
+        let mark = if self.upper { 'E' } else { 'e' };
+        write!(self.w, "{mark}{sign}{:02}", e.unsigned_abs())
+    }
+}
+
+/// Decimal exponent of `v` once rounded to `p` significant digits.
+fn exponent10(v: f64, p: usize) -> i32 {
+    let mut c = Count(0);
+    let mut x = ExpFix { w: &mut c, upper: false, dot: false, in_exp: false, exp: 0, neg: false };
+    let _ = write!(x, "{:.*e}", p - 1, v);
+    if x.neg { -x.exp } else { x.exp }
+}
+
+/// The digits of `|v|` for conversion `conv` (no sign, no padding).
+fn float_body<W: core::fmt::Write>(w: &mut W, v: f64, conv: u8, prec: usize, alt: bool) -> core::fmt::Result {
+    let upper = conv.is_ascii_uppercase();
+    if !v.is_finite() {
+        let t = match (v.is_nan(), upper) {
+            (true, false) => "nan",
+            (true, true) => "NAN",
+            (false, false) => "inf",
+            (false, true) => "INF",
+        };
+        return w.write_str(t);
+    }
+    match conv {
+        b'f' | b'F' => {
+            write!(w, "{:.*}", prec, v)?;
+            if alt && prec == 0 {
+                w.write_char('.')?;
+            }
+            Ok(())
+        }
+        b'e' | b'E' => {
+            let mut x = ExpFix { w, upper, dot: alt && prec == 0, in_exp: false, exp: 0, neg: false };
+            write!(x, "{:.*e}", prec, v)?;
+            x.finish()
+        }
+        _ => {
+            // %g: P significant digits, style by the exponent X (ISO C 7.21.6.1).
+            let p = prec.clamp(1, 400);
+            let x = exponent10(v, p);
+            let mut b = Buf { b: [0; 512], n: 0 };
+            let e_style = !(x >= -4 && (x as i64) < p as i64);
+            if e_style {
+                let mut f = ExpFix { w: &mut b, upper, dot: false, in_exp: false, exp: 0, neg: false };
+                write!(f, "{:.*e}", p - 1, v)?;
+                f.finish()?;
+            } else {
+                write!(b, "{:.*}", (p as i64 - 1 - i64::from(x)) as usize, v)?;
+            }
+            let all = &b.b[..b.n];
+            let split = all.iter().position(|&c| c == b'e' || c == b'E').unwrap_or(all.len());
+            let (mut mant, exp) = all.split_at(split);
+            if !alt && mant.contains(&b'.') {
+                while mant.last() == Some(&b'0') {
+                    mant = &mant[..mant.len() - 1];
+                }
+                if mant.last() == Some(&b'.') {
+                    mant = &mant[..mant.len() - 1];
+                }
+            } else if alt && !mant.contains(&b'.') {
+                w.write_str(core::str::from_utf8(mant).unwrap_or(""))?;
+                w.write_char('.')?;
+                mant = &[];
+            }
+            w.write_str(core::str::from_utf8(mant).unwrap_or(""))?;
+            w.write_str(core::str::from_utf8(exp).unwrap_or(""))
+        }
+    }
+}
+
+fn float<S: Sink>(out: &mut S, spec: &Spec, v: f64, conv: u8) -> usize {
+    let prec = spec.prec.unwrap_or(6);
+    let prefix: &[u8] = if v.is_sign_negative() {
+        b"-"
+    } else if spec.plus {
+        b"+"
+    } else if spec.space {
+        b" "
+    } else {
+        b""
+    };
+    let a = v.abs();
+    let mut c = Count(0);
+    let _ = float_body(&mut c, a, conv, prec, spec.alt);
+    let len = prefix.len() + c.0;
+    let fill = spec.width.saturating_sub(len);
+    let zero_fill = spec.zero && !spec.left && v.is_finite();
+    if !spec.left && !zero_fill {
+        pad(out, b' ', fill);
+    }
+    out.put(prefix);
+    if zero_fill {
+        pad(out, b'0', fill);
+    }
+    let _ = float_body(&mut Fwd(out), a, conv, prec, spec.alt);
+    if spec.left {
+        pad(out, b' ', fill);
+    }
+    len + fill
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Len {
     Hh,
@@ -325,6 +503,12 @@ unsafe fn format<S: Sink>(out: &mut S, fmt: *const c_char, ap: &mut VaList<'_>) 
                 };
                 int(out, &spec, false, v, base, conv == b'X', conv)
             }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                // Soft-float ABI: the double arrives as its bit pattern in a
+                // general-purpose register (`float` is promoted to double).
+                let bits = unsafe { ap.next_arg::<u64>() };
+                float(out, &spec, f64::from_bits(bits), conv)
+            }
             b'p' => {
                 let p: *const c_void = unsafe { ap.next_arg() };
                 int(out, &spec, false, p as u64, 16, false, b'p')
@@ -358,7 +542,7 @@ unsafe fn format<S: Sink>(out: &mut S, fmt: *const c_char, ap: &mut VaList<'_>) 
                 1
             }
             _ => {
-                // Unsupported (e.g. %f): show the directive, consume nothing.
+                // Unsupported (e.g. %a): show the directive, consume nothing.
                 out.put(&f[conv_start..i]);
                 i - conv_start
             }

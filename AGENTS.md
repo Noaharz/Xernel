@@ -184,7 +184,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 53).
+     Nimm die nächste freie Nummer (heute zuletzt 57).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -269,7 +269,7 @@ Die schweren *Konzepte* sind erledigt; das hier ist überwiegend Muster-Arbeit.
 | 3 | **Readiness-Set**: bei vielen Sockets eine Bitmaske im Notification-Wort ODER ein Shared-Memory-Ready-Ring; ein `WAIT` deckt N Sockets ab | hoch | syscall.rs, init/main.rs | `WAIT` liefert, welche von mehreren Verbindungen lesbar sind |
 | ~~4~~ | ~~Echte Wait-Queues statt busy-yield~~ **ERLEDIGT (0.23.0)**: `Blocked`-State + `block_on`/`wake`, `RECV`/`WAIT` schlafen wirklich | — | — | — |
 | 5 | **Server-Crates füllen**: Datei-Service nach `servers/vfs`, Netz nach `servers/netstack` ziehen. Mehrere Images gehen seit 0.30 (`SPAWN(1)` lädt `libctest.elf`); es fehlt ein Namens-Lookup für Images | mittel | servers/*, xtask, process.rs | ein Server läuft als eigenes Image und bedient init |
-| 9 | **xlibc ausbauen**: `open/read/close` über einen Datei-Server mit fd-Protokoll, argv-Transport in `SPAWN`, dann Gleitkomma | mittel | libs/xlibc, servers/vfs | ein C-Programm liest eine Datei aus XernelFS per `fopen` |
+| 9 | **xlibc ausbauen**: `open/read/close` über einen Datei-Server mit fd-Protokoll, argv-Transport in `SPAWN` (printf-Gleitkomma seit 0.37) | mittel | libs/xlibc, servers/vfs | ein C-Programm liest eine Datei aus XernelFS per `fopen` |
 | 6 | **Cap-Revocation + Unmap**: `Frame`-Caps zurücknehmen, geteilte VAs freigeben (heute nur monoton hoch) | hoch (Kernel) | syscall.rs, cap.rs, paging | ein freigegebener Frame ist nicht mehr mappbar |
 | 7 | **`SPAWN` ausbauen**: Eltern/Kind, `wait`/Exit-Status, Caps gezielt mitgeben | mittel | process.rs, syscall.rs | Root erfährt den Exit-Code eines Kindes |
 | 8 | **Andere Arch**: `arch/aarch64` oder `arch/riscv64` aus dem Stub füllen | sehr hoch | arch/* | bootet auf QEMU-virt |
@@ -348,6 +348,13 @@ nicht pushen, melden.
   Interrupts; eine Yield-Schleife im Kernel hält den Timer an und damit die Uhr
   und jedes Zeitlimit (so geschehen mit `WAIT_PID` bis 0.36). Warten heißt:
   `block_on` mit eigenem `BlockReason` und ein passendes Wecken.
+- **Warten mit Zeitlimit (seit 0.37):** `process::set_deadline(Some(t))`
+  vor der `block_on`-Schleife, `deadline_passed()` darin prüfen, und auf
+  JEDEM Rückweg `set_deadline(None)` — sonst weckt eine alte Deadline den
+  Thread später in einem fremden Warten. Vorbild: `sys_recv_timeout`.
+- **Nachricht eingereiht → `endpoint::arrived(id)`** statt nur
+  `wake(Endpoint)`: nur so wird eine per `EP_BIND` gebundene Notification
+  signalisiert.
 - **Hängende Tests:** `--test` bricht nach 300 s ab (`XERNEL_TEST_TIMEOUT=<s>`)
   und meldet `FAILED (timeout …)`. Zum Eingrenzen Prüfungen kurz einzeln
   ausgeben lassen.

@@ -69,11 +69,22 @@ static void test_printf(void) {
     int n = snprintf(small, sizeof small, "%s", "abcdefgh");
     check(n == 8 && strcmp(small, "abcd") == 0, "snprintf truncation");
 
-    /* Unsupported conversions are shown, not guessed (no float yet). The
-     * format deliberately lacks its argument; xlibc must not read one. */
+    /* Floating point (soft-float: the double travels in a GP register). */
+    FMT("3.141593|3.14|3|-0.500", "%f|%.2f|%.0f|%.3f", 3.14159265, 3.14159265, 3.14159265, -0.5);
+    FMT("  1.50|1.50  |001.50|+1.5", "%6.2f|%-6.2f|%06.2f|%+.1f", 1.5, 1.5, 1.5, 1.5);
+    FMT("0.125 2.5 3. -0.0", "%g %.1f %#.0f %.1f", 0.125, 2.45, 3.0, -0.0);
+    FMT("1.234568e+05|1.2E-07|1e+100", "%e|%.1E|%.0e", 123456.789, 1.23e-7, 1e100);
+    FMT("100000|1e+06|1e-05|0.0001|123.5", "%g|%g|%g|%g|%.4g", 1e5, 1e6, 1e-5, 1e-4, 123.456);
+    FMT("inf -inf nan INF", "%f %f %f %F", 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 1.0 / 0.0);
+    FMT("1234567890123.000000", "%f", 1234567890123.0);
+    float fl = 0.25f;
+    FMT("0.25 7", "%g %.0f", fl, 6.5 + 0.5);
+
+    /* Unsupported conversions are shown, not guessed. The format
+     * deliberately lacks its argument; xlibc must not read one. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat"
-    FMT("[%f]", "[%f]");
+    FMT("[%a]", "[%a]");
 #pragma clang diagnostic pop
 }
 
@@ -611,6 +622,74 @@ static void test_threads(void) {
            (unsigned long)(slept / 1000), (unsigned long)(waited / 1000));
 }
 
+/* Receive with a time limit and poll over several endpoints. */
+static xernel_slot_t late_ep;
+static void *send_late(void *arg) {
+    (void)arg;
+    struct timespec d = {0, 30 * 1000000};
+    nanosleep(&d, 0);
+    xernel_send(late_ep, 77, XERNEL_NO_CAP);
+    return 0;
+}
+
+static void test_poll(void) {
+    xernel_slot_t a = XERNEL_NO_CAP, b = XERNEL_NO_CAP, n, cap, rep;
+    struct xernel_msg m;
+    uint64_t bits = 0;
+    check(xernel_endpoint_new(&a) == 0 && xernel_endpoint_new(&b) == 0, "zwei Endpunkte");
+    check(xernel_notification_new(&n) == 0, "xernel_notification_new");
+
+    /* Empty endpoint: the time limit is real time, nothing is taken. */
+    uint64_t t0 = now_ns();
+    errno = 0;
+    int r = xernel_recv_timeout(a, &m, &cap, &rep, 20 * 1000000ull);
+    uint64_t limited = now_ns() - t0, waited;
+    check(r == -1 && errno == ETIMEDOUT && cap == XERNEL_NO_CAP && rep == XERNEL_NO_CAP,
+          "recv_timeout auf leerem Endpunkt -> ETIMEDOUT");
+    check(limited >= 20000000u && limited < 500000000u, "recv_timeout(20 ms) wartet >= 20 ms");
+    errno = 0;
+    check(xernel_recv_timeout(a, &m, 0, 0, 0) == -1 && errno == ETIMEDOUT, "recv_timeout(0) schaut nur nach");
+    errno = 0;
+    check(xernel_notify_wait(n, 10 * 1000000ull, &bits) == -1 && errno == ETIMEDOUT, "wait(10 ms) ohne Signal -> ETIMEDOUT");
+
+    /* Already queued when binding: signalled at once, nothing missed. */
+    check(xernel_send(a, 11, XERNEL_NO_CAP) == 0, "send auf a (vor bind)");
+    check(xernel_bind(a, n, 1) == 0 && xernel_bind(b, n, 2) == 0, "bind a->Bit 1, b->Bit 2");
+    check(xernel_notify_wait(n, 0, &bits) == 0 && bits == 1, "wartende Nachricht vor bind -> Bit 1");
+    check(xernel_recv_timeout(a, &m, 0, 0, 0) == 0 && m.word == 11, "a leeren");
+
+    /* poll: one wait covers both endpoints; a sender thread wakes it early. */
+    late_ep = b;
+    pthread_t t;
+    pthread_create(&t, 0, send_late, 0);
+    t0 = now_ns();
+    bits = 0;
+    r = xernel_notify_wait(n, 2000ull * 1000000ull, &bits);
+    waited = now_ns() - t0;
+    check(r == 0 && bits == 2, "wait weckt bei Nachricht auf b (Bit 2)");
+    check(waited < 1000000000u, "wait endet bei Ankunft, nicht beim Zeitlimit");
+    check(xernel_recv_timeout(b, &m, 0, 0, 0) == 0 && m.word == 77, "Nachricht von b abholen");
+    pthread_join(t, 0);
+
+    /* Unbind: messages no longer signal. */
+    check(xernel_bind(b, XERNEL_NO_CAP, 0) == 0, "unbind b");
+    xernel_send(b, 5, XERNEL_NO_CAP);
+    errno = 0;
+    check(xernel_notify_wait(n, 0, &bits) == -1 && errno == ETIMEDOUT, "nach unbind kein Signal");
+    check(xernel_recv_timeout(b, &m, 0, 0, XERNEL_FOREVER) == 0 && m.word == 5, "recv_timeout(FOREVER) holt ab");
+
+    /* Without the capability nothing works. */
+    errno = 0;
+    check(xernel_bind(a, 63, 1) == -1 && errno == EPERM, "bind ohne Notification-Cap -> EPERM");
+    check(xernel_notify_signal(n, 8) == 0 && xernel_notify_wait(n, XERNEL_FOREVER, &bits) == 0 && bits == 8,
+          "signal + wait(FOREVER)");
+    printf("   [libctest] poll: Zeitlimit %lu us, Wecken nach %lu us\n",
+           (unsigned long)(limited / 1000), (unsigned long)(waited / 1000));
+    xernel_slot_free(a);
+    xernel_slot_free(b);
+    xernel_slot_free(n);
+}
+
 /* atexit handlers run last-registered-first. The second one sets a flag the
  * first one checks; a wrong order turns into exit status 99. */
 static int second_ran;
@@ -636,6 +715,7 @@ int main(int argc, char **argv, char **envp) {
     test_files();
     test_native_api();
     test_threads();
+    test_poll();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

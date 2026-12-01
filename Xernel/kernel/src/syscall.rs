@@ -251,6 +251,25 @@ pub const SYS_WAIT_ON: u64 = 51;
 pub const SYS_WAKE: u64 = 52;
 /// `GETTID() -> tid` — the calling thread's id (`GETPID` is the process's).
 pub const SYS_GETTID: u64 = 53;
+/// `NOTIFICATION_NEW(dst_slot) -> 0` — create a notification (no bits set)
+/// and put a `Notification` cap for it into `dst_slot`. **Gated:** charges
+/// `NOTIFICATION_COST` bytes against the caller's `Untyped`.
+pub const SYS_NOTIFICATION_NEW: u64 = 54;
+/// `WAIT_TIMEOUT(notif_slot, timeout_ns) -> bits` — like `WAIT`, but gives up
+/// after `timeout_ns` (`u64::MAX` = never, 0 = just look): then 0.
+/// `u64::MAX` = no notification cap in the slot.
+pub const SYS_WAIT_TIMEOUT: u64 = 55;
+/// `RECV_TIMEOUT(ep_slot, msg_ptr, dst_slot, reply_slot, timeout_ns) -> 0 | 1`
+/// — `RECV_MSG` with a time limit: 0 = a message was received, 1 = none came
+/// in `timeout_ns` (`u64::MAX` = never give up, 0 = just look). Nothing is
+/// taken from the queue on a timeout.
+pub const SYS_RECV_TIMEOUT: u64 = 56;
+/// `EP_BIND(ep_slot, notif_slot, bits) -> 0` — from now on every message
+/// arriving at the endpoint also signals `bits` on the notification (one
+/// `WAIT` then covers many endpoints: `poll`). Already queued messages signal
+/// at once. `notif_slot = u64::MAX` unbinds. An endpoint has at most one
+/// binding; a new bind replaces the old.
+pub const SYS_EP_BIND: u64 = 57;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -281,6 +300,8 @@ const _: () = {
     assert!(SYS_THREAD_CREATE == nr::THREAD_CREATE && SYS_THREAD_EXIT == nr::THREAD_EXIT);
     assert!(SYS_THREAD_JOIN == nr::THREAD_JOIN && SYS_SET_TLS == nr::SET_TLS);
     assert!(SYS_WAIT_ON == nr::WAIT_ON && SYS_WAKE == nr::WAKE && SYS_GETTID == nr::GETTID);
+    assert!(SYS_NOTIFICATION_NEW == nr::NOTIFICATION_NEW && SYS_WAIT_TIMEOUT == nr::WAIT_TIMEOUT);
+    assert!(SYS_RECV_TIMEOUT == nr::RECV_TIMEOUT && SYS_EP_BIND == nr::EP_BIND);
 };
 
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
@@ -311,7 +332,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.36.0";
+const KERNEL_VERSION: &str = "0.37.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -416,6 +437,10 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
             }
         }
         SYS_GETTID => crate::process::gettid(),
+        SYS_NOTIFICATION_NEW => sys_notification_new(args[0]),
+        SYS_WAIT_TIMEOUT => sys_wait_timeout(args[0], args[1]),
+        SYS_RECV_TIMEOUT => sys_recv_timeout(args[0], args[1], args[2], args[3], args[4]),
+        SYS_EP_BIND => sys_ep_bind(args[0], args[1], args[2]),
         SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
             Some(_) => 0,
             None => u64::MAX,
@@ -685,7 +710,7 @@ fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
     if crate::endpoint::send(id as usize, word, cap, badge) {
         // Wake any process parked in RECV on this endpoint — the message is now
         // waiting for it.
-        crate::process::wake(crate::process::BlockReason::Endpoint(id as usize));
+        crate::endpoint::arrived(id as usize);
         0
     } else {
         u64::MAX
@@ -1088,7 +1113,7 @@ fn sys_call(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64) -> u64 {
     if !crate::endpoint::enqueue(id as usize, m) {
         return u64::MAX;
     }
-    crate::process::wake(crate::process::BlockReason::Endpoint(id as usize));
+    crate::endpoint::arrived(id as usize);
     let reply = loop {
         if let Some(r) = crate::process::take_reply() {
             break r;
@@ -1108,6 +1133,23 @@ fn sys_call(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64) -> u64 {
 }
 
 fn sys_recv_msg(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64) -> u64 {
+    sys_recv_timeout(ep_slot, msg_ptr, dst_slot, reply_slot, u64::MAX)
+}
+
+/// Clock deadline for a relative `timeout_ns`; `None` = wait forever.
+/// Without a calibrated clock a finite limit degrades to "just look" rather
+/// than to "forever" — a caller that asked for a limit never hangs.
+fn deadline_after(timeout_ns: u64) -> Option<u64> {
+    if timeout_ns == u64::MAX {
+        None
+    } else if arch::tick_ns() == 0 {
+        Some(0)
+    } else {
+        Some(arch::clock_ns().saturating_add(timeout_ns))
+    }
+}
+
+fn sys_recv_timeout(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64, timeout_ns: u64) -> u64 {
     let Some(id) = crate::process::current_endpoint_id(ep_slot as usize) else {
         println!("[cap] DENY recv_msg (no Endpoint capability in slot {ep_slot})");
         return u64::MAX;
@@ -1122,8 +1164,11 @@ fn sys_recv_msg(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64) -> u
     if user_slice_mut(msg_ptr, xabi::ipc::MSG_BYTES as u64).is_none() {
         return u64::MAX;
     }
+    let deadline = deadline_after(timeout_ns);
+    crate::process::set_deadline(deadline);
     loop {
         if let Some(m) = crate::endpoint::try_recv(id as usize) {
+            crate::process::set_deadline(None);
             if let Some(c) = m.cap {
                 if dst_slot != u64::MAX {
                     let _ = crate::process::current_cap_install(dst_slot as usize, c);
@@ -1139,7 +1184,77 @@ fn sys_recv_msg(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64) -> u
             write_msg(msg_ptr, &m);
             return 0;
         }
+        if deadline.is_some() && crate::process::deadline_passed() {
+            crate::process::set_deadline(None);
+            return 1;
+        }
         crate::process::block_on(crate::process::BlockReason::Endpoint(id as usize));
+    }
+}
+
+const NOTIFICATION_COST: u64 = 64;
+
+fn sys_notification_new(dst_slot: u64) -> u64 {
+    if !crate::process::current_slot_free(dst_slot as usize) {
+        return u64::MAX;
+    }
+    if !crate::process::current_charge_untyped(NOTIFICATION_COST) {
+        println!("[cap] DENY notification_new (no Untyped budget)");
+        return u64::MAX;
+    }
+    let Some(id) = crate::notification::create() else {
+        crate::process::current_refund_untyped(NOTIFICATION_COST);
+        return u64::MAX;
+    };
+    if crate::process::current_cap_install(dst_slot as usize, CapEntry::notification(id as u64)) {
+        0
+    } else {
+        crate::process::current_refund_untyped(NOTIFICATION_COST);
+        u64::MAX
+    }
+}
+
+fn sys_wait_timeout(notif_slot: u64, timeout_ns: u64) -> u64 {
+    let Some(id) = crate::process::current_notification_id(notif_slot as usize) else {
+        println!("[cap] DENY wait (no Notification capability in slot {notif_slot})");
+        return u64::MAX;
+    };
+    let deadline = deadline_after(timeout_ns);
+    crate::process::set_deadline(deadline);
+    loop {
+        if let Some(bits) = crate::notification::poll_take(id as usize) {
+            crate::process::set_deadline(None);
+            return bits;
+        }
+        if deadline.is_some() && crate::process::deadline_passed() {
+            crate::process::set_deadline(None);
+            return 0;
+        }
+        crate::process::block_on(crate::process::BlockReason::Notification(id as usize));
+    }
+}
+
+fn sys_ep_bind(ep_slot: u64, notif_slot: u64, bits: u64) -> u64 {
+    let Some(ep) = crate::process::current_endpoint_id(ep_slot as usize) else {
+        println!("[cap] DENY ep_bind (no Endpoint capability in slot {ep_slot})");
+        return u64::MAX;
+    };
+    let to = if notif_slot == u64::MAX {
+        None
+    } else {
+        let Some(n) = crate::process::current_notification_id(notif_slot as usize) else {
+            println!("[cap] DENY ep_bind (no Notification capability in slot {notif_slot})");
+            return u64::MAX;
+        };
+        if bits == 0 {
+            return u64::MAX;
+        }
+        Some((n as usize, bits))
+    };
+    if crate::endpoint::bind(ep as usize, to) {
+        0
+    } else {
+        u64::MAX
     }
 }
 

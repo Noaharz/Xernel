@@ -31,9 +31,23 @@ int xernel_call(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t cap,
                 xernel_slot_t *recv_cap);
 int xernel_recv(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t *cap,
                 xernel_slot_t *reply);
+/* Like xernel_recv with a time limit in ns (XERNEL_FOREVER: none; 0: just
+ * look). Timeout: -1 + ETIMEDOUT, nothing taken, *cap and *reply = NO_CAP. */
+#define XERNEL_FOREVER ((uint64_t)-1)
+int xernel_recv_timeout(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t *cap,
+                        xernel_slot_t *reply, uint64_t timeout_ns);
 int xernel_reply(xernel_slot_t reply, const struct xernel_msg *m, xernel_slot_t cap);
 /* Copy the unbadged endpoint cap `ep` with a fixed badge (!= 0) into *out. */
 int xernel_cap_mint(xernel_slot_t ep, uint64_t badge, xernel_slot_t *out);
+
+/* Notifications: a word of readiness bits. Signals accumulate (OR), a wait
+ * takes them all. Bind endpoints to one notification (one bit each) and a
+ * single xernel_notify_wait covers all of them — poll. Messages that are already
+ * queued when binding signal at once. */
+int xernel_notification_new(xernel_slot_t *out);  /* needs Untyped budget */
+int xernel_notify_signal(xernel_slot_t n, uint64_t bits);
+int xernel_notify_wait(xernel_slot_t n, uint64_t timeout_ns, uint64_t *bits); /* ETIMEDOUT */
+int xernel_bind(xernel_slot_t ep, xernel_slot_t n, uint64_t bits); /* n = NO_CAP: unbind */
 
 /* The name service (found via XERNEL_NAMES; ENOSYS without it).
  * Errors: ENOENT (no such name), EEXIST (taken), EPERM (not yours), EINVAL. */

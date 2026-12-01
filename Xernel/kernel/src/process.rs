@@ -778,7 +778,7 @@ pub fn fault_exit(what: &str, fault: Fault) -> ! {
     if let Some((ep, badge, pid)) = report {
         let word = xabi::nr::fault::TAG | (fault.kind << 40) | (pid & xabi::nr::fault::PID_MASK);
         if crate::endpoint::send(ep, word, Some(CapEntry::process(pid)), badge) {
-            wake(BlockReason::Endpoint(ep));
+            crate::endpoint::arrived(ep);
         }
     }
     exit_inner(EXIT_FAULT, Some(what))
@@ -900,6 +900,25 @@ pub fn set_tls(base: u64) {
         s.procs[me].tls = base;
     }
     arch::set_tls(base);
+}
+
+/// Arm (`Some(clock ns)`) or clear (`None`) the calling thread's deadline.
+/// While armed, a `block_on` of any reason ends at the latest then — the
+/// building block of every wait with a time limit. Clear it on every return.
+pub fn set_deadline(deadline: Option<u64>) {
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        let me = s.current;
+        s.procs[me].deadline = deadline;
+    }
+}
+
+/// Has the calling thread's armed deadline passed? (`false` if none.)
+pub fn deadline_passed() -> bool {
+    let guard = SCHED.lock();
+    guard
+        .as_ref()
+        .is_some_and(|s| s.procs[s.current].deadline.is_some_and(|d| arch::clock_ns() >= d))
 }
 
 /// Outcome of [`futex_wait`].
