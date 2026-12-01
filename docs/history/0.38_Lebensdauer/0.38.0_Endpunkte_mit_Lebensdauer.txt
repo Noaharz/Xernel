@@ -1,0 +1,174 @@
+================================================================================
+0.38.0 — ENDPUNKTE MIT LEBENSDAUER: CALLS HAENGEN NICHT MEHR AN TOTEN SERVERN
+================================================================================
+
+Zeitraum:      2026-12-01
+Ergebnis:      Stirbt ein Server, scheitern alle Calls an ihn sofort — die,
+               die er schon angenommen hatte, und die, die noch warteten —
+               statt den Aufrufer fuer immer zu blockieren (C: EPIPE). Jeder
+               Call kann eine Frist haben (CALL_TIMEOUT). Ein Endpunkt lebt so
+               lange wie der Prozess, der ihn erzeugt hat; der Namensdienst
+               vergisst die Namen toter Server, ein neu gestarteter Server
+               bekommt seinen Namen wieder statt EEXIST. Nebenbei zwei
+               Kernel-Fehler behoben, die diese Tests aufgedeckt haben.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Call/Reply (0.34) ist die Grundform jedes Dienstes. Bisher galt: wer CALLt,
+wartet, bis geantwortet wird — und stirbt der Server vorher, wartet er fuer
+immer. In einem System, dessen Treiber und Dienste als gewoehnliche Prozesse
+laufen und abstuerzen duerfen (0.32: "ein Absturz ist kein Kernel-Panic"),
+ist das der wichtigste fehlende Baustein: ein Absturz darf nicht still alle
+Klienten mitnehmen.
+
+Drei Teile, alle allgemein:
+  1. Der Kernel weiss, wer auf eine Antwort wartet (Reply-Cap mit pid+seq)
+     und wer einen Endpunkt erzeugt hat. Endet ein Prozess, kann er also
+     jedem Wartenden ehrlich sagen: "niemand wird antworten".
+  2. Eine Frist fuer jeden Call — gegen Server, die leben, aber nicht
+     antworten.
+  3. Eine Lebensdauer fuer Endpunkte, abfragbar fuer jeden, der eine Cap
+     haelt. Damit kann jedes Register (der Namensdienst, aber auch jeder
+     andere Dienst, der Caps sammelt) veraltete Eintraege erkennen — ohne
+     Prozess-Caps und ohne PIDs.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Endpunkt mit Besitzer (kernel/src/endpoint.rs)
+   Queue bekommt `owner` (tgid des Erzeugers bei ENDPOINT_NEW) und `dead`.
+   owner_died(pid) markiert alle Endpunkte des Prozesses tot, leert ihre
+   Warteschlangen und liefert die (pid, seq) aller dort wartenden Calls.
+   enqueue() lehnt tote Endpunkte ab; cancel() zieht einen Call zurueck.
+   Message hat neu `failed` (Message::failure(): "niemand wird antworten").
+   Die vorbelegten Endpunkte 0-3 haben keinen Besitzer und sterben nie.
+
+2. Aufraeumen beim Prozess-Ende (kernel/src/process.rs: on_group_death)
+   Aufgerufen aus exit_common (EXIT und Absturz) und aus kill():
+     - alle Reply-Caps im CNode des Toten: deren Aufrufer bekommen failure,
+     - owner_died(): die eingereihten Calls bekommen failure, die toten
+       Endpunkte werden per arrived() gemeldet (Empfaenger und gebundene
+       Notifications wachen auf).
+
+3. CALL_TIMEOUT (58), CALL = CALL_TIMEOUT ohne Frist (kernel/src/syscall.rs)
+   Rueckgabe 0 = beantwortet, 1 = Frist abgelaufen, 2 = niemand wird
+   antworten (toter Endpunkt, Server mit dem Call gestorben, oder per altem
+   RECV genommen). Bei 1: cancel() zieht die Anfrage zurueck, wenn sie noch
+   in der Warteschlange lag; abandon_call() erhoeht die Sequenznummer, damit
+   eine spaete Antwort nicht als Antwort auf den naechsten Call gilt.
+   Kompatibel: bei 2 steht wie frueher Wort u64::MAX in der Nachricht.
+   Empfangen auf einem toten Endpunkt liefert u64::MAX statt zu blockieren.
+
+4. EP_STATUS (59): 0 lebt, 1 tot. Namensdienst (servers/names): wird ein
+   Name beruehrt, dessen Endpunkt tot ist, wird er verworfen — LOOKUP sagt
+   ENOENT, REGISTER desselben Namens gelingt. Ist die Tabelle voll, werden
+   zuerst tote Eintraege abgeraeumt.
+
+5. User-Space
+   xstd::ipc::call_timeout -> Call::{Answered, TimedOut, PeerGone},
+   endpoint_alive; ipc::call liefert jetzt Err, wenn niemand antwortet.
+   xlibc: xernel_call_timeout (ETIMEDOUT / EPIPE), xernel_call (EPIPE),
+   xernel_endpoint_alive, xernel_budget_split + XERNEL_BUDGET_SLOT (Budget
+   an ein Kind weitergeben — vorher nur aus Rust moeglich), errno EPIPE.
+
+6. Zwei Kernel-Fehler, die die neuen Tests aufgedeckt haben
+   a) block_on() liess die Zeit nur laufen (idle_once), wenn der WARTENDE
+      SELBST eine Frist hatte. Wartete der Hauptthread ohne Frist auf einen
+      Call und schlief der Server in nanosleep, drehte der Kernel mit
+      gesperrten Interrupts im Kreis — die Frist des Servers lief nie ab.
+      Jetzt: idlen, sobald irgendein Thread eine Frist hat.
+   b) Konnte nach einem Prozess-Ende niemand mehr laufen, meldete der Kernel
+      "all processes exited" — auch wenn noch Prozesse blockiert waren
+      (Deadlock). Im Boot-Test galt dann der Exit-Code des Root, der noch
+      gar nicht beendet war: Startwert 0 -> PASSED. Ein Deadlock war gruen!
+      Jetzt: "DEADLOCK: ... still blocked [...]" und FAILED.
+      Die neue Erkennung fand sofort einen alten Fall: das Kind der
+      Deployment-Demo in init wartete seit jeher ewig auf einen Dienst und
+      wurde nie beendet. init beendet es jetzt (KILL + WAIT_PID).
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+   [libctest] Xernel 0.38.0 x86_64, ...
+   [libctest] Call-Frist 35710 us, toter Server erkannt nach 34507 us
+   [libctest] 157/157 Pruefungen bestanden
+   [xernel] all processes exited.
+   xtask: boot-test PASSED
+
+Neue Pruefungen (13): Call mit 20-ms-Frist ohne Empfaenger -> ETIMEDOUT nach
+>= 20 ms, und die Anfrage ist danach nicht mehr in der Warteschlange; ein
+Kind mit eigenem Budget (xernel_budget_split) erzeugt einen Endpunkt,
+meldet sich im Namensdienst an, nimmt EINEN Call an und endet ohne Antwort,
+waehrend ein zweiter Call (aus einem Thread) noch wartet -> BEIDE Calls
+EPIPE; der Endpunkt ist tot; Call darauf -> sofort EPIPE, send scheitert;
+der Name ist weg (ENOENT) und neu vergebbar.
+
+Ein Debug-Lauf zeigte den Weg: beim Tod des Kindes eine gehaltene
+Reply-Cap (7, 199) und ein eingereihter Call (25, 1), Endpunkt 12 tot.
+
+Gegenproben:
+ a) Namensdienst prueft die Lebensdauer nicht UND der abgelaufene Call wird
+    nicht zurueckgezogen ->
+      FEHLER: abgelaufener Call wurde zurueckgezogen
+      FEHLER: Name des toten Servers -> ENOENT
+      FEHLER: Name neu vergeben (kein EEXIST)
+      154/157 ... boot-test FAILED
+ b) Reply-Caps des Toten werden nicht abgeraeumt -> der Hauptthread haengt.
+    VOR dem Fix 6b meldete das "all processes exited ... boot-test PASSED"
+    (so wurde der Fehler gefunden). Danach:
+      [xernel] DEADLOCK: nothing runnable, still blocked (tid, pid):
+               [(0, 0), (1, 1), (4, 4), (5, 5), (6, 6), (7, 7)]
+      [xernel] boot-test: deadlock — FAILED
+ c) Fix 6a zurueckgenommen -> der Test haengt (Zeitgrenze, FAILED).
+Alles zurueckgesetzt, wieder gruen.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Ein Endpunkt stirbt mit seinem ERZEUGER, nicht mit dem, der ihn gerade
+  bedient. Wer einen Endpunkt fuer ein Kind erzeugt, behaelt ihn am Leben.
+  Eine Uebergabe der Besitzerschaft gibt es nicht.
+- Tote Endpunkte werden nicht freigegeben (Tabellenplatz bleibt belegt);
+  Freigabe braucht Referenzzaehlung der Caps — der naechste Schritt.
+- Der Namensdienst raeumt nur Namen auf, hinter denen ein Endpunkt steht;
+  andere Caps (Frames, Notifications) bleiben bis UNREGISTER.
+- Frist abgelaufen heisst nicht "nicht ausgefuehrt": hat der Server die
+  Anfrage schon genommen, kann er sie noch ausfuehren (seine Antwort
+  verfaellt). Wer das ausschliessen muss, braucht ein Protokoll mit Ids.
+- Der Deadlock-Detektor greift nur, wenn GAR NICHTS mehr laufen kann;
+  ein Teil-Deadlock neben laufenden Prozessen bleibt unbemerkt (dann greift
+  die xtask-Zeitgrenze).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/endpoint.rs       owner/dead, owner_died, cancel, is_dead,
+                                    Message::failure
+Xernel/kernel/src/process.rs        on_group_death (exit + kill),
+                                    abandon_call, block_on idlet bei jeder
+                                    Frist, Deadlock-Erkennung
+Xernel/kernel/src/syscall.rs        CALL_TIMEOUT (58), EP_STATUS (59), CALL
+                                    -> 2 bei "niemand antwortet", RECV auf
+                                    totem Endpunkt, 0.38.0
+Xernel/libs/xabi/src/nr.rs          Nummern 58-59
+Xernel/libs/xstd/src/lib.rs         ipc::call_timeout, Call, endpoint_alive
+Xernel/libs/xstd/src/vfs.rs         EPIPE
+Xernel/servers/names/src/main.rs    tote Namen abraeumen
+Xernel/libs/xlibc/src/xernel.rs     xernel_call_timeout, xernel_endpoint_alive,
+                                    xernel_budget_split
+Xernel/libs/xlibc/include/...       ipc.h, proc.h, errno.h
+Xernel/libs/xlibc/src/errno.rs      EPIPE
+Xernel/userland/init/src/main.rs    Deployment-Kind wird beendet
+Xernel/userland/libctest/main.c     test_call_lifetime, Rolle "dier"
+docs/book/src/syscalls.md, status.md, xlibc.md, AGENTS.md

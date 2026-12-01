@@ -374,6 +374,18 @@ static int child_role(const char *role) {
         m.word += 1;
         return xernel_reply(reply, &m, XERNEL_NO_CAP) == 0 ? 0 : 2;
     }
+    if (strcmp(role, "dier") == 0) {
+        /* A server that dies mid-call: publish an own endpoint, take one
+         * call, never answer it, end while a second call still waits. */
+        xernel_slot_t ep, reply;
+        struct xernel_msg m;
+        if (xernel_endpoint_new(&ep) != 0) return 7;
+        if (xernel_name_register("libctest.dier", ep) != 0) return 8;
+        if (xernel_recv(ep, &m, 0, &reply) != 0 || reply == XERNEL_NO_CAP) return 9;
+        struct timespec d = {0, 30 * 1000000};
+        nanosleep(&d, 0);
+        return 0;
+    }
     if (strcmp(role, "crash_crashd") == 0) {
         /* The one-call way: introduce ourselves to crashd, then crash. */
         if (xernel_crashd_install("libctest-kind", "0.35.0") != 0) return 5;
@@ -690,6 +702,77 @@ static void test_poll(void) {
     xernel_slot_free(n);
 }
 
+/* Calls with a time limit, and servers that die. */
+static xernel_slot_t dier_ep;
+static void *call_dier(void *arg) {
+    (void)arg;
+    struct xernel_msg m = {.word = 2};
+    errno = 0;
+    int r = xernel_call(dier_ep, &m, XERNEL_NO_CAP, 0);
+    return (void *)(long)(r == -1 && errno == EPIPE);
+}
+
+static void test_call_lifetime(void) {
+    xernel_slot_t e, child, budget, found;
+    struct xernel_msg m = {.word = 1};
+
+    /* CALL with a deadline on an endpoint nobody serves. */
+    check(xernel_endpoint_new(&e) == 0 && xernel_endpoint_alive(e) == 1, "eigener Endpunkt lebt");
+    uint64_t t0 = now_ns();
+    errno = 0;
+    int r = xernel_call_timeout(e, &m, XERNEL_NO_CAP, 0, 20 * 1000000ull);
+    uint64_t limited = now_ns() - t0;
+    check(r == -1 && errno == ETIMEDOUT && limited >= 20000000u && limited < 500000000u,
+          "call_timeout(20 ms) ohne Empfaenger -> ETIMEDOUT");
+    errno = 0;
+    check(xernel_recv_timeout(e, &m, 0, 0, 0) == -1 && errno == ETIMEDOUT,
+          "abgelaufener Call wurde zurueckgezogen");
+
+    /* A server dies: one call it holds, one still queued — both fail. */
+    char *env[] = {"LIBCTEST_ROLE=dier", "XERNEL_NAMES=6", 0};
+    long pid = xernel_spawn("libctest.elf", env, XERNEL_SPAWN_SUSPENDED, &child);
+    int up = pid > 0 && xernel_cap_grant(child, 6, 6) == 0 &&
+             xernel_budget_split(XERNEL_BUDGET_SLOT, 1024, &budget) == 0 &&
+             xernel_cap_grant(child, budget, XERNEL_BUDGET_SLOT) == 0 && xernel_resume(child) == 0;
+    check(up, "Server-Kind mit eigenem Budget gestartet");
+    found = XERNEL_NO_CAP;
+    for (int i = 0; i < 200 && found == XERNEL_NO_CAP; i++) {
+        if (xernel_name_lookup("libctest.dier", &found) != 0) {
+            found = XERNEL_NO_CAP;
+            struct timespec d = {0, 1000000};
+            nanosleep(&d, 0);
+        }
+    }
+    check(found != XERNEL_NO_CAP, "Kind hat sich angemeldet");
+    dier_ep = found;
+    pthread_t t;
+    pthread_create(&t, 0, call_dier, 0);
+    t0 = now_ns();
+    errno = 0;
+    m.word = 1;
+    r = xernel_call(found, &m, XERNEL_NO_CAP, 0);
+    int main_epipe = r == -1 && errno == EPIPE;
+    void *thread_epipe = 0;
+    pthread_join(t, &thread_epipe);
+    uint64_t died = now_ns() - t0;
+    check(main_epipe && thread_epipe, "beide Calls -> EPIPE, als der Server starb (gehalten + wartend)");
+    check(xernel_wait(child) == 0, "Server-Kind beendet");
+    check(xernel_endpoint_alive(found) == 0, "Endpunkt des toten Servers ist tot");
+    errno = 0;
+    check(xernel_call(found, &m, XERNEL_NO_CAP, 0) == -1 && errno == EPIPE, "Call auf toten Endpunkt -> sofort EPIPE");
+    check(xernel_send(found, 1, XERNEL_NO_CAP) == -1, "send auf toten Endpunkt scheitert");
+    xernel_slot_free(found);
+
+    /* The name service forgets the dead server's name. */
+    errno = 0;
+    check(xernel_name_lookup("libctest.dier", &found) == -1 && errno == ENOENT, "Name des toten Servers -> ENOENT");
+    check(xernel_name_register("libctest.dier", e) == 0, "Name neu vergeben (kein EEXIST)");
+    check(xernel_name_unregister("libctest.dier") == 0, "und wieder abgemeldet");
+    xernel_slot_free(e);
+    printf("   [libctest] Call-Frist %lu us, toter Server erkannt nach %lu us\n",
+           (unsigned long)(limited / 1000), (unsigned long)(died / 1000));
+}
+
 /* atexit handlers run last-registered-first. The second one sets a flag the
  * first one checks; a wrong order turns into exit status 99. */
 static int second_ran;
@@ -716,6 +799,7 @@ int main(int argc, char **argv, char **envp) {
     test_native_api();
     test_threads();
     test_poll();
+    test_call_lifetime();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

@@ -710,10 +710,13 @@ pub fn block_on(reason: BlockReason) {
         let next = pick_next(s);
         let Some(next) = next.filter(|&n| n != cur) else {
             // Nobody else can run (or our own deadline just passed). Return so
-            // the caller re-checks — and if we wait with a timeout, let time
-            // pass with interrupts on, or the clock would never reach it.
+            // the caller re-checks — and if anyone (we or another thread)
+            // waits with a timeout, let time pass with interrupts on, or the
+            // clock would never reach it. (Until 0.38 only our own deadline
+            // counted: an untimed CALL spun while the callee slept in
+            // nanosleep, and that sleep never ended.)
             s.procs[cur].state = State::Ready;
-            let timed = s.procs[cur].deadline.is_some();
+            let timed = s.procs.iter().any(|p| p.deadline.is_some());
             drop(guard);
             if timed {
                 arch::idle_once();
@@ -793,6 +796,53 @@ pub fn begin_call() -> (u64, u64) {
     p.call_seq += 1;
     p.reply = None;
     (p.pid, p.call_seq)
+}
+
+/// The current call was given up (`CALL_TIMEOUT`): a reply still on its way
+/// must not be taken for the next call's.
+pub fn abandon_call() {
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        let p = &mut s.procs[s.current];
+        p.call_seq += 1;
+        p.reply = None;
+    }
+}
+
+/// Process `tgid` has ended (exit, crash or kill). Nobody is left to answer
+/// what it was asked: every call it had taken (its `Reply` caps) and every
+/// call still queued on an endpoint it created fails at once, and those
+/// endpoints die (receivers and bound notifications are woken). Must be
+/// called without the scheduler lock held.
+fn on_group_death(tgid: u64) {
+    let pending: Vec<(u64, u64)> = {
+        let mut guard = SCHED.lock();
+        let Some(s) = guard.as_mut() else {
+            return;
+        };
+        let Some(p) = s.procs.iter_mut().find(|p| p.pid == tgid) else {
+            return;
+        };
+        let mut v = Vec::new();
+        for slot in 0..p.caps.len() {
+            if p.caps.get(slot).is_ok_and(|c| c.cap_type == CapType::Reply) {
+                if let Ok(c) = p.caps.delete(slot) {
+                    v.push((c.object, c.badge));
+                }
+            }
+        }
+        v
+    };
+    for (pid, seq) in pending {
+        deliver_reply(pid, seq, crate::endpoint::Message::failure());
+    }
+    let (dead, callers) = crate::endpoint::owner_died(tgid);
+    for (pid, seq) in callers {
+        deliver_reply(pid, seq, crate::endpoint::Message::failure());
+    }
+    for id in dead {
+        crate::endpoint::arrived(id);
+    }
 }
 
 /// Take the reply to the current process's call, if it has arrived.
@@ -1065,6 +1115,10 @@ fn exit_common(code: u64, fault: Option<&str>, only_thread: bool) -> ! {
         }
         s.procs.iter().find(|p| p.pid == 0).map(|p| p.exit_code)
     };
+    if !only_thread {
+        let tgid = getpid();
+        on_group_death(tgid);
+    }
     // Pick a successor. If nobody is runnable but a timed waiter exists, let
     // time pass with interrupts on — its deadline will make it runnable.
     let next_ksp = loop {
@@ -1087,16 +1141,34 @@ fn exit_common(code: u64, fault: Option<&str>, only_thread: bool) -> ! {
         unsafe { arch::switch_context(&mut discard, ksp) };
         unreachable!("returned to an exited process");
     }
-    println!("[xernel] all processes exited.");
+    // Nobody can run any more. Either everyone has ended — or the rest are
+    // blocked with nothing left to wake them: a deadlock. (Until 0.38 both
+    // read "all processes exited", and a deadlocked boot test passed with
+    // the root's unset exit code 0.)
+    let stuck: Vec<(u64, u64)> = {
+        let guard = SCHED.lock();
+        guard.as_ref().map_or(Vec::new(), |s| {
+            s.procs.iter().filter(|p| p.state != State::Done).map(|p| (p.pid, p.tgid)).collect()
+        })
+    };
+    if stuck.is_empty() {
+        println!("[xernel] all processes exited.");
+    } else {
+        println!("[xernel] DEADLOCK: nothing runnable, still blocked (tid, pid): {stuck:?}");
+    }
     // The root is the test driver: its exit status is the verdict. Without
     // this, a boot test only proved "nothing hung", not "everything worked".
     #[cfg(feature = "boot-test")]
     {
-        if root_code == Some(0) {
+        if stuck.is_empty() && root_code == Some(0) {
             println!("[xernel] boot-test: ok");
             arch::exit(true);
         }
-        println!("[xernel] boot-test: root exited with {root_code:?} — FAILED");
+        if stuck.is_empty() {
+            println!("[xernel] boot-test: root exited with {root_code:?} — FAILED");
+        } else {
+            println!("[xernel] boot-test: deadlock — FAILED");
+        }
         arch::exit(false);
     }
     #[cfg(not(feature = "boot-test"))]
@@ -1199,6 +1271,8 @@ pub fn kill(target_pid: u64, signal: u64) -> u64 {
         }
     }
     println!("[kernel] kill(pid={}, sig={}) → exit_code={}", target_pid, signal, code);
+    drop(guard);
+    on_group_death(target_pid);
     0
 }
 

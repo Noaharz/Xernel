@@ -10,6 +10,12 @@
 //!
 //! The server holds no authority of its own beyond what was published to it:
 //! it cannot invent caps, only pass on what it was given.
+//!
+//! Stale names (since 0.38): an endpoint dies with the process that created
+//! it. A name whose endpoint is dead is dropped the next time anyone touches
+//! it — `LOOKUP` then says `ENOENT`, and a restarted server can `REGISTER`
+//! the same name again instead of getting `EEXIST`. Names for other caps
+//! (no lifetime) stay until their publisher withdraws them.
 
 use xstd::ipc::{self, Msg};
 use xstd::names::{NAME_MAX, OP_LOOKUP, OP_REGISTER, OP_UNREGISTER};
@@ -34,6 +40,11 @@ struct Entry {
 
 fn log(s: &str) {
     let _ = io::write(io::STDOUT, s.as_bytes());
+}
+
+fn drop_entry(table: &mut [Option<Entry>; ENTRIES], i: usize) {
+    let _ = ipc::cap_delete(STORE + i as u64);
+    table[i] = None;
 }
 
 fn answer(word: i64, cap: u64) {
@@ -63,14 +74,26 @@ pub extern "C" fn _start() -> ! {
             answer(-err::EINVAL, ipc::NO_CAP);
             continue;
         }
-        let found = table
+        let mut found = table
             .iter()
             .position(|e| e.is_some_and(|e| &e.name[..e.len] == name));
+        if let Some(i) = found {
+            if ipc::endpoint_alive(STORE + i as u64) == Ok(false) {
+                drop_entry(&mut table, i);
+                found = None;
+            }
+        }
         match m.word {
             OP_REGISTER => {
                 if found.is_some() {
                     answer(-err::EEXIST, ipc::NO_CAP);
                     continue;
+                }
+                // A full table first sheds names whose endpoints died.
+                for i in 0..ENTRIES {
+                    if table[i].is_some() && ipc::endpoint_alive(STORE + i as u64) == Ok(false) {
+                        drop_entry(&mut table, i);
+                    }
                 }
                 let Some(i) = table.iter().position(Option::is_none) else {
                     answer(-err::ENOSPC, ipc::NO_CAP);
@@ -91,8 +114,7 @@ pub extern "C" fn _start() -> ! {
             },
             OP_UNREGISTER => match found {
                 Some(i) if table[i].is_some_and(|e| e.owner == badge) => {
-                    let _ = ipc::cap_delete(STORE + i as u64);
-                    table[i] = None;
+                    drop_entry(&mut table, i);
                     answer(0, ipc::NO_CAP);
                 }
                 Some(_) => answer(-err::EPERM, ipc::NO_CAP),

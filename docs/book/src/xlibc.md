@@ -8,7 +8,7 @@ steht auf Xernels **eigenen** Syscalls — keine Linux-Emulation, kein glibc-Erb
 C-Programm -> xlibc (C-ABI, errno) -> xstd (native Rust-API) -> xabi (Syscall-Nummern, `syscall`) -> Kernel
 ```
 
-Stand 0.37.0: ein Fundament, keine vollständige libc. Verifiziert durch
+Stand 0.38.0: ein Fundament, keine vollständige libc. Verifiziert durch
 `userland/libctest` (52 Prüfungen, läuft bei jedem `cargo xtask run --test`).
 
 ## Was es gibt
@@ -27,7 +27,7 @@ Stand 0.37.0: ein Fundament, keine vollständige libc. Verifiziert durch
 | `fcntl.h` | `open` (`O_RDONLY/WRONLY/RDWR/CREAT/EXCL/TRUNC/APPEND/DIRECTORY`, glibc-Werte), `creat` |
 | `sys/stat.h` | `stat`, `lstat`, `fstat`, `mkdir`, `S_IS*`; `struct stat` im x86_64-glibc-Layout (Zeiten und uid/gid = 0) |
 | `dirent.h` | `opendir`, `readdir`, `rewinddir`, `closedir`; `struct dirent` im glibc-Layout (`d_type` = `DT_REG`/`DT_DIR`) |
-| `errno.h` | `EPERM ENOENT EIO EBADF ENOMEM EACCES EFAULT EBUSY EEXIST ENOTDIR EISDIR EINVAL EMFILE EFBIG ENOSPC ESPIPE ERANGE ENAMETOOLONG ENOSYS ENOTEMPTY` (klassische Unix-Werte, eine Quelle: `xstd::vfs::err`) |
+| `errno.h` | `EPERM ENOENT EIO EBADF ENOMEM EACCES EFAULT EBUSY EEXIST ENOTDIR EISDIR EINVAL EMFILE EFBIG ENOSPC ESPIPE EPIPE ERANGE ENAMETOOLONG ENOSYS ENOTEMPTY` (klassische Unix-Werte, eine Quelle: `xstd::vfs::err`) |
 
 `stddef.h`, `stdint.h`, `stdarg.h`, `stdbool.h`, `limits.h` liefert clang selbst.
 
@@ -77,8 +77,8 @@ Damit C-Code keine rohen Syscalls absetzt und nicht am Register-ABI hängt:
 
 | Header | Inhalt |
 |---|---|
-| `xernel/ipc.h` | `xernel_slot_alloc/free`, `xernel_endpoint_new`, `xernel_send`, `xernel_call`, `xernel_recv`, `xernel_reply`, `xernel_cap_mint`, `struct xernel_msg` (Wort + 104 Bytes); seit 0.37 `xernel_recv_timeout` (`ETIMEDOUT`, `XERNEL_FOREVER`), `xernel_notification_new`, `xernel_notify_signal`, `xernel_notify_wait`, `xernel_bind` (poll über viele Endpunkte); Namensdienst: `xernel_name_register/lookup/unregister` |
-| `xernel/proc.h` | `xernel_spawn(image, envp, XERNEL_SPAWN_SUSPENDED, &proc)`, `xernel_resume`, `xernel_wait`, `xernel_kill`, `xernel_cap_grant` |
+| `xernel/ipc.h` | `xernel_slot_alloc/free`, `xernel_endpoint_new`, `xernel_send`, `xernel_call`, `xernel_recv`, `xernel_reply`, `xernel_cap_mint`, `struct xernel_msg` (Wort + 104 Bytes); seit 0.37 `xernel_recv_timeout` (`ETIMEDOUT`, `XERNEL_FOREVER`), `xernel_notification_new`, `xernel_notify_signal`, `xernel_notify_wait`, `xernel_bind` (poll über viele Endpunkte); seit 0.38 `xernel_call_timeout` und `EPIPE`, wenn niemand antworten wird (Server tot), `xernel_endpoint_alive`; Namensdienst: `xernel_name_register/lookup/unregister` |
+| `xernel/proc.h` | `xernel_spawn(image, envp, XERNEL_SPAWN_SUSPENDED, &proc)`, `xernel_resume`, `xernel_wait`, `xernel_kill`, `xernel_cap_grant`; seit 0.38 `xernel_budget_split` + `XERNEL_BUDGET_SLOT` (Budget an Kinder weitergeben) |
 | `xernel/crashd.h` | `xernel_crashd_install(name, version)`: beim Absturzdienst anmelden — ein Absturz wird zu `/var/crash/<name>-<pid>.txt` |
 | `xernel/fault.h` | `xernel_fault_set` (Supervisor), `xernel_fault_watch_self` (Selbstanmeldung), `xernel_fault_parse`, `xernel_fault_info`, `struct xernel_fault` |
 

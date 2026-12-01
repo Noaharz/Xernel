@@ -2226,6 +2226,11 @@ fn combined_client() -> ! {
             print_u64(child_pid);
             print("): kein Output (noch leer)\n");
         }
+        // The deployment child waits for a service forever; end it, or it
+        // stays blocked past the test (since 0.38 the kernel calls that a
+        // deadlock instead of "all processes exited").
+        kill(child_slot, 15);
+        let _ = wait_pid(child_slot);
 
         // Kill + Wait_PID Demo — spawn a short-lived child, kill it, verify exit code.
         print("[Client] Kill + Wait_PID Demo\n");

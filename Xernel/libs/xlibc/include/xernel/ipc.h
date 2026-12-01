@@ -12,6 +12,7 @@
 typedef uint64_t xernel_slot_t;
 #define XERNEL_NO_CAP ((xernel_slot_t)-1)
 #define XERNEL_MSG_DATA 104
+#define XERNEL_FOREVER ((uint64_t)-1)   /* timeout_ns: no limit */
 
 /* One message: a word plus up to 104 payload bytes. `badge` is filled in on
  * receive: the badge of the cap the sender used (0 = unbadged). */
@@ -27,13 +28,21 @@ void          xernel_slot_free(xernel_slot_t s);  /* drops the cap, frees the sl
 
 int xernel_endpoint_new(xernel_slot_t *out);      /* needs Untyped budget */
 int xernel_send(xernel_slot_t ep, uint64_t word, xernel_slot_t cap);
+/* Calls fail with EPIPE when nobody will answer: the endpoint is dead (the
+ * process that created it ended) or the receiver died holding the call. */
 int xernel_call(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t cap,
                 xernel_slot_t *recv_cap);
+/* With a time limit in ns: ETIMEDOUT (a request nobody had taken yet is
+ * withdrawn; one already taken may still be acted on). */
+int xernel_call_timeout(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t cap,
+                        xernel_slot_t *recv_cap, uint64_t timeout_ns);
+/* An endpoint lives as long as the process that created it:
+ * 1 alive, 0 dead, -1 (EPERM) no endpoint. */
+int xernel_endpoint_alive(xernel_slot_t ep);
 int xernel_recv(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t *cap,
                 xernel_slot_t *reply);
 /* Like xernel_recv with a time limit in ns (XERNEL_FOREVER: none; 0: just
  * look). Timeout: -1 + ETIMEDOUT, nothing taken, *cap and *reply = NO_CAP. */
-#define XERNEL_FOREVER ((uint64_t)-1)
 int xernel_recv_timeout(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t *cap,
                         xernel_slot_t *reply, uint64_t timeout_ns);
 int xernel_reply(xernel_slot_t reply, const struct xernel_msg *m, xernel_slot_t cap);

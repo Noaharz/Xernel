@@ -220,11 +220,43 @@ pub mod ipc {
     pub use xabi::ipc::Msg;
 
     /// Send `msg` (+ cap in `cap_slot`) and wait for the reply, which
-    /// overwrites `msg`; a cap in the reply lands in `recv_slot`.
+    /// overwrites `msg`; a cap in the reply lands in `recv_slot`. Fails if
+    /// nobody will answer (the endpoint or the receiver died).
     pub fn call(ep: u64, msg: &mut Msg, cap_slot: u64, recv_slot: u64) -> Result<()> {
+        match call_timeout(ep, msg, cap_slot, recv_slot, None)? {
+            Call::Answered => Ok(()),
+            _ => Err(super::Error),
+        }
+    }
+
+    /// How a [`call_timeout`] ended.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Call {
+        /// The reply is in the message.
+        Answered,
+        /// No reply in time. A request no receiver had taken was withdrawn.
+        TimedOut,
+        /// Nobody will answer: the endpoint's owner or the receiver died.
+        PeerGone,
+    }
+
+    /// [`call`] with a time limit (`None` = none).
+    pub fn call_timeout(ep: u64, msg: &mut Msg, cap_slot: u64, recv_slot: u64, timeout_ns: Option<u64>) -> Result<Call> {
+        let t = timeout_ns.unwrap_or(u64::MAX);
         // SAFETY: `msg` is a live, writable Msg.
-        let r = unsafe { super::syscall6(nr::CALL, ep, core::ptr::from_mut(msg) as u64, cap_slot, recv_slot, 0, 0) };
-        check(r).map(|_| ())
+        let r = unsafe { super::syscall6(nr::CALL_TIMEOUT, ep, core::ptr::from_mut(msg) as u64, cap_slot, recv_slot, t, 0) };
+        match check(r)? {
+            0 => Ok(Call::Answered),
+            1 => Ok(Call::TimedOut),
+            _ => Ok(Call::PeerGone),
+        }
+    }
+
+    /// Is the endpoint in `ep` alive? It dies when the process that created
+    /// it ends. `Err` if `ep` holds no endpoint.
+    pub fn endpoint_alive(ep: u64) -> Result<bool> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::EP_STATUS, ep, 0, 0) }).map(|r| r == 0)
     }
 
     /// Block for a message; a carried cap goes to `dst_slot`, and if the

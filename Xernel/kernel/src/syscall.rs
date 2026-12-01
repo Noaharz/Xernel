@@ -270,6 +270,17 @@ pub const SYS_RECV_TIMEOUT: u64 = 56;
 /// at once. `notif_slot = u64::MAX` unbinds. An endpoint has at most one
 /// binding; a new bind replaces the old.
 pub const SYS_EP_BIND: u64 = 57;
+/// `CALL_TIMEOUT(ep_slot, msg_ptr, cap_slot, recv_slot, timeout_ns) -> 0 | 1
+/// | 2` — `CALL` with a time limit (`u64::MAX` = none). 0 = answered, 1 =
+/// no answer in time (a request no receiver took yet is withdrawn; one
+/// already taken may still be acted on — its late reply is dropped), 2 =
+/// nobody will answer: the endpoint is dead, or the receiver died or could
+/// not reply (the message then holds word `u64::MAX`). `CALL` = no limit.
+pub const SYS_CALL_TIMEOUT: u64 = 58;
+/// `EP_STATUS(ep_slot) -> 0 | 1` — 1 if the endpoint is dead: the process
+/// that created it (`ENDPOINT_NEW`) has ended. Lets a registry drop stale
+/// entries. `u64::MAX` = no endpoint cap in the slot.
+pub const SYS_EP_STATUS: u64 = 59;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -302,6 +313,7 @@ const _: () = {
     assert!(SYS_WAIT_ON == nr::WAIT_ON && SYS_WAKE == nr::WAKE && SYS_GETTID == nr::GETTID);
     assert!(SYS_NOTIFICATION_NEW == nr::NOTIFICATION_NEW && SYS_WAIT_TIMEOUT == nr::WAIT_TIMEOUT);
     assert!(SYS_RECV_TIMEOUT == nr::RECV_TIMEOUT && SYS_EP_BIND == nr::EP_BIND);
+    assert!(SYS_CALL_TIMEOUT == nr::CALL_TIMEOUT && SYS_EP_STATUS == nr::EP_STATUS);
 };
 
 /// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
@@ -332,7 +344,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.37.0";
+const KERNEL_VERSION: &str = "0.38.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -441,6 +453,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_WAIT_TIMEOUT => sys_wait_timeout(args[0], args[1]),
         SYS_RECV_TIMEOUT => sys_recv_timeout(args[0], args[1], args[2], args[3], args[4]),
         SYS_EP_BIND => sys_ep_bind(args[0], args[1], args[2]),
+        SYS_CALL_TIMEOUT => sys_call_timeout(args[0], args[1], args[2], args[3], args[4]),
+        SYS_EP_STATUS => sys_ep_status(args[0]),
         SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
             Some(_) => 0,
             None => u64::MAX,
@@ -736,7 +750,7 @@ fn sys_recv_inner(ep_slot: u64, out_ptr: u64, dst_slot: u64, badged: bool) -> u6
             if let Some((pid, seq)) = m.caller {
                 // A one-word RECV cannot reply. Fail the call instead of
                 // leaving the caller parked forever.
-                crate::process::deliver_reply(pid, seq, crate::endpoint::Message::word(u64::MAX, None, 0));
+                crate::process::deliver_reply(pid, seq, crate::endpoint::Message::failure());
             }
             if let Some(c) = cap {
                 if dst_slot != u64::MAX && !crate::process::current_cap_install(dst_slot as usize, c)
@@ -752,6 +766,9 @@ fn sys_recv_inner(ep_slot: u64, out_ptr: u64, dst_slot: u64, badged: bool) -> u6
                 buf[8..].copy_from_slice(&badge.to_le_bytes());
             }
             return 0;
+        }
+        if crate::endpoint::is_dead(id as usize) {
+            return u64::MAX; // its owner ended: nothing will ever arrive
         }
         // Nothing yet — really block (no busy-yield). We wake and re-check when a
         // SEND arrives on this endpoint.
@@ -1005,7 +1022,7 @@ fn sys_endpoint_new(dst_slot: u64) -> u64 {
         println!("[cap] DENY endpoint_new (no Untyped budget)");
         return u64::MAX;
     }
-    let Some(id) = crate::endpoint::create() else {
+    let Some(id) = crate::endpoint::create(crate::process::getpid()) else {
         crate::process::current_refund_untyped(ENDPOINT_COST);
         return u64::MAX;
     };
@@ -1098,6 +1115,10 @@ fn cap_to_send(cap_slot: u64) -> Result<Option<CapEntry>, ()> {
 }
 
 fn sys_call(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64) -> u64 {
+    sys_call_timeout(ep_slot, msg_ptr, cap_slot, recv_slot, u64::MAX)
+}
+
+fn sys_call_timeout(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64, timeout_ns: u64) -> u64 {
     let Some((id, badge)) = crate::process::current_endpoint(ep_slot as usize) else {
         println!("[cap] DENY call (no Endpoint capability in slot {ep_slot})");
         return u64::MAX;
@@ -1108,18 +1129,42 @@ fn sys_call(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64) -> u64 {
     let Ok(cap) = cap_to_send(cap_slot) else {
         return u64::MAX;
     };
+    let id = id as usize;
+    // Nobody will ever answer on a dead endpoint: fail at once (the message
+    // gets the failure reply too, as callers before 0.38 expected).
+    let gone = |msg_ptr| {
+        write_msg(msg_ptr, &crate::endpoint::Message::failure());
+        2
+    };
+    if crate::endpoint::is_dead(id) {
+        return gone(msg_ptr);
+    }
     let (pid, seq) = crate::process::begin_call();
-    let m = crate::endpoint::Message { word, cap, badge, len, data, caller: Some((pid, seq)) };
-    if !crate::endpoint::enqueue(id as usize, m) {
+    let m = crate::endpoint::Message { word, cap, badge, len, data, caller: Some((pid, seq)), failed: false };
+    if !crate::endpoint::enqueue(id, m) {
         return u64::MAX;
     }
-    crate::endpoint::arrived(id as usize);
+    crate::endpoint::arrived(id);
+    let deadline = deadline_after(timeout_ns);
+    crate::process::set_deadline(deadline);
     let reply = loop {
         if let Some(r) = crate::process::take_reply() {
+            crate::process::set_deadline(None);
             break r;
+        }
+        if deadline.is_some() && crate::process::deadline_passed() {
+            crate::process::set_deadline(None);
+            // Take the request back if no receiver has it yet, and make a
+            // late reply to this call land nowhere.
+            crate::endpoint::cancel(id, pid, seq);
+            crate::process::abandon_call();
+            return 1;
         }
         crate::process::block_on(crate::process::BlockReason::Reply(pid));
     };
+    if reply.failed {
+        return gone(msg_ptr);
+    }
     if let Some(c) = reply.cap {
         if recv_slot != u64::MAX {
             let _ = crate::process::current_cap_install(recv_slot as usize, c);
@@ -1129,6 +1174,13 @@ fn sys_call(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64) -> u64 {
         0
     } else {
         u64::MAX
+    }
+}
+
+fn sys_ep_status(ep_slot: u64) -> u64 {
+    match crate::process::current_endpoint_id(ep_slot as usize) {
+        Some(id) => u64::from(crate::endpoint::is_dead(id as usize)),
+        None => u64::MAX,
     }
 }
 
@@ -1176,13 +1228,17 @@ fn sys_recv_timeout(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64, 
             }
             if let Some((pid, seq)) = m.caller {
                 if reply_slot == u64::MAX {
-                    crate::process::deliver_reply(pid, seq, crate::endpoint::Message::word(u64::MAX, None, 0));
+                    crate::process::deliver_reply(pid, seq, crate::endpoint::Message::failure());
                 } else {
                     let _ = crate::process::current_cap_install(reply_slot as usize, CapEntry::reply(pid, seq));
                 }
             }
             write_msg(msg_ptr, &m);
             return 0;
+        }
+        if crate::endpoint::is_dead(id as usize) {
+            crate::process::set_deadline(None);
+            return u64::MAX; // its owner ended: nothing will ever arrive
         }
         if deadline.is_some() && crate::process::deadline_passed() {
             crate::process::set_deadline(None);
@@ -1276,7 +1332,7 @@ fn sys_reply(reply_slot: u64, msg_ptr: u64, cap_slot: u64) -> u64 {
     let Some(rc) = crate::process::current_cap_delete(reply_slot as usize) else {
         return u64::MAX;
     };
-    let m = crate::endpoint::Message { word, cap, badge: 0, len, data, caller: None };
+    let m = crate::endpoint::Message { word, cap, badge: 0, len, data, caller: None, failed: false };
     if crate::process::deliver_reply(rc.object, rc.badge, m) {
         0
     } else {

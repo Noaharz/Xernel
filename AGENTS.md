@@ -127,6 +127,10 @@ Hinweise:
   (pid 0) hat mit Exit-Code 0 beendet. Eine Selbstprüfung im Root, die
   fehlschlägt, soll den Root mit ≠ 0 beenden lassen — dann wird der Test rot.
   Mach nach einem neuen Test eine Gegenprobe (absichtlich brechen → muss rot werden).
+  **Seit 0.38** wird ein Deadlock (niemand lauffähig, aber noch Prozesse
+  blockiert) als `DEADLOCK … FAILED` gemeldet — vorher hieß das fälschlich
+  „all processes exited“ und konnte mit dem ungesetzten Exit-Code 0 des Root
+  durchgehen.
 - Der Build braucht **clang** (für `userland/libctest` und `servers/crashd`).
 - **Fremde Programme testen:** `cargo run --package xtask --release -- run --test
   --app <elf>` (mehrfach möglich). init startet sie nach libctest unter dem vollen
@@ -184,7 +188,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 57).
+     Nimm die nächste freie Nummer (heute zuletzt 59).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -352,6 +356,11 @@ nicht pushen, melden.
   vor der `block_on`-Schleife, `deadline_passed()` darin prüfen, und auf
   JEDEM Rückweg `set_deadline(None)` — sonst weckt eine alte Deadline den
   Thread später in einem fremden Warten. Vorbild: `sys_recv_timeout`.
+- **Endpunkte sterben mit ihrem Erzeuger (seit 0.38).** Wer einen Endpunkt
+  für einen anderen Prozess bedienen lässt, muss bedenken: endet der
+  Erzeuger, ist der Endpunkt tot, egal wer ihn sonst hält. Prozess-Ende
+  läuft immer über `on_group_death` (EXIT, Absturz, KILL) — neue Pfade, die
+  einen Prozess beenden, müssen es auch aufrufen.
 - **Nachricht eingereiht → `endpoint::arrived(id)`** statt nur
   `wake(Endpoint)`: nur so wird eine per `EP_BIND` gebundene Notification
   signalisiert.

@@ -63,6 +63,8 @@ pub const NOTIFICATION_NEW: u64 = 54;
 pub const WAIT_TIMEOUT: u64 = 55;
 pub const RECV_TIMEOUT: u64 = 56;
 pub const EP_BIND: u64 = 57;
+pub const CALL_TIMEOUT: u64 = 58;
+pub const EP_STATUS: u64 = 59;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and

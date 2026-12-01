@@ -125,8 +125,24 @@ pub extern "C" fn xernel_send(ep: xernel_slot_t, word: u64, cap: xernel_slot_t) 
 
 /// `CALL`: send `*m` (+ `cap`), wait for the reply (written to `*m`). A cap in
 /// the reply is stored in a fresh slot reported via `recv` (or NO_CAP).
+/// `EPIPE` if nobody will answer (the endpoint or the receiver died).
 #[no_mangle]
 pub unsafe extern "C" fn xernel_call(ep: xernel_slot_t, m: *mut Msg, cap: xernel_slot_t, recv: *mut xernel_slot_t) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { xernel_call_timeout(ep, m, cap, recv, XERNEL_FOREVER) }
+}
+
+/// `xernel_call` with a time limit: -1 + `ETIMEDOUT` when no reply came in
+/// `timeout_ns` (a request nobody had taken yet is withdrawn), -1 + `EPIPE`
+/// when nobody will answer.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_call_timeout(
+    ep: xernel_slot_t,
+    m: *mut Msg,
+    cap: xernel_slot_t,
+    recv: *mut xernel_slot_t,
+    timeout_ns: u64,
+) -> c_int {
     if m.is_null() {
         return fail(errno::EFAULT, -1);
     }
@@ -134,11 +150,27 @@ pub unsafe extern "C" fn xernel_call(ep: xernel_slot_t, m: *mut Msg, cap: xernel
         Ok(s) => s,
         Err(e) => return fail(e, -1),
     };
+    let t = if timeout_ns == XERNEL_FOREVER { None } else { Some(timeout_ns) };
     // SAFETY: C contract — `m` is a valid message.
-    let r = ipc::call(ep, unsafe { &mut *m }, cap, slot);
+    let r = ipc::call_timeout(ep, unsafe { &mut *m }, cap, slot, t);
     // SAFETY: forwarded.
     unsafe { settle(recv, slot) };
-    kernel(r)
+    match r {
+        Ok(ipc::Call::Answered) => 0,
+        Ok(ipc::Call::TimedOut) => fail(errno::ETIMEDOUT, -1),
+        Ok(ipc::Call::PeerGone) => fail(errno::EPIPE, -1),
+        Err(_) => fail(errno::EPERM, -1),
+    }
+}
+
+/// 1 if the endpoint is alive, 0 if it is dead (the process that created it
+/// ended), -1 + `EPERM` if `ep` is no endpoint.
+#[no_mangle]
+pub extern "C" fn xernel_endpoint_alive(ep: xernel_slot_t) -> c_int {
+    match ipc::endpoint_alive(ep) {
+        Ok(a) => c_int::from(a),
+        Err(_) => fail(errno::EPERM, -1),
+    }
 }
 
 /// Wait for a message on `ep`. A carried cap lands in a fresh slot (`cap`);
@@ -440,6 +472,28 @@ pub extern "C" fn xernel_wait(proc: xernel_slot_t) -> c_long {
 #[no_mangle]
 pub extern "C" fn xernel_kill(proc: xernel_slot_t, sig: c_int) -> c_int {
     kernel(xstd::proc::kill(proc, sig as u64))
+}
+
+/// Split `bytes` of kernel-object budget off the `Untyped` cap in `src` into
+/// a fresh slot (`*out`) — e.g. to hand a child its own budget with
+/// `xernel_cap_grant` (which moves Untyped). By convention children find
+/// their budget in slot 7.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_budget_split(src: xernel_slot_t, bytes: u64, out: *mut xernel_slot_t) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return -1;
+    }
+    if xstd::mem::untyped_split(src, s, bytes).is_err() {
+        xernel_slot_free(s);
+        return fail(errno::ENOMEM, -1);
+    }
+    // SAFETY: checked non-null.
+    unsafe { *out = s };
+    0
 }
 
 /// Put a copy of my cap `src` into slot `dst` of the child `proc`

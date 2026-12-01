@@ -43,6 +43,7 @@ errnos! {
     EFBIG = "File too large",
     ENOSPC = "No space left on device",
     ESPIPE = "Illegal seek",
+    EPIPE = "Broken pipe",
     ERANGE = "Result out of range",
     ENAMETOOLONG = "File name too long",
     ENOSYS = "Function not implemented",
