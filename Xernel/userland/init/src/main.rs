@@ -50,6 +50,13 @@ const SYS_CAP_DELETE: u64 = 41;
 const SPAWN_SUSPENDED: u64 = 1 << 63;
 const FAULT_TAG: u64 = 0xFA17 << 48;
 const FAULT_KIND_PAGE: u64 = 1;
+/// The architecture's exception number for a user page fault, as FAULT_INFO
+/// reports it: x86 vector 14 (#PF); AArch64 exception class 0x24 (data abort
+/// from a lower exception level).
+#[cfg(target_arch = "x86_64")]
+const PAGE_FAULT_VECTOR: u64 = 14;
+#[cfg(target_arch = "aarch64")]
+const PAGE_FAULT_VECTOR: u64 = 0x24;
 const SYS_SYSINFO: u64 = 5;
 const SYS_GET_TICKS: u64 = 4;
 
@@ -121,6 +128,25 @@ const GRANT_SRC_SLOT: u64 = PROC_SLOT_BASE + 2;
 
 const STDOUT: u64 = 1;
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    syscall4(nr, a1, a2, a3, 0)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+    let ret: u64;
+    // SAFETY: Xernel syscall ABI on AArch64 (`svc #0`, number in x8).
+    unsafe {
+        asm!("svc #0", in("x8") nr, inlateout("x0") a1 => ret, in("x1") a2, in("x2") a3, in("x3") a4,
+             options(nostack));
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let ret: u64;
@@ -140,6 +166,7 @@ fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     let ret: u64;
@@ -1805,23 +1832,39 @@ fn cap_list() {
 /// driver above only worked because this process holds an `IoPort` capability
 /// covering the PCI I/O window. A port OUTSIDE that range — here CMOS/RTC at
 /// 0x70 — must be refused by the kernel, even though the call is identical.
-fn cap_demo() {
+/// Every request outside the granted authority must be refused; `false` if
+/// one went through.
+fn cap_demo() -> bool {
+    let mut ok = true;
     print(" Capability-Check:\n");
-    // IoPort: CMOS/RTC at 0x70 is outside our granted port window.
-    let r = syscall3(SYS_PORT_IN, 0x70, 1, 0);
+    // IoPort: a port outside our granted window must be refused. x86: the
+    // CMOS/RTC at 0x70 (the window starts at 0xc000); AArch64: the window is
+    // [0, 0xffff), so its last port 0xffff lies outside.
+    #[cfg(target_arch = "x86_64")]
+    const OUTSIDE_PORT: u64 = 0x70;
+    #[cfg(not(target_arch = "x86_64"))]
+    const OUTSIDE_PORT: u64 = 0xffff;
+    let r = syscall3(SYS_PORT_IN, OUTSIDE_PORT, 1, 0);
     if r == u64::MAX {
-        print("   port_in(0x70)    -> VERWEIGERT (keine IoPort-Cap) — korrekt\n");
+        print("   port_in(0x");
+        print_hex(OUTSIDE_PORT, 4);
+        print(")  -> VERWEIGERT (keine IoPort-Cap) — korrekt\n");
     } else {
-        print("   port_in(0x70)    -> 0x");
+        ok = false;
+        print("   port_in(0x");
+        print_hex(OUTSIDE_PORT, 4);
+        print(")  -> 0x");
         print_hex(r, 2);
         print("  (FEHLER: haette gesperrt sein muessen)\n");
     }
-    // IoMem: phys 0x100000 is real RAM/kernel, outside the PCI MMIO window —
-    // a driver must not be able to map arbitrary physical memory.
+    // IoMem: phys 0x100000 is outside the PCI MMIO window (x86: RAM holding
+    // the kernel; AArch64: boot flash) — a driver must not be able to map
+    // arbitrary physical memory.
     let m = iomap(0x10_0000, 0x1000);
     if m == u64::MAX {
         print("   iomap(0x100000)  -> VERWEIGERT (keine IoMem-Cap) — korrekt\n");
     } else {
+        ok = false;
         print("   iomap(0x100000)  -> 0x");
         print_hex(m, 8);
         print("  (FEHLER: haette gesperrt sein muessen)\n");
@@ -1833,10 +1876,12 @@ fn cap_demo() {
     if d == u64::MAX {
         print("   dma(1 MiB)       -> VERWEIGERT (Untyped-Budget) — korrekt\n");
     } else {
+        ok = false;
         print("   dma(1 MiB)       -> 0x");
         print_hex(out[0], 8);
         print("  (FEHLER: haette gesperrt sein muessen)\n");
     }
+    ok
 }
 
 /// Signal a notification: OR `bits` into the notification in `notif_slot`.
@@ -2645,7 +2690,7 @@ fn fault_demo() -> bool {
         && info[0] == FAULT_KIND_PAGE
         && info[1] == UNMAPPED_VA
         && (0x40_0000..0x80_0000).contains(&info[2])
-        && info[4] == 14
+        && info[4] == PAGE_FAULT_VECTOR
         && ec == EXIT_FAULT
         && none == u64::MAX;
     print(if ok { "   Fehlerkanal — ok\n" } else { "   Fehlerkanal — FEHLER\n" });
@@ -2938,16 +2983,17 @@ pub extern "C" fn _start() -> ! {
 
     dma_demo();
     cap_list();
-    cap_demo();
+    let caps_ok = cap_demo();
 
     // Exit status of the root = verdict of the boot test (see kernel exit path).
-    let mut root_status = 0;
+    let mut root_status = if caps_ok { 0 } else { 1 };
 
     // Become the combined service host.
     if let (Some(mut blk), Some(mut net)) = (service_blk, service_net) {
         if fs_setup(&mut blk) {
             let client = spawn(0, PROC_SLOT_BASE);
             if client == u64::MAX {
+                root_status = 1;
                 print(" spawn: FEHLER\n");
             } else {
                 print(" spawn: Combined-Client erzeugt, pid ");
@@ -2971,6 +3017,7 @@ pub extern "C" fn _start() -> ! {
                 let genv = b"XERNEL_ROLE=granted\0\0";
                 let gpid = spawn_env(0, genv.as_ptr(), genv.len() as u64, GRANT_PROC_SLOT);
                 if gpid == u64::MAX {
+                    root_status = 1;
                     print("   spawn_env fuer Grant-Test: FEHLER\n");
                 } else {
                     let r = cap_grant(GRANT_PROC_SLOT, GRANT_SRC_SLOT, GRANTED_FRAME_SLOT);
@@ -2982,6 +3029,7 @@ pub extern "C" fn _start() -> ! {
                     if r == 0 {
                         print("ok\n");
                     } else {
+                        root_status = 1;
                         print("FEHLER\n");
                     }
                     let ec = wait_pid(GRANT_PROC_SLOT);
@@ -2990,10 +3038,12 @@ pub extern "C" fn _start() -> ! {
                     if ec == 0 {
                         print(" (hat die delegierte Cap benutzt)\n");
                     } else {
+                        root_status = 1;
                         print(" (unerwartet)\n");
                     }
                 }
             } else {
+                root_status = 1;
                 print("   frame_alloc fuer Grant-Test: FEHLER\n");
             }
 
@@ -3019,7 +3069,10 @@ pub extern "C" fn _start() -> ! {
             combined_service(&mut blk, &mut net);
         }
     } else {
+        // Without disk and NIC none of the services (and nothing after
+        // them) runs: that is a failed boot, not a quiet success.
         print(" Hardware fehlt — Service-Host kann nicht starten\n");
+        root_status = 1;
     }
 
     exit(root_status);

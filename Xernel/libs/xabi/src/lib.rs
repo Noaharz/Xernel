@@ -15,6 +15,15 @@ pub mod errno;
 pub mod nr;
 pub mod syscall;
 
+/// `sp % 16` at the first instruction of a program or thread entry: what the
+/// architecture's calling convention leaves after a call. x86_64: the `call`
+/// pushed a return address (8); AArch64: `bl` keeps `sp` 16-aligned (0). The
+/// kernel sets up main stacks with it and checks `THREAD_CREATE` against it.
+#[cfg(target_arch = "x86_64")]
+pub const ENTRY_SP_MOD16: u64 = 8;
+#[cfg(not(target_arch = "x86_64"))]
+pub const ENTRY_SP_MOD16: u64 = 0;
+
 /// IPC message layout shared by `CALL`, `RECV_MSG` and `REPLY`.
 pub mod ipc {
     /// Inline payload bytes per message.

@@ -504,10 +504,15 @@ unsafe fn format<S: Sink>(out: &mut S, fmt: *const c_char, ap: &mut VaList<'_>) 
                 int(out, &spec, false, v, base, conv == b'X', conv)
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
-                // Soft-float ABI: the double arrives as its bit pattern in a
-                // general-purpose register (`float` is promoted to double).
-                let bits = unsafe { ap.next_arg::<u64>() };
-                float(out, &spec, f64::from_bits(bits), conv)
+                // x86_64 (soft-float ABI): the double arrives as its bit
+                // pattern in a general-purpose register. AArch64 has hardware
+                // FP: it comes in a vector register (va_list knows where).
+                // `float` is promoted to double either way.
+                #[cfg(target_arch = "x86_64")]
+                let v = f64::from_bits(unsafe { ap.next_arg::<u64>() });
+                #[cfg(not(target_arch = "x86_64"))]
+                let v = unsafe { ap.next_arg::<f64>() };
+                float(out, &spec, v, conv)
             }
             b'p' => {
                 let p: *const c_void = unsafe { ap.next_arg() };

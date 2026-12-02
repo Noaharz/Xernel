@@ -1,0 +1,36 @@
+{
+  "llvm-target": "aarch64-unknown-none",
+  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+  "arch": "aarch64",
+  "target-endian": "little",
+  "target-pointer-width": 64,
+  "target-c-int-width": 32,
+  "os": "none",
+  "vendor": "xernel",
+  "executables": true,
+  "linker-flavor": "gnu-lld",
+  "linker": "rust-lld",
+  "panic-strategy": "abort",
+  "disable-redzone": true,
+  "features": "+v8a,+strict-align,-neon,-fp-armv8",
+  "abi": "softfloat",
+  "rustc-abi": "softfloat",
+  "max-atomic-width": 128,
+  "relocation-model": "static",
+  "code-model": "small",
+  "crt-objects-fallback": "false",
+  "exe-suffix": "",
+  "has-rpath": false,
+  "no-default-libraries": true,
+  "position-independent-executables": false,
+  "static-position-independent-executables": false,
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "pre-link-args": {
+    "gnu-lld": [
+      "-Tkernel/linker-aarch64.ld",
+      "-zmax-page-size=0x1000"
+    ]
+  }
+}

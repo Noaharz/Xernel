@@ -1,12 +1,16 @@
 # Status & Entwicklungsstand
 
-Stand: 2026-11-29. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --test`
+Stand: 2026-12-02. Alles Folgende ist in QEMU verifiziert (`cargo xtask run --test`
 → `boot-test PASSED`; seit 0.30 heißt das: alle Prozesse haben geendet **und**
 der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 
 ## Was funktioniert
 
-- **Boot:** Limine (BIOS+UEFI), x86_64, höhere Hälfte, serielle Konsole.
+- **Zwei Architekturen (seit 0.39):** x86_64 (QEMU q35, BIOS+UEFI) und
+  **AArch64** (QEMU `virt`, Cortex-A72, GICv3, UEFI). Derselbe Boot-Test —
+  Treiber, Dateisystem, Netz mit TCP, Dienste, Threads, libctest 157/157 —
+  läuft auf beiden grün: `cargo xtask run --test` bzw. `--arch aarch64 --test`.
+- **Boot:** Limine, höhere Hälfte, serielle Konsole (x86: COM1, Arm: PL011).
 - **Speicher:** Frame-Allocator aus der Limine-Memory-Map, 4-Level-Paging über
   die HHDM, Kernel-Heap.
 - **Interrupts:** GDT/TSS (IST-Stacks), IDT mit allen CPU-Exceptions, LAPIC,
@@ -244,6 +248,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.39.0 Arm | **AArch64 als zweite Zielarchitektur, vollständig:** eigener HAL (`arch/aarch64`: TTBR0/TTBR1-Seitentabellen, Geräte-Fenster, Vektortabelle, `svc`-Syscalls, EL0-Eintritt, Kontextwechsel mit FP/SIMD-Sicherung, GICv3, Generic Timer auf festem Raster, PCIe über ECAM und I/O-Fenster, PL011, Semihosting-Exit); User-Target mit Hardware-FP; xtask `--arch aarch64`; ABI-Unterschiede benannt (`ENTRY_SP_MOD16`, `char` vorzeichenlos, Fehlervektor); Boot-Test meldet fehlende Hardware und fehlgeschlagene Cap-Prüfungen jetzt als FAILED |
 | 0.38.0 Lebensdauer | **Calls hängen nicht mehr an toten Servern:** Endpunkte sterben mit ihrem Erzeuger, eingereihte und angenommene Calls scheitern beim Tod des Servers (`CALL` → 2, C: `EPIPE`); `CALL_TIMEOUT` (58), `EP_STATUS` (59); Namensdienst räumt Namen toter Server ab; xlibc `xernel_call_timeout`, `xernel_endpoint_alive`, `xernel_budget_split`, `EPIPE`; Kernel-Fixes: `block_on` lässt die Zeit laufen, wenn irgendein Thread mit Frist wartet (ein ungetakteter Call blockierte sonst ein `nanosleep`), Boot-Test meldet Deadlocks als FAILED |
 
 ## XOS — das erste OS auf Xernel
@@ -258,10 +263,17 @@ cargo xtask run --init /pfad/zu/xos-init.elf
 
 ## Portierung
 
-Xernel ist heute **x86_64-only**. Als zweites Target ist **aarch64** (QEMU
-`virt`) beschlossen — noch keine Zeile Code, siehe [Vision](vision.md) für den
-Umfang (Boot, MMU, EL0/EL1, GIC, PL011, virtio-mmio). Bis dahin gilt jede
-Aussage in diesem Dokument ausschließlich für x86_64.
+Seit 0.39 laufen **x86_64 und AArch64** mit demselben Kernel-Kern, demselben
+Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
+
+- Nur **QEMU `virt`** ist getestet; die Geräteadressen (UART, GIC, PCIe-ECAM,
+  I/O-Fenster) sind die von `virt` und stehen fest im HAL statt aus dem
+  Device Tree zu kommen. Echte Boards (Raspberry Pi, Apple, Server) brauchen
+  zuerst einen DTB-/ACPI-Leser.
+- QEMU muss mit `highmem=off` laufen (ECAM unter 1 GiB); xtask tut das.
+- Kein Framebuffer, keine Tastatur: Eingabe kommt über den PL011.
+- Wie auf x86 läuft der Kernel auf **einer** CPU, auch wenn mehrere da sind.
+- RISC-V ist weiterhin nur ein Stub.
 
 ## Noch offen
 

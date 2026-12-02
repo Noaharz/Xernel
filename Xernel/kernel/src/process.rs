@@ -30,16 +30,15 @@ const PAGE: u64 = 4096;
 const CAP_SLOTS: usize = 64;
 /// Highest user virtual address (exclusive). Used to validate user pointers.
 const USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000;
-/// PCI I/O-BAR window on the QEMU q35 machine. The root driver task is granted
-/// an `IoPort` capability over exactly this range — enough to reach virtio
-/// devices' legacy registers, but not the low system ports (PIC, PIT, CMOS, …).
-const PCI_IO_BASE: u16 = 0xc000;
-const PCI_IO_COUNT: u16 = 0x4000; // [0xc000, 0x10000)
-/// PCI memory-BAR window (the 32-bit MMIO hole on q35). The root driver task is
-/// granted an `IoMem` capability over exactly this range — it covers device
-/// BARs but NOT real RAM (which lives far below) or the kernel.
-const PCI_MMIO_BASE: u64 = 0xc000_0000;
-const PCI_MMIO_LEN: u64 = 0x4000_0000; // [0xc000_0000, 0x1_0000_0000)
+/// The PCI windows the root driver task gets capabilities over: the I/O-BAR
+/// window as an `IoPort` capability and the memory-BAR window as an `IoMem`
+/// capability. They cover device BARs but neither RAM, nor the kernel, nor the
+/// platform's own system devices; where they lie is the architecture's
+/// business (`arch::PCI_IO_WINDOW`, `arch::PCI_MMIO_WINDOW`).
+const PCI_IO_BASE: u16 = arch::PCI_IO_WINDOW.0;
+const PCI_IO_COUNT: u16 = arch::PCI_IO_WINDOW.1;
+const PCI_MMIO_BASE: u64 = arch::PCI_MMIO_WINDOW.0;
+const PCI_MMIO_LEN: u64 = arch::PCI_MMIO_WINDOW.1;
 /// DMA-allocation budget granted to the root driver task as an `Untyped`
 /// capability. Generous enough for real virtqueue/request buffers (tens of KiB),
 /// but bounded — a driver cannot pin unbounded physical memory for DMA.
@@ -212,7 +211,7 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
             return None;
         }
     }
-    let user_stack_top = (USER_STACK_VA + USER_STACK_PAGES * PAGE) - 8;
+    let user_stack_top = (USER_STACK_VA + USER_STACK_PAGES * PAGE) - 16 + xabi::ENTRY_SP_MOD16;
     let mut kstack = vec![0u64; KSTACK_WORDS];
     let ksp = arch::init_thread_stack(&mut kstack, trampoline);
     let kstack_top = kstack.as_ptr_range().end as u64 & !0xf;

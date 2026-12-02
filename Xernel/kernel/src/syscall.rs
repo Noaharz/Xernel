@@ -230,7 +230,8 @@ pub const SYS_UNTYPED_SPLIT: u64 = 45;
 pub const SYS_IMAGE_FIND: u64 = 46;
 /// `THREAD_CREATE(entry, stack_top, arg) -> tid` — a new thread in the
 /// caller's process (shared address space, caps, heap), starting at `entry`
-/// with `rsp = stack_top` and `arg` in `rdi`. `stack_top % 16` must be 8 —
+/// with `sp = stack_top` and `arg` in the first argument register. `stack_top
+/// % 16` must be `xabi::ENTRY_SP_MOD16` (x86_64: 8, AArch64: 0) —
 /// the System V state at a function's first instruction (as after a `call`),
 /// the same as for a process entry. At most 16 live threads.
 pub const SYS_THREAD_CREATE: u64 = 47;
@@ -344,7 +345,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.38.0";
+const KERNEL_VERSION: &str = "0.39.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -421,7 +422,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         }
         SYS_IMAGE_FIND => sys_image_find(args[0], args[1]),
         SYS_THREAD_CREATE => {
-            if args[0] >= USER_ADDR_MAX || args[1] >= USER_ADDR_MAX || args[1] % 16 != 8 {
+            if args[0] >= USER_ADDR_MAX || args[1] >= USER_ADDR_MAX || args[1] % 16 != xabi::ENTRY_SP_MOD16 {
                 u64::MAX
             } else {
                 crate::process::thread_create(args[0], args[1], args[2]).unwrap_or(u64::MAX)

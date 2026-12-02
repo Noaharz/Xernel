@@ -34,8 +34,17 @@ Stand 0.38.0: ein Fundament, keine vollständige libc. Verifiziert durch
 **printf:** Flags `- + space # 0`, Breite/Präzision (auch `*`), Längen
 `hh h l ll z j t`, Konvertierungen `d i u o x X c s p n %` und seit 0.37
 `f F e E g G` für `double`, korrekt gerundet (die Ziffern liefert `core::fmt`).
-C-Code ist soft-float (`-mgeneral-regs-only`): ein `double` reist als
-Bitmuster in einem Allzweckregister, Rechnen geht über compiler-rt-Routinen.
+Auf x86_64 ist C-Code soft-float (`-mgeneral-regs-only`): ein `double` reist
+als Bitmuster in einem Allzweckregister, Rechnen geht über compiler-rt-Routinen.
+Auf AArch64 (seit 0.39) gilt das normale AAPCS64 mit Hardware-FP: ein `double`
+kommt in einem Vektorregister, der Kernel sichert die FP-Register beim
+Kontextwechsel.
+
+**Plattformunterschiede (seit 0.39):** `char` ist auf AArch64 **vorzeichenlos**
+(wie überall auf Arm), auf x86_64 vorzeichenbehaftet; xlibc folgt dem
+(`types.rs`). `struct stat` und `struct dirent` haben auf beiden Architekturen
+dasselbe Layout (das von x86_64-glibc) — innerhalb von Xernel konsistent, aber
+auf AArch64 nicht binärgleich mit glibc.
 Nicht unterstützt: `%a`, `%Lf`. Eine nicht unterstützte Konvertierung wird
 wörtlich ausgegeben.
 
@@ -98,7 +107,10 @@ Konsole. Alle Exit-Codes 0 ⇒ `boot-test PASSED`.
 
 ## Ein C-Programm bauen
 
-`xtask` macht das für `userland/libctest` automatisch (`build_c_program`). Von Hand:
+`xtask` macht das für `userland/libctest` automatisch (`build_c_program`, für
+AArch64 mit `--arch aarch64`: Target `aarch64-xernel-user.json`, clang mit
+`--target=aarch64-unknown-none-elf -march=armv8-a -mno-outline-atomics`). Von
+Hand auf x86_64:
 
 ```sh
 # libxlibc.a bauen (aus Xernel/)

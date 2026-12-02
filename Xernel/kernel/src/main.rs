@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-#![feature(abi_x86_interrupt)]
+#![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 #![deny(unsafe_op_in_unsafe_fn)]
 // Early-stage kernel: much of the HAL surface and several subsystems (the
 // capability tables, the cooperative scheduler + IPC demo, the boot-test-only

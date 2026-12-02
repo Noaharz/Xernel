@@ -47,7 +47,15 @@ static THREADED: AtomicU32 = AtomicU32::new(0);
 fn current_tcb() -> *mut Tcb {
     let p: *mut Tcb;
     // SAFETY: only called once THREADED is set, i.e. FS base points at a TCB.
-    unsafe { core::arch::asm!("mov {}, fs:0", out(reg) p, options(nostack, readonly, preserves_flags)) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("mov {}, fs:0", out(reg) p, options(nostack, readonly, preserves_flags))
+    };
+    // AArch64: the thread pointer register holds the TCB address itself.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) p, options(nostack, nomem, preserves_flags))
+    };
     p
 }
 
@@ -186,7 +194,7 @@ pub unsafe extern "C" fn pthread_create(
         return EAGAIN;
     }
     // Top of stack, 16-aligned, minus 8: the state right after a `call`.
-    let top = ((stack as usize + size) & !15) - 8;
+    let top = ((stack as usize + size) & !15) - 16 + xabi::ENTRY_SP_MOD16 as usize;
     // SAFETY: `t` is fresh.
     unsafe {
         (*t).start = start;

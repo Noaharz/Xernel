@@ -6,16 +6,26 @@ diese Schnittstelle — der Kernel wird **nie** von Hand verändert.
 
 ## Aufruf-Konvention
 
-| | |
-|---|---|
-| Instruktion | `syscall` |
-| Nummer | `rax` |
-| Argumente | `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (Arg 1–6) |
-| Rückgabe | `rax` |
-| Zerstört | `rcx` und `r11` (durch die `syscall`-Instruktion) |
+Nummern, Argumente und Bedeutung sind auf jeder Architektur gleich; nur die
+Register unterscheiden sich.
 
-> Das 4. Argument liegt in `r10`, **nicht** `rcx` — `syscall` überschreibt `rcx`
-> mit der Rücksprungadresse.
+| | x86_64 | AArch64 (seit 0.39) |
+|---|---|---|
+| Instruktion | `syscall` | `svc #0` |
+| Nummer | `rax` | `x8` |
+| Argumente | `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (Arg 1–6) | `x0`–`x5` (Arg 1–6) |
+| Rückgabe | `rax` | `x0` |
+| Zerstört | `rcx` und `r11` (durch die `syscall`-Instruktion) | nichts außer `x0` |
+
+> x86_64: Das 4. Argument liegt in `r10`, **nicht** `rcx` — `syscall`
+> überschreibt `rcx` mit der Rücksprungadresse.
+
+**Stack beim Einsprung** (Programmstart und `THREAD_CREATE`): `sp % 16` ist
+`xabi::ENTRY_SP_MOD16` — auf x86_64 8 (wie nach einem `call`), auf AArch64 0.
+**Thread-Zeiger** (`SET_TLS`): x86_64 `fs`-Basis, AArch64 `TPIDR_EL0`.
+**Fehlervektor** (`FAULT_INFO`, Feld `vector`): x86_64 die Vektornummer (14 =
+#PF), AArch64 die Exception-Klasse aus `ESR_EL1` (0x24 = Data Abort aus EL0);
+`code` ist dort das ganze `ESR_EL1`. Portabel ist das Feld `kind`.
 
 ## Syscall-Tabelle
 
@@ -67,7 +77,7 @@ diese Schnittstelle — der Kernel wird **nie** von Hand verändert.
 | 44 | `REPLY` | reply_slot, msg_ptr, cap_slot | 0 / `u64::MAX` | Beantwortet den Call hinter der `Reply`-Cap (die dabei verbraucht wird). Gilt nur für genau diesen Call (pid + Sequenznummer); `u64::MAX`, wenn der Aufrufer weg oder schon beantwortet ist. |
 | 45 | `UNTYPED_SPLIT` | src_slot, dst_slot, bytes | 0 / `u64::MAX` | Verschiebt `bytes` Budget aus der `Untyped`-Cap in `src_slot` in eine neue `Untyped`-Cap in `dst_slot`. Die Summe bleibt gleich. |
 | 46 | `IMAGE_FIND` | name_ptr, len | Index / `u64::MAX` | Boot-Image-Index des Moduls mit diesem Dateinamen (z. B. `vfs.elf`) für `SPAWN`. Programme hängen damit nicht mehr an der Sortierung der Module. |
-| 47 | `THREAD_CREATE` | entry, stack_top, arg | tid / `u64::MAX` | Neuer Thread im eigenen Prozess: gleicher Adressraum, gleiche Caps, gleicher Heap; Start bei `entry` mit `rsp = stack_top` (`% 16 == 8`, wie nach einem `call`) und `arg` in `rdi`. Höchstens 16 lebende Threads pro Prozess. |
+| 47 | `THREAD_CREATE` | entry, stack_top, arg | tid / `u64::MAX` | Neuer Thread im eigenen Prozess: gleicher Adressraum, gleiche Caps, gleicher Heap; Start bei `entry` mit `sp = stack_top` (`% 16 == xabi::ENTRY_SP_MOD16`: x86_64 8, AArch64 0) und `arg` im ersten Argumentregister (`rdi` / `x0`). Höchstens 16 lebende Threads pro Prozess. |
 | 48 | `THREAD_EXIT` | code | — / `u64::MAX` | Beendet den aufrufenden Thread. Der Hauptthread darf nicht (`u64::MAX`): er beendet den Prozess mit `EXIT`, was alle Threads mitnimmt. `EXIT`, ein Absturz und `KILL` beenden immer die ganze Thread-Gruppe. |
 | 49 | `THREAD_JOIN` | tid | Exit-Code / `u64::MAX` | Wartet (echt blockierend) auf einen Thread des eigenen Prozesses. |
 | 50 | `SET_TLS` | base | 0 / `u64::MAX` | Setzt den Thread-Zeiger (x86_64: FS-Base) des aufrufenden Threads; wird bei jedem Wechsel mitgeschaltet. |
@@ -113,7 +123,7 @@ sodass `WAIT_PID` "abgestürzt" von "regulär beendet" unterscheidet.
 
 Die Nummern oben stehen maschinenlesbar in `libs/xabi/src/nr.rs`; der Kernel
 prüft beim Bauen per `const`-Assert, dass seine eigenen Konstanten damit
-übereinstimmen. `xabi::syscall::raw` enthält die `syscall`-Instruktion,
+übereinstimmen. `xabi::syscall::raw` enthält die Syscall-Instruktion je Architektur,
 `xstd` sichere Rust-Wrapper darüber, `xlibc` die C-Schicht (siehe
 [xlibc](xlibc.md)). Wer ein Programm schreibt, nimmt eine dieser Schichten; die
 Vorlage unten zeigt, was darunter passiert.

@@ -440,7 +440,7 @@ static void test_native_api(void) {
               kind == XERNEL_FAULT_PAGE && (long)fpid == pid,
           "Selbstanmeldung: Absturzmeldung kommt an");
     check(cap != XERNEL_NO_CAP && xernel_fault_info(cap, &f) == 0 && f.addr == 0x50000000 &&
-              f.vector == 14,
+              f.vector == XERNEL_VECTOR_PAGE_FAULT,
           "xernel_fault_info: Adresse + Vektor");
     check(xernel_wait(child) == 256, "Absturz-Kind: Exit 256");
     printf("   [libctest] Absturzbericht per Selbstanmeldung: pid %ld, Art %lu, Adresse %#lx, ip %#lx\n",

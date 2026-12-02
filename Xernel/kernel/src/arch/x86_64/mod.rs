@@ -54,6 +54,14 @@ static MP: MpRequest = MpRequest::new(0);
 #[link_section = ".requests_end_marker"]
 static REQS_END: RequestsEndMarker = RequestsEndMarker::new();
 
+/// PCI I/O-BAR window on the QEMU q35 machine (`[0xc000, 0x10000)`): enough
+/// to reach virtio devices' legacy registers, but not the low system ports
+/// (PIC, PIT, CMOS, …).
+pub const PCI_IO_WINDOW: (u16, u16) = (0xc000, 0x4000);
+/// PCI memory-BAR window: the 32-bit MMIO hole on q35
+/// (`[0xc000_0000, 0x1_0000_0000)`), far above RAM.
+pub const PCI_MMIO_WINDOW: (u64, u64) = (0xc000_0000, 0x4000_0000);
+
 pub fn init() {
     // Serial first: it has no dependencies and gives us a voice for diagnosing
     // everything that follows (including a base-revision mismatch).

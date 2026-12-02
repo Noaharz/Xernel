@@ -60,8 +60,10 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
     notification.rs Notification-Objekte (SIGNAL/WAIT, Readiness)
     elf.rs         ELF-Loader (lädt das init-Image)
     mm/, mm.rs     Frame-Allocator + Paging-Glue
-    arch/x86_64/   die echte Architektur (paging, vspace, syscall-Entry, gdt …)
-    arch/aarch64, arch/riscv64   nur Stubs (unimplemented)
+    arch/x86_64/   x86_64-HAL (paging, vspace, syscall-Entry, gdt …)
+    arch/aarch64/  AArch64-HAL (seit 0.39): mmu, trap (Vektoren, svc,
+                   Kontextwechsel), gic (GICv3 + Timer), uart (PL011)
+    arch/riscv64   nur Stub (unimplemented)
   libs/
     xabi/          die ABI-KONSTANTEN, von Kernel UND Userland geteilt
                    (z. B. CapType lebt in xabi/src/cap.rs)
@@ -131,6 +133,10 @@ Hinweise:
   blockiert) als `DEADLOCK … FAILED` gemeldet — vorher hieß das fälschlich
   „all processes exited“ und konnte mit dem ungesetzten Exit-Code 0 des Root
   durchgehen.
+- **Beide Architekturen testen (seit 0.39):** `… run --test` (x86_64) UND
+  `… run --arch aarch64 --test` (QEMU `virt`, UEFI-Firmware aus der
+  QEMU-Installation oder `XERNEL_AARCH64_FW`). Eine Änderung ist erst fertig,
+  wenn beide `PASSED` melden.
 - Der Build braucht **clang** (für `userland/libctest` und `servers/crashd`).
 - **Fremde Programme testen:** `cargo run --package xtask --release -- run --test
   --app <elf>` (mehrfach möglich). init startet sie nach libctest unter dem vollen
@@ -276,7 +282,7 @@ Die schweren *Konzepte* sind erledigt; das hier ist überwiegend Muster-Arbeit.
 | 9 | **xlibc ausbauen**: `open/read/close` über einen Datei-Server mit fd-Protokoll, argv-Transport in `SPAWN` (printf-Gleitkomma seit 0.37) | mittel | libs/xlibc, servers/vfs | ein C-Programm liest eine Datei aus XernelFS per `fopen` |
 | 6 | **Cap-Revocation + Unmap**: `Frame`-Caps zurücknehmen, geteilte VAs freigeben (heute nur monoton hoch) | hoch (Kernel) | syscall.rs, cap.rs, paging | ein freigegebener Frame ist nicht mehr mappbar |
 | 7 | **`SPAWN` ausbauen**: Eltern/Kind, `wait`/Exit-Status, Caps gezielt mitgeben | mittel | process.rs, syscall.rs | Root erfährt den Exit-Code eines Kindes |
-| 8 | **Andere Arch**: `arch/aarch64` oder `arch/riscv64` aus dem Stub füllen | sehr hoch | arch/* | bootet auf QEMU-virt |
+| ~~8~~ | ~~Andere Arch~~ **AArch64 ERLEDIGT (0.39.0)**: voller Boot-Test auf QEMU `virt`. Offen: Device Tree statt fester `virt`-Adressen, RISC-V | — | — | — |
 
 **Wenn du dir unsicher bist, welches Ticket:** nimm das oberste, das noch nicht
 erledigt ist (prüfe `status.md` und `history/`).
@@ -367,6 +373,17 @@ nicht pushen, melden.
 - **Hängende Tests:** `--test` bricht nach 300 s ab (`XERNEL_TEST_TIMEOUT=<s>`)
   und meldet `FAILED (timeout …)`. Zum Eingrenzen Prüfungen kurz einzeln
   ausgeben lassen.
+- **Architektur-Annahmen in Tests (seit 0.39):** Prüfungen dürfen keine
+  x86-Konstanten fest erwarten (Port 0x70, Vektor 14, `rsp % 16 == 8`). Die
+  ABI-Unterschiede stehen in `xabi` (`ENTRY_SP_MOD16`) bzw. in
+  `<xernel/fault.h>` (`XERNEL_VECTOR_PAGE_FAULT`); portabel ist `kind`.
+  In C ist `char` auf AArch64 **vorzeichenlos**.
+- **Arm-Kernel ist soft-float, Arm-Userland hard-float.** Der Kernel darf
+  keine FP-Register anfassen (Target `aarch64-xernel.json` verbietet es);
+  `trap::switch` sichert q0–q31/FPCR/FPSR des Userlands. Neuer Code, der
+  den Kontext wechselt, muss das auch tun.
+- **Code-Seiten auf Arm:** wer Code in User-Seiten schreibt, muss danach den
+  I-Cache synchronisieren (`vspace_map` mit `executable` tut das).
 - **Arbeitsverzeichnis driftet** nach `git`-Befehlen zur Repo-Wurzel → Cargo
   findet `Cargo.toml` nicht. Immer mit `cd <repo>/Xernel &&` absichern.
 - **Versionsnummern divergieren:** GitHub-Release-Versionen ≠ interne Phasen-

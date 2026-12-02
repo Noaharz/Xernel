@@ -1,0 +1,202 @@
+================================================================================
+0.39.0 — AARCH64 ALS ZIELARCHITEKTUR: DERSELBE BOOT-TEST AUF ARM
+================================================================================
+
+Zeitraum:      2026-12-02
+Ergebnis:      Xernel laeuft auf ARM (AArch64, QEMU `virt`, Cortex-A72, GICv3,
+               UEFI) — nicht als Kernel-Demo, sondern mit dem vollen System:
+               virtio-blk + XernelFS, virtio-net mit DHCP und TCP, Namensdienst,
+               vfs, crashd, Threads, Fehlerkanal und libctest 157/157. Derselbe
+               Quellcode, derselbe Boot-Test, beide Architekturen gruen.
+               Nebenbei: der Boot-Test meldet fehlende Hardware und eine
+               durchgelassene Capability-Pruefung jetzt als FAILED (vorher:
+               still gruen).
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+"Universell" hiess bisher: ein Kernel fuer x86_64. ARM ist die Architektur
+der meisten Rechner der Welt (Telefone, Boards, Apple, Server). Ein
+Fundament, das nur auf einer CPU-Familie laeuft, ist keins.
+
+Der Port ist zugleich der haerteste Test fuer die Schichtung: die
+Arch-Schnittstelle (arch/mod.rs) hat genau eine Liste von Funktionen, und
+alles darueber — Prozesse, Capabilities, IPC, Scheduler, Syscalls — muss ohne
+eine Zeile x86-Wissen auskommen. Ergebnis: der Kern brauchte keine einzige
+logische Aenderung. Was sich aendern musste, waren Stellen, an denen
+x86-Annahmen in *Tests und ABI-Details* steckten (siehe unten) — genau die
+Stellen, die ein zweites Target sichtbar machen soll.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. HAL kernel/src/arch/aarch64/ (bisher ein leerer Stub)
+
+   mmu.rs   4-KiB-Granule, 48 Bit, 4 Ebenen. Die Hardware trennt selbst:
+            TTBR1 = obere Haelfte (Kernel, HHDM — von Limine, fuer alle
+            gleich), TTBR0 = untere Haelfte pro Prozess. Ein Adressraum ist
+            also nur eine L0-Tabelle; beim Wechsel wird TTBR0 geschrieben und
+            `tlbi aside1is` verwirft nur die nicht-globalen (nG) User-Eintraege.
+            Geraete-Fenster: ein 1-GiB-Block bei 0xffff_fe00_0000_0000 bildet
+            PA [0, 1 GiB) als Device-nGnRnE ab (UART, GIC, PCIe-ECAM, I/O).
+            Die L1-Tabelle dafuer liegt im Kernel-BSS, ihre PA liefert `at
+            s1e1r` — so steht die Konsole, bevor der Frame-Allocator existiert.
+            MAIR-Indizes werden zur Laufzeit gesucht (Limine legt sie fest).
+            user_range_ok fragt die MMU selbst: `at s1e0r`/`at s1e0w` uebersetzt
+            wie ein EL0-Zugriff, Rechte inklusive.
+            Ausfuehrbare User-Seiten: I-Cache-Synchronisation (dc cvau/ic ivau),
+            weil der Loader Code ueber die Daten-Seite (HHDM) schreibt.
+
+   trap.rs  Vektortabelle (16 Eintraege, global_asm). Jede Exception legt
+            einen TrapFrame (x0–x30, sp_el0, elr, spsr = 272 Byte) auf den
+            Kernel-Stack. EL0-synchron mit EC 0x15 = Syscall:
+                x0 = dispatch(x8, [x0..x5])
+            jede andere EL0-Exception -> fault_exit (Art aus der
+            Exception-Klasse, `vector` = EC, `code` = ESR). EL0-IRQ = Timer
+            -> yield_now (Praeemption). Ein Vorteil gegenueber x86: SP_EL1 ist
+            von selbst der Kernel-Stack des laufenden Prozesses — er bleibt beim
+            eret stehen — es muss pro Wechsel kein TSS-Feld gepatcht werden.
+            switch(): sichert x19–x30, sp UND q0–q31/FPCR/FPSR (624 Byte). Der
+            Kernel ist soft-float, das Userland hard-float — der Wechsel ist
+            die einzige Stelle, an der fremder User-Code auf die CPU kommt.
+
+   gic.rs   GICv3 (Distributor, Redistributor, CPU-Interface ueber
+            Systemregister, per Encoding geschrieben) und der virtuelle
+            Generic Timer (PPI 27). Die Uhr braucht keine Kalibrierung:
+            CNTFRQ nennt die Frequenz, CLOCK_NS = CNTVCT * 1e9 / CNTFRQ.
+
+   uart.rs  PL011 bei 0x0900_0000.
+
+   mod.rs   Limine-Requests, die volle HAL-Liste. PCI: Konfiguration ueber
+            ECAM (0x3f00_0000), "Ports" ueber das I/O-Fenster der
+            PCIe-Bruecke (0x3eff_0000 + port) — damit laufen die virtio-
+            Treiber aus init unveraendert. Testende per Semihosting SYS_EXIT
+            (QEMU gibt den Code als eigenen Exit-Status weiter).
+
+2. Fallen, die der Boot zeigte
+
+   - Limine springt mit SPSel=0 in den Kernel (EL1 auf SP_EL0). Die erste
+     Exception wechselte auf das nie gesetzte SP_EL1 und schrieb nach
+     0xffffffff80121000. Fix: als Erstes `msr spsel, #1` mit gleichem sp.
+   - Der Timer driftete: 20 Ticks = 245 ms statt 200 ms. Ursache: Nachladen
+     relativ (TVAL) zur Bearbeitungszeit, jede Interrupt-Latenz addiert sich.
+     Fix: absolutes Raster (CVAL = letzte Frist + Intervall), verpasste
+     Intervalle werden mitgezaehlt. Danach 199 488 us.
+
+3. ABI-Unterschiede benannt statt versteckt
+
+   - libs/xabi: `ENTRY_SP_MOD16` (sp % 16 beim Einsprung: x86 8 wegen des
+     gepushten Ruecksprungs, AArch64 0). Kernel (Main-Stack, THREAD_CREATE-
+     Pruefung) und xlibc-pthread nutzen ihn statt einer festen 8.
+   - libs/xabi::syscall::raw fuer aarch64 (`svc #0`, x8 = Nummer).
+   - xlibc: `c_char` ist auf AArch64 u8 (C-char ist dort vorzeichenlos);
+     printf liest einen double auf Arm als f64 aus va_list (Vektorregister),
+     auf x86 weiter als Bitmuster; pthread liest TPIDR_EL0 statt fs:0.
+   - <xernel/fault.h>: XERNEL_VECTOR_PAGE_FAULT (x86 14, Arm 0x24).
+   - PCI-Fenster der Root-Caps sind Arch-Konstanten
+     (arch::PCI_IO_WINDOW / PCI_MMIO_WINDOW): q35 [0xc000,+0x4000) bzw.
+     [0xc000_0000,+1 GiB); virt [0,0xffff) bzw. [0x1000_0000,+0x2eff_0000).
+
+4. Build: targets/aarch64-xernel.json (Kernel, soft-float, strict-align),
+   targets/aarch64-xernel-user.json (Userland, NEON/FP), kernel/linker-
+   aarch64.ld. xtask: `--arch aarch64` waehlt User-Target und clang-Flags,
+   baut ein eigenes ISO (limine-uefi-cd.bin enthaelt BOOTAA64.EFI schon),
+   startet `qemu-system-aarch64 -M virt,gic-version=3,highmem=off` mit edk2
+   als Firmware, virtio-scsi-CD, virtio-blk-Disk und virtio-net (SLIRP mit
+   TCP-Echo wie auf x86).
+
+5. Den Test ehrlicher gemacht (alle Architekturen)
+
+   Der erste Arm-Lauf ohne PCI meldete PASSED: init fand keine Hardware,
+   druckte "Hardware fehlt" und beendete sich mit 0 — Dienste und libctest
+   liefen nie. Jetzt: fehlende Hardware = Root-Exit 1. Ebenso machten die
+   Capability-Pruefungen (Port/IoMem/DMA ausserhalb der Cap) und die
+   Grant-Demo bei einem Fehler nur Text, den Test aber nicht rot; jetzt
+   setzen sie root_status.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --arch aarch64 --release --test)
+--------------------------------------------------------------------------------
+
+[xernel] hello, xernel — arch=aarch64, build=release
+[xernel] timer: 5 ticks
+[xernel] cap: self-test ok
+[xernel] vspace: self-test ok
+[xernel] image 0: init.elf (51856 bytes)
+ PCI-Scan (Bus 0):
+   dev 1: vendor 0x1af4 device 0x1004   <- VIRTIO
+   dev 2: vendor 0x1af4 device 0x1001   <- VIRTIO
+   dev 3: vendor 0x1af4 device 0x1000   <- VIRTIO
+ virtio-blk @ I/O 0x0000
+ virtio-net @ I/O 0x00c0, MAC 52:54:00:12:34:56
+   port_in(0xffff)  -> VERWEIGERT (keine IoPort-Cap) — korrekt
+   20 Ticks: CLOCK_NS +199488 us, erwartet ~200000 us — ok
+[xernel] user fault: EC 0x24 ISS 0x5 at pc=0x400114 addr=0x50000000
+   FAULT_INFO: Adresse 0x50000000, ip 0x00400114, Vektor 36, Exit-Code 256
+   Fehlerkanal — ok
+   [libctest] Xernel 0.39.0 aarch64, 2 CPU(s), "Arm Cortex-A72", Uhr-Aufloesung 16 ns
+   [libctest] 157/157 Pruefungen bestanden
+ Service-Host: IP erhalten: 10.0.2.15
+[Client] Socket 0 Echo: "HELLO FROM SOCKET 0
+[Client] Socket 1 Echo: "HELLO FROM SOCKET 1
+[xernel] boot-test: ok
+xtask: boot-test PASSED
+
+Und x86_64 unveraendert (cargo xtask run --test):
+   [libctest] Xernel 0.39.0 x86_64, 2 CPU(s), "QEMU Virtual CPU version 2.5+", Uhr-Aufloesung 17 ns
+   [libctest] 157/157 Pruefungen bestanden
+xtask: boot-test PASSED
+
+Gegenprobe: PAGE_FAULT_VECTOR in init auf Arm absichtlich auf 14 gesetzt ->
+   Fehlerkanal — FEHLER
+[xernel] boot-test: root exited with Some(1) — FAILED
+Error: boot-test FAILED (qemu exit code Some(1))
+(Semihosting-Exit traegt das Urteil also wirklich bis zu xtask.)
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Nur QEMU `virt` getestet. Die Geraeteadressen (PL011, GIC, ECAM, I/O-
+  Fenster) stehen fest im HAL; echte Boards brauchen zuerst einen Device-Tree-
+  bzw. ACPI-Leser. Auf echter Hardware ist nichts verifiziert.
+- `highmem=off` ist Pflicht (ECAM unter 1 GiB, im Geraete-Fenster).
+- Eine CPU wird benutzt (wie auf x86); SMP fehlt auf beiden Architekturen.
+- Kein Framebuffer, keine Tastatur auf Arm: Eingabe = PL011 (Polling).
+- Syscalls laufen mit maskierten Interrupts (wie auf x86).
+- `--kvm` auf Arm (hvf) ist eingebaut, aber ungetestet.
+- struct stat/dirent haben auf Arm das x86_64-glibc-Layout: konsistent in
+  Xernel, aber nicht binaergleich mit glibc-aarch64.
+- RISC-V bleibt ein Stub.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/arch/aarch64/mod.rs     -> volle HAL (statt Stub)
+Xernel/kernel/src/arch/aarch64/mmu.rs     -> neu: Seitentabellen, Geraete-Fenster
+Xernel/kernel/src/arch/aarch64/trap.rs    -> neu: Vektoren, svc, EL0, switch
+Xernel/kernel/src/arch/aarch64/gic.rs     -> neu: GICv3 + Generic Timer
+Xernel/kernel/src/arch/aarch64/uart.rs    -> neu: PL011
+Xernel/kernel/src/arch/{mod,x86_64/mod,riscv64/mod}.rs -> PCI_IO/MMIO_WINDOW
+Xernel/kernel/src/process.rs              -> Fenster aus arch, ENTRY_SP_MOD16
+Xernel/kernel/src/syscall.rs              -> THREAD_CREATE-Pruefung, 0.39.0
+Xernel/kernel/src/main.rs                 -> abi_x86_interrupt nur auf x86
+Xernel/kernel/linker-aarch64.ld           -> neu
+Xernel/targets/aarch64-xernel.json        -> neu (Kernel)
+Xernel/targets/aarch64-xernel-user.json   -> neu (Userland)
+Xernel/libs/xabi/src/{lib,syscall}.rs     -> ENTRY_SP_MOD16, svc-Syscall
+Xernel/libs/xlibc/src/{types,stdio,pthread}.rs -> char, double, TLS
+Xernel/libs/xlibc/include/xernel/fault.h  -> XERNEL_VECTOR_PAGE_FAULT
+Xernel/userland/init/src/main.rs          -> svc-Syscalls, Tests arch-neutral
+                                             und ehrlich rot
+Xernel/userland/libctest/main.c           -> Vektor-Erwartung per Makro
+Xernel/xtask/src/main.rs                  -> --arch aarch64 (Build + QEMU)
+docs/book/src/{status,syscalls,xlibc}.md, AGENTS.md

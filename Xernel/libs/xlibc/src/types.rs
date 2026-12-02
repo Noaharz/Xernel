@@ -1,8 +1,12 @@
-//! C scalar types as the x86_64 System V ABI defines them (the ABI the C side
-//! is compiled for). Kept explicit so the C headers and this crate agree by
-//! construction.
+//! C scalar types as the LP64 ABIs define them (x86_64 System V, AArch64
+//! AAPCS64 — the ABIs the C side is compiled for). Kept explicit so the C
+//! headers and this crate agree by construction. The one difference between
+//! the two: plain `char` is signed on x86_64 and unsigned on AArch64.
 
+#[cfg(target_arch = "x86_64")]
 pub type c_char = i8;
+#[cfg(not(target_arch = "x86_64"))]
+pub type c_char = u8;
 pub type c_int = i32;
 pub type c_uint = u32;
 pub type c_long = i64;

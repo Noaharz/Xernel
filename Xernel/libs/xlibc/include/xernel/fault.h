@@ -19,9 +19,18 @@ struct xernel_fault {
     uint64_t kind;    /* XERNEL_FAULT_* */
     uint64_t addr;    /* data address for PAGE, else 0 */
     uint64_t ip;      /* instruction pointer */
-    uint64_t code;    /* CPU error code */
-    uint64_t vector;  /* architecture exception number (x86: 14 = #PF) */
+    uint64_t code;    /* CPU error code (AArch64: the full ESR_EL1) */
+    uint64_t vector;  /* architecture exception number, see below */
 };
+
+/* The `vector` a user page fault reports: x86 vector 14 (#PF); AArch64
+ * exception class 0x24 (data abort from a lower exception level). `kind` is
+ * the portable field; `vector` is for architecture-aware tools. */
+#if defined(__x86_64__)
+#define XERNEL_VECTOR_PAGE_FAULT 14
+#elif defined(__aarch64__)
+#define XERNEL_VECTOR_PAGE_FAULT 0x24
+#endif
 
 /* Supervisor: report faults of the child in `proc` to `ep`. */
 int xernel_fault_set(xernel_slot_t proc, xernel_slot_t ep);

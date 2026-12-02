@@ -1,57 +1,207 @@
-//! AArch64 HAL — placeholder.
+//! AArch64 HAL — QEMU `virt` (Cortex-A class, GICv3, PL011), booted by
+//! Limine via UEFI.
 //!
-//! Implemented from phase 2 onwards (Raspberry Pi 4/5, Apple Silicon, AR
-//! glasses with Cortex-A class SoCs).
+//! Exactly the surface `arch/mod.rs` declares. What is machine-specific (the
+//! physical addresses of UART and GIC) is the QEMU `virt` layout today; real
+//! boards will read it from the device tree.
 
-pub fn init() {}
+mod gic;
+mod mmu;
+mod trap;
+mod uart;
 
-pub fn serial_write(_s: &str) {}
+use limine::request::{HhdmRequest, MemmapRequest, ModulesRequest, MpRequest};
+use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
-pub fn halt_forever() -> ! {
-    loop {
-        // SAFETY: `wfi` is unprivileged-safe in EL1 and idles until an IRQ.
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[used]
+#[link_section = ".requests_start_marker"]
+static REQS_START: RequestsStartMarker = RequestsStartMarker::new();
+
+#[used]
+#[link_section = ".requests"]
+static BASE_REVISION: BaseRevision = BaseRevision::with_revision(2);
+
+#[used]
+#[link_section = ".requests"]
+static HHDM: HhdmRequest = HhdmRequest::new();
+
+#[used]
+#[link_section = ".requests"]
+static MEMMAP: MemmapRequest = MemmapRequest::new();
+
+#[used]
+#[link_section = ".requests"]
+static MODULES: ModulesRequest = ModulesRequest::new();
+
+#[used]
+#[link_section = ".requests"]
+static MP: MpRequest = MpRequest::new(0);
+
+#[used]
+#[link_section = ".requests_end_marker"]
+static REQS_END: RequestsEndMarker = RequestsEndMarker::new();
+
+pub fn init() {
+    // Limine enters with SPSel = 0 (EL1 running on SP_EL0). Exceptions taken
+    // to EL1 switch to SP_EL1, which nobody set up. Move onto SP_EL1 with the
+    // very same value, so the stack continues seamlessly and every later
+    // exception (and `eret` to EL0, which uses SP_EL0 for the user) is sane.
+    // SAFETY: `sp` keeps its value across the switch; only the register
+    // backing it changes.
+    unsafe {
+        core::arch::asm!("mov {t}, sp", "msr spsel, #1", "mov sp, {t}", t = out(reg) _, options(nomem));
     }
+    // The device window first: the UART lives in it.
+    mmu::init(hhdm_offset());
+    if !BASE_REVISION.is_supported() {
+        crate::println!("[xernel] FATAL: Limine base revision 2 unsupported");
+        halt_forever();
+    }
+    trap::init();
 }
 
-pub fn exit(_success: bool) -> ! {
-    halt_forever()
+pub fn serial_write(s: &str) {
+    uart::write_str(s);
 }
 
 pub fn hhdm_offset() -> u64 {
-    0
+    HHDM.response().expect("HHDM response missing").offset
 }
 
 pub fn usable_regions() -> impl Iterator<Item = (u64, u64)> {
-    core::iter::empty()
+    let response = MEMMAP.response().expect("memmap response missing");
+    response.entries().iter().filter_map(|e| {
+        (e.type_ == limine::memmap::MEMMAP_USABLE).then_some((e.base, e.base + e.length))
+    })
 }
 
 pub fn paging_selftest() -> bool {
-    true
+    mmu::kernel_selftest()
 }
 
-pub fn init_module() -> Option<&'static [u8]> {
-    None
+fn basename(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((_, name)) => name,
+        None => path,
+    }
+}
+
+/// Boot modules in a stable order: `init.elf` first, the rest by name (see
+/// the x86_64 HAL for why the order is imposed, not inherited).
+fn ordered() -> alloc::vec::Vec<&'static limine::file::File> {
+    let Some(response) = MODULES.response() else {
+        return alloc::vec::Vec::new();
+    };
+    let mut v: alloc::vec::Vec<&'static limine::file::File> = response.modules().iter().copied().collect();
+    v.sort_unstable_by_key(|f| {
+        let name = basename(f.path());
+        (name != "init.elf", name)
+    });
+    v
 }
 
 pub fn module_count() -> usize {
-    0
+    ordered().len()
 }
 
-pub fn module_by_index(_index: usize) -> Option<&'static [u8]> {
-    None
+pub fn module_by_index(index: usize) -> Option<&'static [u8]> {
+    ordered().get(index).map(|f| f.data())
 }
 
-pub fn module_name(_index: usize) -> Option<&'static str> {
-    None
+pub fn module_name(index: usize) -> Option<&'static str> {
+    ordered().get(index).map(|f| basename(f.path()))
 }
 
-pub fn keyboard_read(_buf: &mut [u8]) -> usize {
-    0
+pub fn init_module() -> Option<&'static [u8]> {
+    module_by_index(0)
 }
 
-pub fn keyboard_read_nb(_buf: &mut [u8]) -> usize {
-    0
+/// GIC + timer, then unmask IRQs — as on x86, boot code runs with interrupts
+/// on (an IRQ at EL1 only ticks). Every exception entry masks them again, so
+/// syscalls run masked; EL0 always runs unmasked (SPSR).
+pub fn enable_interrupts() {
+    gic::init();
+    // SAFETY: vectors and GIC are ready.
+    unsafe { core::arch::asm!("msr daifclr, #2", options(nomem, nostack)) };
+}
+
+pub fn timer_ticks() -> u64 {
+    gic::ticks()
+}
+
+pub fn clock_ns() -> u64 {
+    gic::clock_ns()
+}
+
+pub fn clock_resolution_ns() -> u64 {
+    gic::resolution_ns()
+}
+
+pub fn tick_ns() -> u64 {
+    gic::tick_ns()
+}
+
+pub fn cpu_count() -> u64 {
+    MP.response().map_or(1, |r| r.cpus().len() as u64)
+}
+
+/// A readable CPU name from `MIDR_EL1` (Arm has no brand string).
+pub fn cpu_name(out: &mut [u8; 48]) -> usize {
+    let midr: u64;
+    // SAFETY: reading an identification register.
+    unsafe { core::arch::asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    let implementer = (midr >> 24) & 0xff;
+    let part = (midr >> 4) & 0xfff;
+    let name: &str = match (implementer, part) {
+        (0x41, 0xd03) => "Arm Cortex-A53",
+        (0x41, 0xd04) => "Arm Cortex-A35",
+        (0x41, 0xd05) => "Arm Cortex-A55",
+        (0x41, 0xd07) => "Arm Cortex-A57",
+        (0x41, 0xd08) => "Arm Cortex-A72",
+        (0x41, 0xd0b) => "Arm Cortex-A76",
+        (0x41, 0xd0c) => "Arm Neoverse-N1",
+        (0x41, 0xd40) => "Arm Neoverse-V1",
+        (0x41, 0xd49) => "Arm Neoverse-N2",
+        (0x41, _) => "Arm (unknown core)",
+        (0x61, _) => "Apple",
+        (0x00, _) => "QEMU max",
+        _ => "AArch64 CPU",
+    };
+    let n = name.len().min(48);
+    out[..n].copy_from_slice(&name.as_bytes()[..n]);
+    n
+}
+
+/// The console is the UART on Arm: "keyboard" input is serial input.
+pub fn keyboard_read(buf: &mut [u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    loop {
+        let n = keyboard_read_nb(buf);
+        if n > 0 {
+            return n;
+        }
+        idle_once();
+    }
+}
+
+pub fn keyboard_read_nb(buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < buf.len() {
+        match uart::read_byte() {
+            Some(b) => {
+                buf[n] = if b == b'\r' { b'\n' } else { b };
+                n += 1;
+            }
+            None => break,
+        }
+    }
+    n
+}
+
+pub fn keyboard_selftest() -> bool {
+    true // no scancode decoder on Arm: the UART delivers bytes
 }
 
 pub fn framebuffer_info() -> Option<[u64; 5]> {
@@ -59,102 +209,179 @@ pub fn framebuffer_info() -> Option<[u64; 5]> {
 }
 
 pub fn vspace_new() -> Option<u64> {
-    None
+    mmu::new_space()
 }
-pub fn vspace_map(_space: u64, _virt: u64, _phys: u64, _writable: bool, _executable: bool) -> bool {
-    false
+
+pub fn vspace_map(space: u64, virt: u64, phys: u64, writable: bool, executable: bool) -> bool {
+    let ok = mmu::map_user(space, virt, phys, writable, executable);
+    if ok && executable {
+        // Code is written through the HHDM (the data side); make it fetchable.
+        mmu::sync_icache(phys + mmu::hhdm(), 4096);
+    }
+    ok
 }
-pub fn vspace_alloc_map(_space: u64, _virt: u64, _writable: bool, _executable: bool) -> bool {
-    false
+
+pub fn vspace_alloc_map(space: u64, virt: u64, writable: bool, executable: bool) -> bool {
+    let Some(pa) = crate::mm::frame::alloc() else {
+        return false;
+    };
+    // SAFETY: a fresh frame, mapped by the HHDM.
+    unsafe { core::ptr::write_bytes((pa + mmu::hhdm()) as *mut u8, 0, 4096) };
+    vspace_map(space, virt, pa, writable, executable)
 }
-pub unsafe fn vspace_switch(_space: u64) {}
+
+/// # Safety
+/// `space` must come from [`vspace_new`].
+pub unsafe fn vspace_switch(space: u64) {
+    // SAFETY: forwarded.
+    unsafe { mmu::switch(space) }
+}
+
+pub fn vspace_phys(space: u64, virt: u64) -> Option<u64> {
+    mmu::phys_of(space, virt)
+}
+
 pub fn vspace_current() -> u64 {
-    0
+    mmu::current()
 }
+
 pub fn vspace_selftest() -> bool {
-    true
-}
-pub fn set_kernel_stack(_top: u64) {}
-pub fn pci_config_read(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> u32 {
-    0xFFFF_FFFF
-}
-pub fn map_user_device(_virt: u64, _phys: u64) -> bool {
-    false
-}
-pub fn port_in(_port: u16, _size: u8) -> u32 {
-    0xFFFF_FFFF
-}
-pub fn port_out(_port: u16, _size: u8, _value: u32) {}
-
-pub fn keyboard_selftest() -> bool {
-    true
+    mmu::space_selftest()
 }
 
-pub fn enable_interrupts() {}
-
-pub fn timer_ticks() -> u64 {
-    0
+pub fn set_kernel_stack(top: u64) {
+    trap::set_kernel_stack(top);
 }
 
-/// Not implemented on this architecture yet: no calibrated clock.
-pub fn clock_ns() -> u64 {
-    0
+/// QEMU `virt` PCIe host (run with `highmem=off`, so ECAM sits low): the
+/// configuration space of every function, memory-mapped (ECAM, 16 buses).
+const PCIE_ECAM: u64 = 0x3f00_0000;
+/// The PCI I/O space: Arm has no port instructions, the host bridge
+/// translates accesses to this 64 KiB MMIO window into I/O cycles.
+const PCIE_PIO: u64 = 0x3eff_0000;
+
+/// The whole PCI I/O space (`[0, 0xffff)`): there are no legacy system ports
+/// on Arm, firmware places I/O BARs anywhere in it.
+pub const PCI_IO_WINDOW: (u16, u16) = (0x0000, 0xffff);
+/// The 32-bit PCI memory window of QEMU `virt` (`[0x1000_0000, 0x3eff_0000)`),
+/// below RAM (which starts at 1 GiB).
+pub const PCI_MMIO_WINDOW: (u64, u64) = (0x1000_0000, 0x2eff_0000);
+
+pub fn pci_config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    if bus >= 16 || dev >= 32 || func >= 8 {
+        return 0xFFFF_FFFF;
+    }
+    let addr = PCIE_ECAM
+        + (u64::from(bus) << 20)
+        + (u64::from(dev) << 15)
+        + (u64::from(func) << 12)
+        + u64::from(offset & 0xfc);
+    // SAFETY: inside the ECAM region of the device window; config reads have
+    // no side effects.
+    unsafe { (mmu::device_va(addr) as *const u32).read_volatile() }
 }
 
-pub fn tick_ns() -> u64 {
-    0
+pub fn map_user_device(virt: u64, phys: u64) -> bool {
+    mmu::map_user_device(virt, phys)
 }
 
-pub fn clock_resolution_ns() -> u64 {
-    0
+/// "Port" I/O through the PCI host bridge's I/O window.
+pub fn port_in(port: u16, size: u8) -> u32 {
+    let va = mmu::device_va(PCIE_PIO + u64::from(port));
+    // SAFETY: inside the PIO window of the device window (device memory);
+    // the caller holds an IoPort capability for `port` (checked in syscall).
+    unsafe {
+        match size {
+            1 => u32::from((va as *const u8).read_volatile()),
+            2 => u32::from((va as *const u16).read_volatile()),
+            _ => (va as *const u32).read_volatile(),
+        }
+    }
 }
 
-pub fn cpu_count() -> u64 {
-    1
+pub fn port_out(port: u16, size: u8, value: u32) {
+    let va = mmu::device_va(PCIE_PIO + u64::from(port));
+    // SAFETY: see `port_in`.
+    unsafe {
+        match size {
+            1 => (va as *mut u8).write_volatile(value as u8),
+            2 => (va as *mut u16).write_volatile(value as u16),
+            _ => (va as *mut u32).write_volatile(value),
+        }
+    }
 }
 
-pub fn cpu_name(_out: &mut [u8; 48]) -> usize {
-    0
+pub fn init_thread_stack(stack: &mut [u64], entry: extern "C" fn() -> !) -> u64 {
+    trap::init_stack(stack, entry)
 }
 
-pub fn init_thread_stack(_stack: &mut [u64], _entry: extern "C" fn() -> !) -> u64 {
-    unimplemented!("aarch64 context switching")
-}
-
-pub unsafe fn switch_context(_save_rsp: *mut u64, _next_rsp: u64) {
-    unimplemented!("aarch64 context switching")
-}
-
+/// System calls arrive through the vector table installed in `init`.
 pub fn init_syscalls() {}
 
-pub fn map_user(_virt: u64, _phys: u64, _writable: bool, _executable: bool) -> bool {
-    false
+pub fn map_user(virt: u64, phys: u64, writable: bool, executable: bool) -> bool {
+    vspace_map(mmu::current(), virt, phys, writable, executable)
 }
 
-pub fn user_phys(_virt: u64) -> Option<u64> {
-    None
+pub fn user_phys(virt: u64) -> Option<u64> {
+    mmu::phys_of(mmu::current(), virt)
 }
 
-pub fn user_range_ok(_virt: u64, _len: u64, _writable: bool) -> bool {
-    false
+pub fn user_range_ok(virt: u64, len: u64, writable: bool) -> bool {
+    mmu::user_range_ok(virt, len, writable)
 }
 
-pub fn vspace_phys(_space: u64, _virt: u64) -> Option<u64> {
-    None
+pub fn unmap_user(virt: u64) -> bool {
+    mmu::unmap_user(virt)
 }
 
-pub fn unmap_user(_virt: u64) -> bool {
-    false
+/// # Safety
+/// See [`trap::enter_user_arg`].
+pub unsafe fn enter_user(entry: u64, user_stack_top: u64) -> ! {
+    // SAFETY: forwarded.
+    unsafe { trap::enter_user_arg(entry, user_stack_top, 0) }
 }
 
-pub unsafe fn enter_user(_entry: u64, _user_stack_top: u64) -> ! {
-    unimplemented!("aarch64 user mode")
+/// # Safety
+/// See [`trap::enter_user_arg`].
+pub unsafe fn enter_user_arg(entry: u64, user_stack_top: u64, arg: u64) -> ! {
+    // SAFETY: forwarded.
+    unsafe { trap::enter_user_arg(entry, user_stack_top, arg) }
 }
 
-pub unsafe fn enter_user_arg(_entry: u64, _stack: u64, _arg: u64) -> ! {
-    unimplemented!("{} user mode", "this architecture")
+/// The thread pointer EL0 reads (`TPIDR_EL0`).
+pub fn set_tls(base: u64) {
+    // SAFETY: TPIDR_EL0 is a plain software register.
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) base, options(nomem, nostack)) };
 }
 
-pub fn set_tls(_base: u64) {}
+/// Let time pass once: unmask IRQs, wait for one, mask again.
+pub fn idle_once() {
+    // SAFETY: the vector table and GIC are set up; an IRQ at EL1 only ticks.
+    unsafe { core::arch::asm!("msr daifclr, #2", "wfi", "msr daifset, #2", options(nomem, nostack)) };
+}
 
-pub fn idle_once() {}
+/// # Safety
+/// See [`trap::switch`].
+pub unsafe fn switch_context(save_sp: *mut u64, next_sp: u64) {
+    // SAFETY: forwarded.
+    unsafe { trap::switch(save_sp, next_sp) }
+}
+
+pub fn halt_forever() -> ! {
+    loop {
+        // SAFETY: masking IRQs and waiting is always safe.
+        unsafe { core::arch::asm!("msr daifset, #2", "wfi", options(nomem, nostack)) };
+    }
+}
+
+/// End the machine. Under QEMU (`-semihosting`) the exit status reaches the
+/// host — 0 on success, 1 on failure; elsewhere this halts.
+pub fn exit(success: bool) -> ! {
+    let block: [u64; 2] = [0x20026, if success { 0 } else { 1 }]; // ADP_Stopped_ApplicationExit
+    // SAFETY: semihosting SYS_EXIT (0x18) reads the two-word block; without a
+    // debugger/semihosting host the HLT traps and we halt below.
+    unsafe {
+        core::arch::asm!("hlt #0xf000", in("x0") 0x18u64, in("x1") block.as_ptr(), options(nostack));
+    }
+    halt_forever()
+}

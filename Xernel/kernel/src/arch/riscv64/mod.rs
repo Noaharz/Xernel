@@ -74,6 +74,9 @@ pub fn vspace_selftest() -> bool {
     true
 }
 pub fn set_kernel_stack(_top: u64) {}
+/// No PCI yet: empty windows.
+pub const PCI_IO_WINDOW: (u16, u16) = (0, 0);
+pub const PCI_MMIO_WINDOW: (u64, u64) = (0, 0);
 pub fn pci_config_read(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> u32 {
     0xFFFF_FFFF
 }

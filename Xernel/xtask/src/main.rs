@@ -101,6 +101,28 @@ impl Arch {
     fn target_json(self, workspace: &Path) -> PathBuf {
         workspace.join("targets").join(format!("{}.json", self.triple()))
     }
+
+    /// The target for user programs (Rust and xlibc): unlike the kernel's,
+    /// it may use the FPU where the architecture's ABI expects it (AArch64).
+    fn user_triple(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-xernel-user",
+            Self::Aarch64 => "aarch64-xernel-user",
+            Self::Riscv64 => "riscv64-xernel-user",
+        }
+    }
+
+    /// clang flags matching [`Arch::user_triple`] for the C programs.
+    fn clang_flags(self) -> &'static [&'static str] {
+        match self {
+            // No red zone, no SSE/x87 (soft-float), like x86_64-xernel-user.
+            Self::X86_64 => &["--target=x86_64-unknown-none-elf", "-mgeneral-regs-only", "-mno-red-zone"],
+            // Hardware FP (the AAPCS64 hard-float ABI), no outline atomics
+            // (they would need a runtime helper library).
+            Self::Aarch64 => &["--target=aarch64-unknown-none-elf", "-march=armv8-a", "-mno-outline-atomics"],
+            Self::Riscv64 => &["--target=riscv64-unknown-none-elf"],
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -170,8 +192,11 @@ fn build_kernel(workspace: &Path, arch: Arch, release: bool, test: bool) -> Resu
 /// linker script (placing programs at a fixed base) is passed via RUSTFLAGS so
 /// the crates need no build.rs and the path stays unambiguous. Both packages go
 /// through ONE cargo invocation so they share a single build-std of `core`.
-fn build_user(workspace: &Path, release: bool) -> Result<PathBuf> {
-    let target_json = workspace.join("targets").join("x86_64-xernel-user.json");
+fn build_user(workspace: &Path, arch: Arch, release: bool) -> Result<PathBuf> {
+    let target_json = workspace.join("targets").join(format!("{}.json", arch.user_triple()));
+    if !target_json.exists() {
+        bail!("user target JSON for {:?} not found at {}", arch, target_json.display());
+    }
     let linker = workspace.join("userland").join("init").join("linker.ld");
     let mut cmd = Command::new("cargo");
     cmd.current_dir(workspace)
@@ -194,7 +219,7 @@ fn build_user(workspace: &Path, release: bool) -> Result<PathBuf> {
         bail!("user-space build failed");
     }
     let profile = if release { "release" } else { "debug" };
-    Ok(workspace.join("target").join("x86_64-xernel-user").join(profile))
+    Ok(workspace.join("target").join(arch.user_triple()).join(profile))
 }
 
 /// `rust-lld` ships with the toolchain (component `llvm-tools`/default). Find
@@ -220,7 +245,7 @@ fn find_rust_lld() -> Result<PathBuf> {
 /// non-PIC, linked by the same linker script as `init`.
 /// `src_dir` is relative to the workspace (e.g. `userland/libctest`); the
 /// program is its `main.c`.
-fn build_c_program(workspace: &Path, user_dir: &Path, src_dir: &str, name: &str) -> Result<PathBuf> {
+fn build_c_program(workspace: &Path, arch: Arch, user_dir: &Path, src_dir: &str, name: &str) -> Result<PathBuf> {
     let clang = which::which("clang")
         .context("clang not found in PATH — needed to build the C programs on xlibc")?;
     let src = workspace.join(src_dir).join("main.c");
@@ -229,14 +254,12 @@ fn build_c_program(workspace: &Path, user_dir: &Path, src_dir: &str, name: &str)
     fs_err::create_dir_all(&obj_dir)?;
     let obj = obj_dir.join("main.o");
     let status = Command::new(clang)
+        .args(arch.clang_flags())
         .args([
-            "--target=x86_64-unknown-none-elf",
             "-std=c11",
             "-ffreestanding",
             "-fno-builtin",
             "-nostdlib",
-            "-mgeneral-regs-only",
-            "-mno-red-zone",
             "-fno-pic",
             "-fno-stack-protector",
             "-O2",
@@ -258,7 +281,7 @@ fn build_c_program(workspace: &Path, user_dir: &Path, src_dir: &str, name: &str)
     let elf = obj_dir.join(format!("{name}.elf"));
     let linker_script = workspace.join("userland").join("init").join("linker.ld");
     let status = Command::new(find_rust_lld()?)
-        .args(["-flavor", "gnu", "-static", "-nostdlib", "--gc-sections"])
+        .args(["-flavor", "gnu", "-static", "-nostdlib", "--gc-sections", "-zmax-page-size=0x1000"])
         .arg("-T")
         .arg(&linker_script)
         .arg(&obj)
@@ -284,7 +307,7 @@ fn build_iso(
     let elf = build_kernel(workspace, arch, release, test)?;
     // Always build the user-space crates: xlibc is needed for the C program
     // even when an external init replaces `userland/init`.
-    let user_dir = build_user(workspace, release)?;
+    let user_dir = build_user(workspace, arch, release)?;
     // Either use the caller-supplied external init ELF, or the one just built.
     let init_elf = match init_override {
         Some(path) => {
@@ -298,9 +321,9 @@ fn build_iso(
     };
     // The first C program: proves xlibc end to end. Booted as a second module;
     // init spawns it by image index and checks its exit status.
-    let libctest_elf = build_c_program(workspace, &user_dir, "userland/libctest", "libctest")?;
+    let libctest_elf = build_c_program(workspace, arch, &user_dir, "userland/libctest", "libctest")?;
     // The crash-report service, itself a C program on xlibc (since 0.35).
-    let crashd_elf = build_c_program(workspace, &user_dir, "servers/crashd", "crashd")?;
+    let crashd_elf = build_c_program(workspace, arch, &user_dir, "servers/crashd", "crashd")?;
     for app in apps {
         if !app.exists() {
             bail!("--app path does not exist: {}", app.display());
@@ -313,7 +336,12 @@ fn build_iso(
             limine_dir.display()
         );
     }
-    let iso_root = workspace.join("target").join("iso_root");
+    // One staging tree and image per architecture, so builds never mix.
+    let suffix = match arch {
+        Arch::X86_64 => String::new(),
+        other => format!("-{}", other.triple().trim_end_matches("-xernel")),
+    };
+    let iso_root = workspace.join("target").join(format!("iso_root{suffix}"));
     let _ = fs_err::remove_dir_all(&iso_root);
     fs_err::create_dir_all(iso_root.join("boot"))?;
     fs_err::copy(&elf, iso_root.join("boot").join("xernel.elf"))?;
@@ -339,7 +367,9 @@ fn build_iso(
             fs_err::copy(&src, iso_root.join(f))?;
         }
     }
-    let iso_out = workspace.join("target").join("xernel.iso");
+    // limine-uefi-cd.bin carries BOOTX64.EFI *and* BOOTAA64.EFI: the same
+    // hybrid image boots on either architecture's UEFI.
+    let iso_out = workspace.join("target").join(format!("xernel{suffix}.iso"));
     let xorriso = which::which("xorriso").context("xorriso not found in PATH")?;
     let status = Command::new(xorriso)
         .args([
@@ -433,7 +463,36 @@ fn run_qemu(
                 cmd.args(["-accel", "kvm", "-cpu", "host"]);
             }
         }
-        Arch::Aarch64 | Arch::Riscv64 => {
+        Arch::Aarch64 => {
+            // QEMU `virt` with GICv3, booted through UEFI (edk2) and Limine's
+            // BOOTAA64.EFI from the ISO. The test exit goes through Arm
+            // semihosting (SYS_EXIT), which QEMU turns into its exit status.
+            // `highmem=off` keeps the PCIe ECAM in the low 1 GiB the kernel
+            // maps as device memory. Disk and NIC as on x86 (virtio-pci).
+            let firmware = find_aarch64_firmware()?;
+            let disk = ensure_disk(workspace)?;
+            cmd.args(["-M", "virt,gic-version=3,highmem=off", "-cpu", "cortex-a72", "-m", "512M", "-smp", "2"])
+                .arg("-bios")
+                .arg(&firmware)
+                .args(["-device", "virtio-scsi-pci,id=scsi0"])
+                .arg("-drive")
+                .arg(format!("file={},if=none,id=cd0,format=raw,media=cdrom,readonly=on", iso.display()))
+                .args(["-device", "scsi-cd,drive=cd0,bus=scsi0.0"])
+                .arg("-drive")
+                .arg(format!("file={},if=none,id=disk0,format=raw", disk.display()))
+                .args(["-device", "virtio-blk-pci,drive=disk0"])
+                .args(["-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:9-cmd:cat"])
+                .args(["-device", "virtio-net-pci,netdev=net0"])
+                .args(["-serial", "stdio", "-no-reboot", "-display", "none"])
+                .args(["-semihosting-config", "enable=on,target=native"]);
+            if !test {
+                cmd.args(["-d", "int,guest_errors", "-D", "qemu.log"]);
+            }
+            if kvm {
+                cmd.args(["-accel", "hvf", "-cpu", "host"]);
+            }
+        }
+        Arch::Riscv64 => {
             bail!("QEMU launch for {:?} not yet implemented", arch);
         }
     }
@@ -460,8 +519,12 @@ fn run_qemu(
         cmd.status().context("invoke qemu")?
     };
     if test {
+        let success = match arch {
+            Arch::X86_64 => QEMU_TEST_SUCCESS,
+            _ => 0, // semihosting SYS_EXIT passes the code through as is
+        };
         return match status.code() {
-            Some(QEMU_TEST_SUCCESS) => {
+            Some(code) if code == success => {
                 eprintln!("xtask: boot-test PASSED");
                 Ok(())
             }
@@ -472,6 +535,36 @@ fn run_qemu(
         bail!("qemu exited with {status}");
     }
     Ok(())
+}
+
+/// UEFI firmware for QEMU `virt`: `XERNEL_AARCH64_FW` if set, else the edk2
+/// build QEMU ships (Homebrew, then common Linux paths).
+fn find_aarch64_firmware() -> Result<PathBuf> {
+    if let Ok(p) = std::env::var("XERNEL_AARCH64_FW") {
+        return Ok(PathBuf::from(p));
+    }
+    let candidates = [
+        "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
+        "/usr/local/share/qemu/edk2-aarch64-code.fd",
+        "/usr/share/qemu/edk2-aarch64-code.fd",
+        "/usr/share/AAVMF/AAVMF_CODE.fd",
+        "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+    ];
+    for c in candidates {
+        if Path::new(c).exists() {
+            return Ok(PathBuf::from(c));
+        }
+    }
+    // Next to the qemu binary: <prefix>/bin/qemu-system-aarch64 -> <prefix>/share/qemu.
+    if let Ok(q) = which::which("qemu-system-aarch64") {
+        if let Some(prefix) = q.parent().and_then(Path::parent) {
+            let p = prefix.join("share").join("qemu").join("edk2-aarch64-code.fd");
+            if p.exists() {
+                return Ok(p);
+            }
+        }
+    }
+    bail!("no AArch64 UEFI firmware found — set XERNEL_AARCH64_FW to an edk2 .fd")
 }
 
 /// Ensure a small raw disk image exists for the virtio-blk device, with a
