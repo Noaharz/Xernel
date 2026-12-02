@@ -212,22 +212,38 @@ pub fn vspace_new() -> Option<u64> {
     mmu::new_space()
 }
 
+/// Map a borrowed frame (the space does not own it).
 pub fn vspace_map(space: u64, virt: u64, phys: u64, writable: bool, executable: bool) -> bool {
-    let ok = mmu::map_user(space, virt, phys, writable, executable);
-    if ok && executable {
-        // Code is written through the HHDM (the data side); make it fetchable.
-        mmu::sync_icache(phys + mmu::hhdm(), 4096);
-    }
-    ok
+    mmu::map_user(space, virt, phys, writable, executable, false)
 }
 
+/// Allocate, zero and map a frame the space owns (freed by `vspace_destroy`).
 pub fn vspace_alloc_map(space: u64, virt: u64, writable: bool, executable: bool) -> bool {
     let Some(pa) = crate::mm::frame::alloc() else {
         return false;
     };
     // SAFETY: a fresh frame, mapped by the HHDM.
     unsafe { core::ptr::write_bytes((pa + mmu::hhdm()) as *mut u8, 0, 4096) };
-    vspace_map(space, virt, pa, writable, executable)
+    if mmu::map_user(space, virt, pa, writable, executable, true) {
+        true
+    } else {
+        crate::mm::frame::free(pa);
+        false
+    }
+}
+
+/// # Safety
+/// `space` must not be active and must never be used again.
+pub unsafe fn vspace_destroy(space: u64) -> u64 {
+    // SAFETY: forwarded.
+    unsafe { mmu::destroy(space) }
+}
+
+/// Code was written to `[phys, phys+len)` through the HHDM (the data side):
+/// clean it to the point of unification and invalidate the I-cache, so
+/// instruction fetch sees it (real cores do not snoop that for us).
+pub fn sync_icache(phys: u64, len: u64) {
+    mmu::sync_icache(phys + mmu::hhdm(), len);
 }
 
 /// # Safety

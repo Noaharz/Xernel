@@ -72,10 +72,10 @@ const NUM_PROCESSES: u64 = 1;
 /// reason (a `SEND` to that endpoint, a `SIGNAL` to that notification).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BlockReason {
-    /// Waiting for a message on endpoint `id` (a blocked `RECV`).
-    Endpoint(usize),
-    /// Waiting for bits on notification `id` (a blocked `WAIT`).
-    Notification(usize),
+    /// Waiting for a message on endpoint handle `h` (a blocked `RECV`).
+    Endpoint(u64),
+    /// Waiting for bits on notification handle `h` (a blocked `WAIT`).
+    Notification(u64),
     /// Waiting in `CALL` for the reply addressed to process `pid`.
     Reply(u64),
     /// `THREAD_JOIN`: waiting for thread `tid` to finish.
@@ -138,7 +138,7 @@ struct Process {
     /// holder of its `Process` cap via `FAULT_SET`).
     /// `(endpoint id, badge)`: the badge of the cap given to FAULT_SET is
     /// stamped on the report, so the handler knows unforgeably whose it is.
-    fault_ep: Option<(usize, u64)>,
+    fault_ep: Option<(u64, u64)>,
     /// The fatal fault that killed this process, if any (`FAULT_INFO`).
     fault: Option<Fault>,
     /// Sequence number of this process's current/last `CALL`. A reply is
@@ -159,6 +159,46 @@ struct Process {
     deadline: Option<u64>,
     /// Set by `WAKE` (as opposed to a timeout).
     futex_woken: bool,
+    /// Frame objects mapped into this process's space (`FRAME_ALLOC`,
+    /// `MAP_FRAME`) — each mapping is a reference until the space is
+    /// destroyed (kept on the group leader).
+    shared: Vec<u64>,
+    /// Where this process's budget came from (the origin of its `Untyped`
+    /// caps), recorded at death: what it paid for flows back there when the
+    /// objects are freed later.
+    budget_parent: Option<u64>,
+    /// A finished thread whose exit code was collected by `THREAD_JOIN`.
+    joined: bool,
+    /// Next free address in this space's DMA and shared-frame windows.
+    next_dma_va: u64,
+    next_shared_va: u64,
+}
+
+/// The per-space windows the kernel picks mapping addresses from.
+pub enum VaWindow {
+    /// `DMA_ALLOC` buffers: `[0x6000_0000, 0x7000_0000)`.
+    Dma,
+    /// Shared frame objects (`FRAME_ALLOC`, `MAP_FRAME`):
+    /// `[0x7000_0000, 0x8000_0000)`.
+    Shared,
+}
+
+/// Reserve `len` bytes in window `w` of the current process's space; the base.
+/// Addresses are not reused within a space (no unmap yet), but every space
+/// has the whole window to itself.
+pub fn current_take_va(w: VaWindow, len: u64) -> Option<u64> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut()?;
+    let lead = s.lead();
+    let p = &mut s.procs[lead];
+    let (next, end) = match w {
+        VaWindow::Dma => (&mut p.next_dma_va, 0x7000_0000),
+        VaWindow::Shared => (&mut p.next_shared_va, 0x8000_0000),
+    };
+    let base = *next;
+    let top = base.checked_add(len).filter(|&t| t <= end)?;
+    *next = top;
+    Some(base)
 }
 
 impl Scheduler {
@@ -205,12 +245,14 @@ extern "C" fn trampoline() -> ! {
 
 fn create(pid: u64, module: &[u8]) -> Option<Process> {
     let space = arch::vspace_new()?;
-    let entry = elf::load(module, space).ok()?;
-    for i in 0..USER_STACK_PAGES {
-        if !arch::vspace_alloc_map(space, USER_STACK_VA + i * PAGE, true, false) {
-            return None;
-        }
-    }
+    let loaded = elf::load(module, space).ok().filter(|_| {
+        (0..USER_STACK_PAGES).all(|i| arch::vspace_alloc_map(space, USER_STACK_VA + i * PAGE, true, false))
+    });
+    let Some(entry) = loaded else {
+        // SAFETY: the space was never active and nothing else knows it.
+        unsafe { arch::vspace_destroy(space) };
+        return None;
+    };
     let user_stack_top = (USER_STACK_VA + USER_STACK_PAGES * PAGE) - 16 + xabi::ENTRY_SP_MOD16;
     let mut kstack = vec![0u64; KSTACK_WORDS];
     let ksp = arch::init_thread_stack(&mut kstack, trampoline);
@@ -243,6 +285,11 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         tls: 0,
         deadline: None,
         futex_woken: false,
+        shared: Vec::new(),
+        budget_parent: None,
+        joined: false,
+        next_dma_va: 0x6000_0000,
+        next_shared_va: 0x7000_0000,
     })
 }
 
@@ -422,7 +469,11 @@ pub fn current_untyped_split(src: usize, dst: usize, bytes: u64) -> bool {
     if u.cap_type != CapType::Untyped || u.object < bytes || bytes == 0 || !caps.is_free(dst) {
         return false;
     }
-    if caps.insert(dst, CapEntry::untyped(bytes)).is_err() {
+    // The new cap remembers where its budget came from: if whoever ends up
+    // holding it dies, the unspent rest flows back here (see on_group_death).
+    let origin = CapEntry { badge: s.procs[lead].pid + 1, ..CapEntry::untyped(bytes) };
+    let caps = &mut s.procs[lead].caps;
+    if caps.insert(dst, origin).is_err() {
         return false;
     }
     u.object -= bytes;
@@ -541,18 +592,191 @@ fn reap_stacks(s: &mut Scheduler) {
     }
 }
 
+/// Tear down the address spaces of process groups that have fully ended
+/// (since 0.40): every page the space owns (image, stack, heap, environment)
+/// and its page tables go back to the frame pool. A space is never destroyed
+/// while it is active — a dying process runs on it until it switches away —
+/// so this runs later, from whoever comes next (spawn, wait, kill). Returns
+/// the frame objects those spaces had mapped: the caller sweeps them.
+fn reap_spaces(s: &mut Scheduler) -> Vec<u64> {
+    reap_stacks(s);
+    let active = arch::vspace_current();
+    let mut unmapped = Vec::new();
+    for i in 0..s.procs.len() {
+        let (tgid, space) = (s.procs[i].tgid, s.procs[i].space);
+        if s.procs[i].pid != tgid || space == 0 || space == active {
+            continue;
+        }
+        if s.procs.iter().any(|p| p.tgid == tgid && p.state != State::Done) {
+            continue;
+        }
+        // SAFETY: every thread of the group is Done (never scheduled again)
+        // and the space is not the active one.
+        unsafe { arch::vspace_destroy(space) };
+        for p in s.procs.iter_mut().filter(|p| p.tgid == tgid) {
+            p.space = 0;
+        }
+        unmapped.append(&mut s.procs[i].shared);
+    }
+    forget_records(s);
+    unmapped
+}
+
+/// Drop the records of ended processes nobody can ask about any more: no
+/// `Process` cap names them (in any CNode, undelivered reply or queued
+/// message), so no one can wait for them, read their log or their fault.
+/// Finished threads go once joined, or with their process. Without this every
+/// process that ever ran kept a few KiB of kernel heap (CNode, log, record)
+/// forever — a fixed-size heap ran out after a few hundred spawns.
+fn forget_records(s: &mut Scheduler) {
+    let named = |pid: u64| {
+        let is_it = |c: &CapEntry| c.process_pid() == Some(pid);
+        s.procs.iter().any(|p| {
+            (0..p.caps.len()).any(|i| p.caps.get(i).is_ok_and(|c| is_it(&c)))
+                || p.reply.as_ref().is_some_and(|m| m.cap.as_ref().is_some_and(is_it))
+        }) || crate::endpoint::any_queued_cap(is_it)
+    };
+    let gone = |p: &Process| p.state == State::Done && p._kstack.is_empty();
+    let mut forget = Vec::new();
+    for p in s.procs.iter() {
+        if p.pid == 0 || !gone(p) {
+            continue;
+        }
+        let leader_forgettable = |tgid: u64| {
+            s.procs.iter().find(|l| l.pid == tgid).is_none_or(|l| gone(l) && l.space == 0 && !named(tgid))
+        };
+        let ok = if p.pid == p.tgid {
+            p.space == 0
+                && !named(p.pid)
+                && s.procs.iter().filter(|t| t.tgid == p.pid && t.pid != p.pid).all(|t| gone(t))
+        } else {
+            p.joined || leader_forgettable(p.tgid)
+        };
+        if ok {
+            forget.push(p.pid);
+        }
+    }
+    if forget.is_empty() {
+        return;
+    }
+    for p in s.procs.iter().filter(|p| forget.contains(&p.pid)) {
+        if let Some(up) = p.budget_parent {
+            crate::frame_ref::repoint(p.pid, up);
+        }
+    }
+    let current_pid = s.procs[s.current].pid;
+    s.procs.retain(|p| !forget.contains(&p.pid));
+    s.current = s.procs.iter().position(|p| p.pid == current_pid).unwrap_or(0);
+}
+
+/// Reap whatever has ended (see [`reap_spaces`]) and sweep what that freed.
+/// Call without the scheduler lock held.
+pub fn reap() {
+    let unmapped = {
+        let mut guard = SCHED.lock();
+        match guard.as_mut() {
+            Some(s) => reap_spaces(s),
+            None => return,
+        }
+    };
+    sweep_frames(unmapped);
+}
+
+/// Give `bytes` of budget back to process `tgid` — or, if it has ended (or
+/// holds no `Untyped` cap any more), up the chain to where its budget came
+/// from. Lost only when the chain ends (the kernel's own budget is not
+/// tracked). Called with the scheduler locked.
+fn refund_to(s: &mut Scheduler, mut tgid: u64, bytes: u64) {
+    for _ in 0..s.procs.len() {
+        let Some(p) = s.procs.iter_mut().find(|p| p.pid == tgid) else {
+            return;
+        };
+        let has_untyped = (0..p.caps.len()).any(|i| p.caps.get(i).is_ok_and(|c| c.cap_type == CapType::Untyped));
+        if p.state != State::Done && has_untyped {
+            p.caps.refund_untyped(bytes);
+            return;
+        }
+        match p.budget_parent {
+            Some(up) => tgid = up,
+            None => return,
+        }
+    }
+}
+
+/// Objects paid for by `payer` were freed: return their cost (see
+/// [`refund_to`]).
+pub fn refund(payer: u64, bytes: u64) {
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        refund_to(s, payer, bytes);
+    }
+}
+
+/// Free every frame object in `candidates` that nothing references any more
+/// (see `frame_ref`): no `Frame` cap in any CNode, none in a queued message or
+/// undelivered reply, no mapping in a space that still exists. Call without
+/// the scheduler lock held.
+pub fn sweep_frames(mut candidates: Vec<u64>) {
+    candidates.sort_unstable();
+    candidates.dedup();
+    for phys in candidates {
+        if !crate::frame_ref::is_object(phys) {
+            continue;
+        }
+        let names = |c: &CapEntry| c.frame_object() == Some(phys);
+        let held = {
+            let guard = SCHED.lock();
+            guard.as_ref().is_some_and(|s| {
+                s.procs.iter().any(|p| {
+                    (0..p.caps.len()).any(|i| p.caps.get(i).is_ok_and(|c| names(&c)))
+                        || (p.space != 0 && p.shared.contains(&phys))
+                        || p.reply.as_ref().is_some_and(|m| m.cap.as_ref().is_some_and(names))
+                })
+            })
+        };
+        if !held && !crate::endpoint::any_queued_cap(names) {
+            if let Some((pages, payer)) = crate::frame_ref::release(phys) {
+                refund(payer, pages * PAGE);
+            }
+        }
+    }
+}
+
+/// The current process mapped frame object `phys` (`FRAME_ALLOC`,
+/// `MAP_FRAME`): that mapping is a reference until its space is destroyed.
+pub fn current_note_shared(phys: u64) {
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        let lead = s.lead();
+        if !s.procs[lead].shared.contains(&phys) {
+            s.procs[lead].shared.push(phys);
+        }
+    }
+}
+
+/// A capability left the system (deleted, dropped on receive, carried by a
+/// message nobody will read): if it named a frame object, sweep it.
+pub fn cap_dropped(cap: Option<CapEntry>) {
+    if let Some(phys) = cap.and_then(|c| c.frame_object()) {
+        sweep_frames(alloc::vec![phys]);
+    }
+}
+
 pub fn spawn(module_index: u64, cap_slot: u64) -> Option<u64> {
+    reap();
     let suspended = module_index & xabi::nr::SPAWN_SUSPENDED != 0;
     let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
-    reap_stacks(s);
     let pid = s.next_pid;
     let mut p = create(pid, module)?;
     if suspended {
         p.state = State::Suspended;
     }
-    install_process_cap(s, pid, cap_slot)?;
+    if install_process_cap(s, pid, cap_slot).is_none() {
+        discard(p);
+        return None;
+    }
     s.procs.push(Box::new(p));
     s.next_pid += 1;
     Some(pid)
@@ -584,16 +808,32 @@ pub fn spawn_env(module_index: u64, envp_ptr: u64, envp_len: u64, cap_slot: u64)
         return spawn(module_index, cap_slot);
     }
     let suspended = module_index & xabi::nr::SPAWN_SUSPENDED != 0;
+    reap();
     let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
-    reap_stacks(s);
     let pid = s.next_pid;
     let mut p = create(pid, module)?;
     if suspended {
         p.state = State::Suspended;
     }
+    if fill_env(&mut p, envp_ptr, envp_len).is_none() || install_process_cap(s, pid, cap_slot).is_none() {
+        discard(p);
+        return None;
+    }
+    s.procs.push(Box::new(p));
+    s.next_pid += 1;
+    Some(pid)
+}
 
+/// A process that was created but will never run: give its space back.
+fn discard(p: Process) {
+    // SAFETY: never active, never published.
+    unsafe { arch::vspace_destroy(p.space) };
+}
+
+/// Copy the parent's environment block into the not-yet-running child `p`.
+fn fill_env(p: &mut Process, envp_ptr: u64, envp_len: u64) -> Option<()> {
     // The source is a user pointer in the PARENT's (active) address space, so it
     // gets the same treatment as any other: in range AND actually mapped.
     let parent_end = envp_ptr.checked_add(envp_len)?;
@@ -632,11 +872,7 @@ pub fn spawn_env(module_index: u64, envp_ptr: u64, envp_len: u64, cap_slot: u64)
     p.envp_len = envp_len;
     // Adjust heap break past the environment block so SBRK starts after it.
     p.heap_break = HEAP_START + env_pages * PAGE;
-
-    install_process_cap(s, pid, cap_slot)?;
-    s.procs.push(Box::new(p));
-    s.next_pid += 1;
-    Some(pid)
+    Some(())
 }
 
 /// Query the state of the process identified by `target_pid`. Returns:
@@ -814,34 +1050,62 @@ pub fn abandon_call() {
 /// endpoints die (receivers and bound notifications are woken). Must be
 /// called without the scheduler lock held.
 fn on_group_death(tgid: u64) {
-    let pending: Vec<(u64, u64)> = {
+    // Since 0.40 a dead process holds nothing: its whole capability space is
+    // emptied here. Reply caps fail their callers; Untyped budget it did not
+    // spend goes back to the process it came from (if that one still lives);
+    // Frame caps are swept below.
+    let (pending, frames) = {
         let mut guard = SCHED.lock();
         let Some(s) = guard.as_mut() else {
             return;
         };
-        let Some(p) = s.procs.iter_mut().find(|p| p.pid == tgid) else {
+        let Some(i) = s.procs.iter().position(|p| p.pid == tgid) else {
             return;
         };
-        let mut v = Vec::new();
+        let mut replies = Vec::new();
+        let mut frames = Vec::new();
+        let mut refunds = Vec::new();
+        let p = &mut s.procs[i];
         for slot in 0..p.caps.len() {
-            if p.caps.get(slot).is_ok_and(|c| c.cap_type == CapType::Reply) {
-                if let Ok(c) = p.caps.delete(slot) {
-                    v.push((c.object, c.badge));
+            let Ok(c) = p.caps.delete(slot) else {
+                continue;
+            };
+            match c.cap_type {
+                CapType::Reply => replies.push((c.object, c.badge)),
+                CapType::Untyped if c.badge != 0 => {
+                    p.budget_parent.get_or_insert(c.badge - 1);
+                    refunds.push((c.badge - 1, c.object));
                 }
+                _ => frames.extend(c.frame_object()),
             }
         }
-        v
+        if let Some(m) = p.reply.take() {
+            frames.extend(m.cap.and_then(|c| c.frame_object()));
+        }
+        for (origin, bytes) in refunds {
+            refund_to(s, origin, bytes);
+        }
+        (replies, frames)
     };
     for (pid, seq) in pending {
         deliver_reply(pid, seq, crate::endpoint::Message::failure());
     }
-    let (dead, callers) = crate::endpoint::owner_died(tgid);
+    let (dead, callers, carried) = crate::endpoint::owner_died(tgid);
     for (pid, seq) in callers {
         deliver_reply(pid, seq, crate::endpoint::Message::failure());
     }
-    for id in dead {
+    for &id in &dead {
         crate::endpoint::arrived(id);
     }
+    let (notes, notes_cost) = crate::notification::owner_died(tgid);
+    for n in notes {
+        wake(BlockReason::Notification(n));
+    }
+    // What it paid for its endpoints and notifications flows back too.
+    refund(tgid, dead.len() as u64 * crate::endpoint::COST + notes_cost);
+    let mut frames = frames;
+    frames.extend(carried.iter().filter_map(CapEntry::frame_object));
+    sweep_frames(frames);
 }
 
 /// Take the reply to the current process's call, if it has arrived.
@@ -855,18 +1119,22 @@ pub fn take_reply() -> Option<crate::endpoint::Message> {
 /// Hand `reply` to process `pid` if it is still waiting for call `seq`.
 /// False if it is gone, already answered, or waiting for a different call.
 pub fn deliver_reply(pid: u64, seq: u64, reply: crate::endpoint::Message) -> bool {
-    {
+    let rejected = {
         let mut guard = SCHED.lock();
         let Some(s) = guard.as_mut() else {
             return false;
         };
-        let Some(p) = s.procs.iter_mut().find(|p| p.pid == pid) else {
-            return false;
-        };
-        if p.state == State::Done || p.call_seq != seq || p.reply.is_some() {
-            return false;
+        match s.procs.iter_mut().find(|p| p.pid == pid) {
+            Some(p) if p.state != State::Done && p.call_seq == seq && p.reply.is_none() => {
+                p.reply = Some(reply);
+                None
+            }
+            _ => Some(reply.cap),
         }
-        p.reply = Some(reply);
+    };
+    if let Some(cap) = rejected {
+        cap_dropped(cap);
+        return false;
     }
     wake(BlockReason::Reply(pid));
     true
@@ -916,6 +1184,11 @@ pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<u64> {
         tls: 0,
         deadline: None,
         futex_woken: false,
+        shared: Vec::new(),
+        budget_parent: None,
+        joined: false,
+        next_dma_va: 0,
+        next_shared_va: 0,
     }));
     s.next_pid += 1;
     Some(tid)
@@ -926,14 +1199,15 @@ pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<u64> {
 pub fn thread_join(tid: u64) -> Option<u64> {
     loop {
         {
-            let guard = SCHED.lock();
-            let s = guard.as_ref()?;
-            let me = &s.procs[s.current];
-            let t = s.procs.iter().find(|p| p.pid == tid)?;
-            if t.tgid != me.tgid || t.pid == t.tgid || t.pid == me.pid {
+            let mut guard = SCHED.lock();
+            let s = guard.as_mut()?;
+            let (my_tgid, my_pid) = (s.procs[s.current].tgid, s.procs[s.current].pid);
+            let t = s.procs.iter_mut().find(|p| p.pid == tid)?;
+            if t.tgid != my_tgid || t.pid == t.tgid || t.pid == my_pid {
                 return None;
             }
             if t.state == State::Done {
+                t.joined = true; // collected: its record may go (see reap)
                 return Some(t.exit_code);
             }
         }
@@ -1042,7 +1316,7 @@ pub fn resume(target_pid: u64) -> bool {
 }
 
 /// Route fatal faults of `target_pid` to endpoint `ep` (`None` = stop).
-pub fn set_fault_endpoint(target_pid: u64, ep: Option<(usize, u64)>) -> bool {
+pub fn set_fault_endpoint(target_pid: u64, ep: Option<(u64, u64)>) -> bool {
     let mut guard = SCHED.lock();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -1177,6 +1451,11 @@ fn exit_common(code: u64, fault: Option<&str>, only_thread: bool) -> ! {
     }
 }
 
+/// Threads (and processes) that have not ended.
+pub fn live_count() -> u64 {
+    SCHED.lock().as_ref().map_or(0, |s| s.procs.iter().filter(|p| p.state != State::Done).count() as u64)
+}
+
 /// PID of the currently running process.
 /// For a thread this is its process's pid (POSIX: all threads share getpid).
 pub fn getpid() -> u64 {
@@ -1272,6 +1551,7 @@ pub fn kill(target_pid: u64, signal: u64) -> u64 {
     println!("[kernel] kill(pid={}, sig={}) → exit_code={}", target_pid, signal, code);
     drop(guard);
     on_group_death(target_pid);
+    reap();
     0
 }
 
@@ -1286,7 +1566,7 @@ pub fn wait_pid(target_pid: u64) -> u64 {
     // here kept the CPU in the kernel with interrupts off — the timer stopped,
     // and with it every timed wait in the system.
     loop {
-        {
+        let done = {
             let guard = SCHED.lock();
             let s = match guard.as_ref() {
                 Some(s) => s,
@@ -1296,13 +1576,16 @@ pub fn wait_pid(target_pid: u64) -> u64 {
             if s.procs[s.current].tgid == target_pid {
                 return u64::MAX;
             }
-            if let Some(p) = s.procs.iter().find(|p| p.pid == target_pid) {
-                if p.state == State::Done {
-                    return p.exit_code;
-                }
-            } else {
-                return u64::MAX; // PID unknown
+            match s.procs.iter().find(|p| p.pid == target_pid) {
+                Some(p) if p.state == State::Done => Some(p.exit_code),
+                Some(_) => None,
+                None => return u64::MAX, // PID unknown
             }
+        };
+        if let Some(code) = done {
+            // The waiter runs in its own space: the target's can go now.
+            reap();
+            return code;
         }
         block_on(BlockReason::Exit(target_pid));
     }

@@ -251,6 +251,20 @@ pub fn vspace_alloc_map(space: u64, virt: u64, writable: bool, executable: bool)
     vspace::alloc_map_user(space, virt, writable, executable)
 }
 
+/// Free an address space and every frame it owns (see `vspace::destroy`).
+/// Returns the number of frames given back.
+///
+/// # Safety
+/// `space` must not be active and must never be used again.
+pub unsafe fn vspace_destroy(space: u64) -> u64 {
+    // SAFETY: forwarded.
+    unsafe { vspace::destroy(space) }
+}
+
+/// Code was written to the frame at `phys` through the HHDM. x86 keeps
+/// instruction fetch coherent with data writes: nothing to do.
+pub fn sync_icache(_phys: u64, _len: u64) {}
+
 /// Switch the active address space.
 ///
 /// # Safety

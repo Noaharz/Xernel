@@ -74,6 +74,12 @@ pub fn vspace_selftest() -> bool {
     true
 }
 pub fn set_kernel_stack(_top: u64) {}
+/// # Safety
+/// Stub.
+pub unsafe fn vspace_destroy(_space: u64) -> u64 {
+    0
+}
+pub fn sync_icache(_phys: u64, _len: u64) {}
 /// No PCI yet: empty windows.
 pub const PCI_IO_WINDOW: (u16, u16) = (0, 0);
 pub const PCI_MMIO_WINDOW: (u64, u64) = (0, 0);

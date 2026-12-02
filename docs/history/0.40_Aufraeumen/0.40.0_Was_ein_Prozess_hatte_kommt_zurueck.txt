@@ -1,0 +1,193 @@
+================================================================================
+0.40.0 — AUFRAEUMEN: WAS EIN PROZESS HATTE, KOMMT NACH SEINEM TOD ZURUECK
+================================================================================
+
+Zeitraum:      2026-12-02
+Ergebnis:      Ein beendeter Prozess hinterlaesst nichts mehr: sein
+               Adressraum (Programm, Stack, Heap, Umgebung, Seitentabellen),
+               seine Caps, seine Endpoints und Notifications, sein Budget und
+               sein Eintrag im Kernel kommen zurueck; geteilte Frames, sobald
+               niemand sie mehr nennt. 300 Kinder hintereinander lassen RAM,
+               Objekte, Budget und Kernel-Heap byte-genau unveraendert — vorher
+               fehlten danach 57 MB, und nach insgesamt 256 Endpoints konnte
+               niemand mehr einen anlegen. Auf x86_64 und AArch64.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Ein System, in dem Treiber und Dienste gewoehnliche Prozesse sind, die
+abstuerzen und neu starten duerfen (0.32, 0.38), muss ihren Tod ueberleben —
+nicht nur logisch (Calls scheitern statt zu haengen), sondern auch mit seinen
+Ressourcen. Bis 0.39 gab der Kernel beim Tod nur den Kernel-Stack zurueck.
+Gemessen (Gegenprobe unten): jeder Prozess kostete rund 190 KB fuer immer.
+Ein Neustart-Dienst oder eine Shell, die Programme startet, haette das
+System in Stunden leergelaufen.
+
+Beim Bauen zeigten sich vier weitere, stillere Lecks:
+  - frame_ref.rs beschrieb eine Referenzzaehlung fuer geteilte Frames, wurde
+    aber nirgends aufgerufen (toter Code); SYS_FRAME_DROP gab es nicht.
+  - Endpoint- und Notification-Tabellen wuchsen nur: 256 *jemals*.
+  - Budget, das ein Kind fuer Objekte ausgab, war fuer immer weg, auch wenn
+    die Objekte laengst frei waren — ein Root, der Dienste neu startet,
+    blutet aus.
+  - Der Frame-Allocator nahm zusammenhaengende Laeufe (FRAME_ALLOC, DMA) nur
+    vom Bump-Zeiger und legte Freigegebenes auf eine wachsende Heap-Vec.
+    Sichtbar wurde das erst durch den exakten Heap-Vergleich im Test.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Besessene vs. geliehene Seiten (beide Architekturen)
+   Seiten aus vspace_alloc_map tragen ein Software-Bit im Eintrag (x86 Bit
+   9, Arm Bit 55): der Adressraum besitzt sie. Der ELF-Loader nutzt das jetzt
+   auch (danach sync_icache fuer Code — auf Arm war das bis jetzt nur
+   zufaellig richtig, vor dem Kopieren). vspace_destroy laeuft die untere
+   Haelfte ab, gibt besessene Seiten und alle Tabellen frei. Geliehene Seiten
+   (geteilte Frames, DMA, MMIO) bleiben unberuehrt. Der Selbsttest prueft:
+   eine besessene Seite = 5 freigegebene Frames (Seite + 4 Tabellen).
+
+2. Abbau zum richtigen Zeitpunkt
+   Ein sterbender Prozess laeuft noch auf seinem Adressraum. Darum baut
+   process::reap() ab, was beendet und nicht aktiv ist — aus spawn, wait_pid
+   und kill. Danach werden Eintraege vergessen, nach denen niemand mehr
+   fragen kann (keine Process-Cap in einem CNode, einer Antwort oder einer
+   wartenden Nachricht); Threads, sobald gejoint oder mit ihrem Prozess.
+
+3. Caps beim Tod (on_group_death)
+   Das ganze CNode wird geleert. Reply -> Caller scheitert (wie 0.38).
+   Untyped -> der Rest fliesst an den Ursprung (UNTYPED_SPLIT merkt ihn sich
+   im Badge). Frame -> Sweep.
+
+4. Frame-Objekte: Sweep statt Zaehler
+   Ein Frame-Objekt lebt, solange irgendetwas es nennt: eine Frame-Cap in
+   irgendeinem CNode, eine Cap in einer wartenden Nachricht oder
+   unzugestellten Antwort, eine Abbildung in einem noch bestehenden
+   Adressraum (Liste pro Prozess). Wo eine Referenz verschwinden kann
+   (CAP_DELETE, Cap beim Empfang verworfen, Nachricht verworfen, Tod, Abbau),
+   sucht sweep_frames nach einer verbliebenen — und gibt sonst frei. Ein
+   Zaehler haette an jedem der vielen Wege, die eine Cap nimmt, stimmen
+   muessen; die Suche kann man nicht an einer Stelle vergessen.
+
+5. Endpoints und Notifications: Plaetze mit Generation
+   Eine Cap nennt jetzt Platz | Generation << 32. Stirbt der Erzeuger, wird
+   der Platz frei und die Generation erhoeht. Eine alte Cap liest sich als
+   tot und erreicht nie den neuen Bewohner. Notifications sterben jetzt wie
+   Endpoints mit ihrem Erzeuger (Wartende kehren zurueck). Die Grenze ist
+   256 gleichzeitig, nicht mehr 256 insgesamt.
+
+6. Budget fliesst zurueck
+   Unverbrauchter Rest UND die Kosten freigegebener Objekte (Endpoint 256,
+   Notification 64, Frame-Seiten) gehen an den Zahler — ist der tot, die
+   Kette hinauf (budget_parent). Wird ein Eintrag vergessen, waehrend ein
+   von ihm bezahltes Frame-Objekt noch lebt, wird es auf seinen Geber
+   umgeschrieben (der Test hat genau diesen Fall gefunden: 4096 Byte fehlten).
+
+7. Frame-Allocator als Bitmap im physischen Speicher
+   Ein Bit pro Frame, aus der groessten Region geschnitten, ueber die HHDM
+   erreicht — waechst mit dem RAM, nicht auf dem Heap. Einzelne Frames und
+   zusammenhaengende Laeufe kommen beide aus der Bitmap; Freigegebenes wird
+   fuer alles wiederverwendet. Doppeltes Freigeben wird ignoriert statt die
+   Zaehlung zu verfaelschen.
+
+8. DMA- und Frame-Fenster pro Adressraum (vorher ein globaler Zaehler: jede
+   Abbildung irgendeines Prozesses verbrauchte das Fenster fuer alle).
+
+9. SYSINFO 6–10: lebende Endpoints, Notifications, Frame-Objekte,
+   nicht beendete Threads, belegter Kernel-Heap — damit jede Leck-Pruefung
+   messen kann statt zu hoffen.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+init startet 300 Kinder nacheinander; jedes legt einen Endpoint, eine
+Notification, einen geteilten Frame (dessen Cap in einer Nachricht in der
+eigenen Warteschlange liegen bleibt) und Heap-Seiten an und endet. Dazu:
+ein Kind schickt seinen Frame an init und stirbt; ein drittes liest ihn; die
+alte Endpoint-Cap des toten Kindes wird benutzt, waehrend ein lebendes Kind
+den Platz uebernommen hat.
+
+x86_64:
+ Aufraeum-Check: 300 Kinder, jedes mit Endpoint, Notification, Frame, Heap
+   Kinder mit Fehler: 0
+     RAM belegt (Bytes): 430080 -> 430080
+     Endpoints: 6 -> 6
+     Notifications: 4 -> 4
+     Frame-Objekte: 1 -> 1
+     lebende Prozesse: 2 -> 2
+     Budget (Bytes): 204288 -> 204288
+     Kernel-Heap (Bytes): 82040 -> 82040
+   geteilter Frame: Erzeuger tot, Cap unterwegs -> lebt, dritter Prozess liest: "lebt", nach letzter Cap -> freigegeben
+   alte Endpoint-Cap nach Wiederverwendung des Platzes: tot, Senden verweigert
+   Aufraeumen — ok
+   [libctest] Xernel 0.40.0 x86_64, 2 CPU(s), "QEMU Virtual CPU version 2.5+", Uhr-Aufloesung 16 ns
+   [libctest] 157/157 Pruefungen bestanden
+xtask: boot-test PASSED
+
+AArch64: dieselben Zeilen (RAM 421888 -> 421888), libctest 157/157, PASSED.
+
+Gegenproben (jeweils absichtlich gebrochen, Test muss rot werden):
+  a) Adressraum-Abbau abgeschaltet:
+     RAM belegt (Bytes): 1007616 -> 58761216  (VERAENDERT)
+     Aufraeumen — FEHLER ... boot-test FAILED
+     (das ist das alte Verhalten: ~190 KB pro Prozess)
+  b) Endpoint-Plaetze nicht wiederverwendet:
+     Kinder mit Fehler: 51 ... boot-test FAILED
+  c) Generationspruefung abgeschaltet (alte Cap erreicht neuen Endpoint):
+     alte Endpoint-Cap nach Wiederverwendung des Platzes: FEHLER ... FAILED
+     (Die erste Fassung dieses Tests blieb hier gruen — der neue Bewohner war
+     schon tot, als geprueft wurde. Jetzt wartet ein lebendes Kind auf dem
+     Platz und meldet sich mit Exit 7, falls die alte Nachricht ankommt.)
+  Ausserdem fand der Test selbst zwei Fehler, bevor er gruen wurde: die
+  wachsende Freiliste des Frame-Allocators (Kernel-Heap +11 Byte/Kind) und
+  das verlorene Budget eines Frames, der seinen Zahler-Eintrag ueberlebte.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Kein Revoke: eine Cap laesst sich nur im eigenen CNode loeschen, nicht bei
+  anderen Haltern zuruecknehmen. Kein UNMAP: geteilte Abbildungen bleiben bis
+  zum Ende des Adressraums, Fenster-Adressen werden nicht wiederverwendet.
+- DMA-Puffer toter Treiber werden absichtlich NICHT freigegeben (und ihr
+  Budget nicht erstattet): ohne IOMMU oder Geraete-Reset koennte das Geraet
+  noch in den Speicher schreiben.
+- Endpoints/Notifications leben mit dem Erzeuger, nicht mit ihren Caps.
+- Budget mit Ursprung "Kernel" (der Root) fliesst nirgends zurueck; reisst
+  die Ursprungskette ab, ist der Rest verloren.
+- Detached Threads (nie gejoint) behalten ihren Eintrag bis zum Prozessende.
+- Der Sweep durchsucht alle Prozesse und Warteschlangen: bei Xernels Groesse
+  billig, fuer zehntausende Prozesse waere ein Index noetig.
+- Kernel-Heap weiterhin fest 1 MiB (aber tote Prozesse bleiben nicht mehr
+  darin liegen).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/process.rs        -> reap/reap_spaces, forget_records,
+                                       sweep_frames, cap_dropped, refund_to,
+                                       budget_parent, VA-Fenster pro Prozess,
+                                       on_group_death leert das CNode
+Xernel/kernel/src/endpoint.rs       -> Handles mit Generation, Platz-Wieder-
+                                       verwendung, COST, live_count
+Xernel/kernel/src/notification.rs   -> dito, Lebensdauer mit dem Erzeuger
+Xernel/kernel/src/frame_ref.rs      -> Registry der Frame-Objekte (Zahler)
+Xernel/kernel/src/mm/frame.rs       -> Bitmap-Allocator im physischen Speicher
+Xernel/kernel/src/mm.rs             -> heap_used
+Xernel/kernel/src/elf.rs            -> besessene Seiten, I-Cache nach Kopie
+Xernel/kernel/src/syscall.rs        -> Handles, Sweeps an jedem Cap-Verlust,
+                                       SYSINFO 6–10, 0.40.0
+Xernel/kernel/src/arch/{x86_64,aarch64,riscv64}/ -> OWNED-Bit, vspace_destroy,
+                                       sync_icache
+Xernel/libs/xabi/src/nr.rs          -> info::LIVE_* , KERNEL_HEAP_USED
+Xernel/userland/init/src/main.rs    -> cleanup_check + Rollen leaker/sharer/
+                                       reader/holder
+docs/book/src/{status,syscalls}.md, AGENTS.md

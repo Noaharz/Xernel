@@ -317,16 +317,10 @@ const _: () = {
     assert!(SYS_CALL_TIMEOUT == nr::CALL_TIMEOUT && SYS_EP_STATUS == nr::EP_STATUS);
 };
 
-/// Next free virtual address for DMA-buffer mappings (`SYS_DMA_ALLOC`).
-static NEXT_DMA_VA: Mutex<u64> = Mutex::new(0x6000_0000);
-const DMA_REGION_END: u64 = 0x7000_0000;
-
-/// Next free virtual address for shared-memory frame mappings
-/// (`SYS_FRAME_ALLOC` / `SYS_MAP_FRAME`). Like the MMIO/DMA windows this is a
-/// single monotonic allocator across processes — each process maps into its OWN
-/// address space, so the same VA in different spaces does not collide.
-static NEXT_SHARED_VA: Mutex<u64> = Mutex::new(0x7000_0000);
-const SHARED_REGION_END: u64 = 0x8000_0000;
+// The DMA window [0x6000_0000, 0x7000_0000) and the shared-frame window
+// [0x7000_0000, 0x8000_0000) are handed out per address space (since 0.40;
+// until then one global counter, so every process's mappings used up the
+// window for all of them). See `process::current_take_va`.
 /// Upper bound on a single shared-frame allocation (256 KiB = 64 pages), so a
 /// bogus page count can't exhaust RAM in one call.
 const MAX_SHARED_PAGES: u64 = 64;
@@ -345,7 +339,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.39.0";
+const KERNEL_VERSION: &str = "0.40.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -457,7 +451,10 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_CALL_TIMEOUT => sys_call_timeout(args[0], args[1], args[2], args[3], args[4]),
         SYS_EP_STATUS => sys_ep_status(args[0]),
         SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
-            Some(_) => 0,
+            Some(c) => {
+                crate::process::cap_dropped(Some(c));
+                0
+            }
             None => u64::MAX,
         },
         SYS_RECV_BADGED => sys_recv_inner(args[0], args[1], args[2], true),
@@ -644,19 +641,15 @@ fn dma_alloc_charged(pages: u64, out_ptr: u64) -> Option<()> {
             (pages * PAGE) as usize,
         );
     }
-    let mut next = NEXT_DMA_VA.lock();
-    let va_base = *next;
-    match va_base.checked_add(pages * PAGE) {
-        Some(end) if end <= DMA_REGION_END => {}
-        _ => return None,
-    }
-    for i in 0..pages {
-        if !arch::map_user(va_base + i * PAGE, phys + i * PAGE, true, false) {
-            return None;
+    let mapped = crate::process::current_take_va(crate::process::VaWindow::Dma, pages * PAGE).filter(|&va| {
+        (0..pages).all(|i| arch::map_user(va + i * PAGE, phys + i * PAGE, true, false))
+    });
+    let Some(va_base) = mapped else {
+        for i in 0..pages {
+            frame::free(phys + i * PAGE);
         }
-    }
-    *next = va_base + pages * PAGE;
-    drop(next);
+        return None;
+    };
 
     let buf = user_slice_mut(out_ptr, 16)?;
     buf[0..8].copy_from_slice(&va_base.to_le_bytes());
@@ -722,10 +715,10 @@ fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
             None => return u64::MAX, // nothing to grant from that slot
         }
     };
-    if crate::endpoint::send(id as usize, word, cap, badge) {
+    if crate::endpoint::send(id, word, cap, badge) {
         // Wake any process parked in RECV on this endpoint — the message is now
         // waiting for it.
-        crate::endpoint::arrived(id as usize);
+        crate::endpoint::arrived(id);
         0
     } else {
         u64::MAX
@@ -746,7 +739,7 @@ fn sys_recv_inner(ep_slot: u64, out_ptr: u64, dst_slot: u64, badged: bool) -> u6
         return u64::MAX;
     };
     loop {
-        if let Some(m) = crate::endpoint::try_recv(id as usize) {
+        if let Some(m) = crate::endpoint::try_recv(id) {
             let (word, cap, badge) = (m.word, m.cap, m.badge);
             if let Some((pid, seq)) = m.caller {
                 // A one-word RECV cannot reply. Fail the call instead of
@@ -754,8 +747,10 @@ fn sys_recv_inner(ep_slot: u64, out_ptr: u64, dst_slot: u64, badged: bool) -> u6
                 crate::process::deliver_reply(pid, seq, crate::endpoint::Message::failure());
             }
             if let Some(c) = cap {
-                if dst_slot != u64::MAX && !crate::process::current_cap_install(dst_slot as usize, c)
-                {
+                if dst_slot == u64::MAX {
+                    crate::process::cap_dropped(Some(c)); // discarded on request
+                } else if !crate::process::current_cap_install(dst_slot as usize, c) {
+                    crate::process::cap_dropped(Some(c));
                     return u64::MAX; // destination slot occupied/invalid
                 }
             }
@@ -768,12 +763,12 @@ fn sys_recv_inner(ep_slot: u64, out_ptr: u64, dst_slot: u64, badged: bool) -> u6
             }
             return 0;
         }
-        if crate::endpoint::is_dead(id as usize) {
+        if crate::endpoint::is_dead(id) {
             return u64::MAX; // its owner ended: nothing will ever arrive
         }
         // Nothing yet — really block (no busy-yield). We wake and re-check when a
         // SEND arrives on this endpoint.
-        crate::process::block_on(crate::process::BlockReason::Endpoint(id as usize));
+        crate::process::block_on(crate::process::BlockReason::Endpoint(id));
     }
 }
 
@@ -785,9 +780,9 @@ fn sys_signal(notif_slot: u64, bits: u64) -> u64 {
         println!("[cap] DENY signal (no Notification capability in slot {notif_slot})");
         return u64::MAX;
     };
-    if crate::notification::signal(id as usize, bits) {
+    if crate::notification::signal(id, bits) {
         // Wake any process parked in WAIT on this notification.
-        crate::process::wake(crate::process::BlockReason::Notification(id as usize));
+        crate::process::wake(crate::process::BlockReason::Notification(id));
         0
     } else {
         u64::MAX
@@ -803,11 +798,13 @@ fn sys_wait(notif_slot: u64) -> u64 {
         return 0;
     };
     loop {
-        if let Some(bits) = crate::notification::poll_take(id as usize) {
-            return bits;
+        match crate::notification::poll_take(id) {
+            Ok(Some(bits)) => return bits,
+            Ok(None) => {}
+            Err(()) => return 0, // the notification died with its creator
         }
         // Really block until a SIGNAL on this notification wakes us.
-        crate::process::block_on(crate::process::BlockReason::Notification(id as usize));
+        crate::process::block_on(crate::process::BlockReason::Notification(id));
     }
 }
 
@@ -818,18 +815,15 @@ fn sys_wait(notif_slot: u64) -> u64 {
 /// `SYS_MAP_FRAME` (a delegated frame) — the same physical run mapped into a
 /// second address space is exactly shared memory.
 fn map_shared(phys: u64, pages: u64) -> Option<u64> {
-    let mut next = NEXT_SHARED_VA.lock();
-    let va_base = *next;
-    match va_base.checked_add(pages * PAGE) {
-        Some(end) if end <= SHARED_REGION_END => {}
-        _ => return None,
-    }
+    let va_base = crate::process::current_take_va(crate::process::VaWindow::Shared, pages * PAGE)?;
     for i in 0..pages {
         if !arch::map_user(va_base + i * PAGE, phys + i * PAGE, true, false) {
+            for j in 0..i {
+                arch::unmap_user(va_base + j * PAGE);
+            }
             return None;
         }
     }
-    *next = va_base + pages * PAGE;
     Some(va_base)
 }
 
@@ -877,8 +871,15 @@ fn sys_frame_alloc(pages: u64, cap_slot: u64, out_ptr: u64) -> u64 {
     // delegate. A bad/occupied slot is a caller error — unwind it.
     if !crate::process::current_cap_install(cap_slot as usize, crate::cap::CapEntry::frame(phys, pages))
     {
+        // The pages are mapped already; take them out again before freeing.
+        for i in 0..pages {
+            arch::unmap_user(va + i * PAGE);
+        }
         return unwind(Some(phys));
     }
+    // A frame object now: it lives while a cap or a mapping names it.
+    crate::frame_ref::register(phys, pages, crate::process::getpid());
+    crate::process::current_note_shared(phys);
     0
 }
 
@@ -894,6 +895,7 @@ fn sys_map_frame(cap_slot: u64, out_ptr: u64) -> u64 {
     let Some(va) = map_shared(phys, pages) else {
         return u64::MAX;
     };
+    crate::process::current_note_shared(phys);
     let Some(buf) = user_slice_mut(out_ptr, 8) else {
         return u64::MAX;
     };
@@ -916,6 +918,11 @@ fn sysinfo(which: u64) -> u64 {
             0 => u64::MAX,
             ns => ns,
         },
+        xabi::nr::info::LIVE_ENDPOINTS => crate::endpoint::live_count() as u64,
+        xabi::nr::info::LIVE_NOTIFICATIONS => crate::notification::live_count() as u64,
+        xabi::nr::info::FRAME_OBJECTS => crate::frame_ref::count() as u64,
+        xabi::nr::info::LIVE_PROCESSES => crate::process::live_count(),
+        xabi::nr::info::KERNEL_HEAP_USED => crate::mm::heap_used() as u64,
         _ => u64::MAX,
     }
 }
@@ -1015,8 +1022,7 @@ fn sys_wait_pid(proc_slot: u64) -> u64 {
 
 /// Copy the caller's capability in `src_slot` into slot `dst_slot` of the
 /// process named by the `Process` cap in `proc_slot`.
-/// Kernel memory one endpoint costs against `Untyped` (queue head + slack).
-const ENDPOINT_COST: u64 = 256;
+use crate::endpoint::COST as ENDPOINT_COST;
 
 fn sys_endpoint_new(dst_slot: u64) -> u64 {
     if !crate::process::current_charge_untyped(ENDPOINT_COST) {
@@ -1027,11 +1033,11 @@ fn sys_endpoint_new(dst_slot: u64) -> u64 {
         crate::process::current_refund_untyped(ENDPOINT_COST);
         return u64::MAX;
     };
-    if crate::process::current_cap_install(dst_slot as usize, CapEntry::endpoint(id as u64)) {
+    if crate::process::current_cap_install(dst_slot as usize, CapEntry::endpoint(id)) {
         0
     } else {
-        // Slot taken: the endpoint stays allocated but unreachable, like any
-        // object whose last cap is gone (no revocation yet, see status.md).
+        // Slot taken: the endpoint stays allocated but unreachable until its
+        // owner (the caller) ends — then it is freed like all its endpoints.
         crate::process::current_refund_untyped(ENDPOINT_COST);
         u64::MAX
     }
@@ -1055,7 +1061,7 @@ fn sys_fault_set(proc_slot: u64, ep_slot: u64) -> u64 {
             println!("[cap] DENY fault_set (no Endpoint capability in slot {ep_slot})");
             return u64::MAX;
         };
-        Some((id as usize, badge))
+        Some((id, badge))
     };
     if crate::process::set_fault_endpoint(pid, ep) {
         0
@@ -1130,7 +1136,6 @@ fn sys_call_timeout(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64, t
     let Ok(cap) = cap_to_send(cap_slot) else {
         return u64::MAX;
     };
-    let id = id as usize;
     // Nobody will ever answer on a dead endpoint: fail at once (the message
     // gets the failure reply too, as callers before 0.38 expected).
     let gone = |msg_ptr| {
@@ -1141,6 +1146,7 @@ fn sys_call_timeout(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64, t
         return gone(msg_ptr);
     }
     let (pid, seq) = crate::process::begin_call();
+    let sent_cap = cap;
     let m = crate::endpoint::Message { word, cap, badge, len, data, caller: Some((pid, seq)), failed: false };
     if !crate::endpoint::enqueue(id, m) {
         return u64::MAX;
@@ -1157,7 +1163,9 @@ fn sys_call_timeout(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64, t
             crate::process::set_deadline(None);
             // Take the request back if no receiver has it yet, and make a
             // late reply to this call land nowhere.
-            crate::endpoint::cancel(id, pid, seq);
+            if crate::endpoint::cancel(id, pid, seq) {
+                crate::process::cap_dropped(sent_cap); // the copy it carried
+            }
             crate::process::abandon_call();
             return 1;
         }
@@ -1167,8 +1175,8 @@ fn sys_call_timeout(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64, t
         return gone(msg_ptr);
     }
     if let Some(c) = reply.cap {
-        if recv_slot != u64::MAX {
-            let _ = crate::process::current_cap_install(recv_slot as usize, c);
+        if recv_slot == u64::MAX || !crate::process::current_cap_install(recv_slot as usize, c) {
+            crate::process::cap_dropped(Some(c));
         }
     }
     if write_msg(msg_ptr, &reply) {
@@ -1180,7 +1188,7 @@ fn sys_call_timeout(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64, t
 
 fn sys_ep_status(ep_slot: u64) -> u64 {
     match crate::process::current_endpoint_id(ep_slot as usize) {
-        Some(id) => u64::from(crate::endpoint::is_dead(id as usize)),
+        Some(id) => u64::from(crate::endpoint::is_dead(id)),
         None => u64::MAX,
     }
 }
@@ -1220,11 +1228,12 @@ fn sys_recv_timeout(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64, 
     let deadline = deadline_after(timeout_ns);
     crate::process::set_deadline(deadline);
     loop {
-        if let Some(m) = crate::endpoint::try_recv(id as usize) {
+        if let Some(m) = crate::endpoint::try_recv(id) {
             crate::process::set_deadline(None);
             if let Some(c) = m.cap {
-                if dst_slot != u64::MAX {
-                    let _ = crate::process::current_cap_install(dst_slot as usize, c);
+                // The slot was checked free above; without one the cap is dropped.
+                if dst_slot == u64::MAX || !crate::process::current_cap_install(dst_slot as usize, c) {
+                    crate::process::cap_dropped(Some(c));
                 }
             }
             if let Some((pid, seq)) = m.caller {
@@ -1237,7 +1246,7 @@ fn sys_recv_timeout(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64, 
             write_msg(msg_ptr, &m);
             return 0;
         }
-        if crate::endpoint::is_dead(id as usize) {
+        if crate::endpoint::is_dead(id) {
             crate::process::set_deadline(None);
             return u64::MAX; // its owner ended: nothing will ever arrive
         }
@@ -1245,11 +1254,11 @@ fn sys_recv_timeout(ep_slot: u64, msg_ptr: u64, dst_slot: u64, reply_slot: u64, 
             crate::process::set_deadline(None);
             return 1;
         }
-        crate::process::block_on(crate::process::BlockReason::Endpoint(id as usize));
+        crate::process::block_on(crate::process::BlockReason::Endpoint(id));
     }
 }
 
-const NOTIFICATION_COST: u64 = 64;
+use crate::notification::COST as NOTIFICATION_COST;
 
 fn sys_notification_new(dst_slot: u64) -> u64 {
     if !crate::process::current_slot_free(dst_slot as usize) {
@@ -1259,11 +1268,11 @@ fn sys_notification_new(dst_slot: u64) -> u64 {
         println!("[cap] DENY notification_new (no Untyped budget)");
         return u64::MAX;
     }
-    let Some(id) = crate::notification::create() else {
+    let Some(id) = crate::notification::create(crate::process::getpid()) else {
         crate::process::current_refund_untyped(NOTIFICATION_COST);
         return u64::MAX;
     };
-    if crate::process::current_cap_install(dst_slot as usize, CapEntry::notification(id as u64)) {
+    if crate::process::current_cap_install(dst_slot as usize, CapEntry::notification(id)) {
         0
     } else {
         crate::process::current_refund_untyped(NOTIFICATION_COST);
@@ -1279,15 +1288,22 @@ fn sys_wait_timeout(notif_slot: u64, timeout_ns: u64) -> u64 {
     let deadline = deadline_after(timeout_ns);
     crate::process::set_deadline(deadline);
     loop {
-        if let Some(bits) = crate::notification::poll_take(id as usize) {
-            crate::process::set_deadline(None);
-            return bits;
+        match crate::notification::poll_take(id) {
+            Ok(Some(bits)) => {
+                crate::process::set_deadline(None);
+                return bits;
+            }
+            Ok(None) => {}
+            Err(()) => {
+                crate::process::set_deadline(None);
+                return u64::MAX; // the notification died with its creator
+            }
         }
         if deadline.is_some() && crate::process::deadline_passed() {
             crate::process::set_deadline(None);
             return 0;
         }
-        crate::process::block_on(crate::process::BlockReason::Notification(id as usize));
+        crate::process::block_on(crate::process::BlockReason::Notification(id));
     }
 }
 
@@ -1306,9 +1322,9 @@ fn sys_ep_bind(ep_slot: u64, notif_slot: u64, bits: u64) -> u64 {
         if bits == 0 {
             return u64::MAX;
         }
-        Some((n as usize, bits))
+        Some((n, bits))
     };
-    if crate::endpoint::bind(ep as usize, to) {
+    if crate::endpoint::bind(ep, to) {
         0
     } else {
         u64::MAX

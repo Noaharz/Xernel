@@ -21,6 +21,10 @@ const AP_RO: u64 = 1 << 7;
 const SH_INNER: u64 = 3 << 8;
 const AF: u64 = 1 << 10;
 const NG: u64 = 1 << 11;
+/// Software bit (55): the address space owns this leaf's frame (allocated
+/// for it by `vspace_alloc_map`) and frees it in [`destroy`]. All other
+/// mappings — shared frames, DMA, device memory — are borrowed.
+pub const OWNED: u64 = 1 << 55;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ADDR: u64 = 0x0000_ffff_ffff_f000;
@@ -192,8 +196,40 @@ fn user_entry(phys: u64, writable: bool, executable: bool, device: bool) -> u64 
 
 /// Map a user page into address space `l0` (need not be active). Fails if
 /// the page is already mapped.
-pub fn map_user(l0: u64, va: u64, pa: u64, writable: bool, executable: bool) -> bool {
-    set_entry(l0, va, user_entry(pa, writable, executable, false), false)
+pub fn map_user(l0: u64, va: u64, pa: u64, writable: bool, executable: bool, owned: bool) -> bool {
+    let own = if owned { OWNED } else { 0 };
+    set_entry(l0, va, user_entry(pa, writable, executable, false) | own, false)
+}
+
+/// Tear down lower-half address space `l0`: free every frame it owns, all its
+/// page tables and the level-0 table. Returns the number of frames given back.
+///
+/// # Safety
+/// `l0` must come from [`new_space`], must not be active (its TLB entries are
+/// non-global and dropped on every switch), and must never be used again.
+pub unsafe fn destroy(l0: u64) -> u64 {
+    fn walk(table: u64, level: u8) -> u64 {
+        let base = (table + hhdm()) as *const u64;
+        let mut freed = 0;
+        for i in 0..512 {
+            // SAFETY: page tables are frames reachable through the HHDM.
+            let e = unsafe { base.add(i).read_volatile() };
+            if e & VALID == 0 {
+                continue;
+            }
+            if level == 3 {
+                if e & OWNED != 0 {
+                    frame::free(e & ADDR);
+                    freed += 1;
+                }
+            } else if e & TABLE != 0 {
+                freed += walk(e & ADDR, level + 1);
+            }
+        }
+        frame::free(table);
+        freed + 1
+    }
+    walk(l0, 0)
 }
 
 /// Map a user device page (uncached) into the active space; idempotent.
@@ -364,7 +400,7 @@ pub fn space_selftest() -> bool {
     let Some(pa) = frame::alloc() else {
         return false;
     };
-    if !map_user(space, TEST_VA, pa, true, false) {
+    if !map_user(space, TEST_VA, pa, true, false, true) {
         return false;
     }
     const SENTINEL: u64 = 0x1234_5678_9abc_def0;
@@ -376,6 +412,8 @@ pub fn space_selftest() -> bool {
         p.write_volatile(SENTINEL);
         let ok = p.read_volatile() == SENTINEL;
         switch(original);
-        ok
+        // The space owns TEST_VA's frame: tearing it down returns both the
+        // frame and the four tables (L0..L3) it needed.
+        ok && destroy(space) == 5
     }
 }

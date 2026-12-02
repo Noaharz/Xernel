@@ -149,6 +149,14 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   `sleep`/`usleep`; `errno` pro Thread; Heap, Datei-Sitzung und Slot-Vergabe
   sind threadsicher. Ein hängender Boot-Test bricht nach 300 s mit `FAILED`
   ab (`XERNEL_TEST_TIMEOUT`).
+- **Aufräumen beim Prozesstod (seit 0.40):** was ein Prozess hatte, kommt
+  zurück — sein Adressraum (Programm, Stack, Heap, Umgebung, Seitentabellen),
+  seine Capabilities, seine Endpoints und Notifications (deren Plätze unter
+  neuer Generation wiederverwendet werden), geteilte Frames, sobald niemand
+  sie mehr nennt, das Budget an den, der es gegeben hat, und sein Eintrag im
+  Kernel, sobald niemand mehr eine `Process`-Cap hält. Beweis im Boot-Test:
+  300 Kinder hintereinander, danach sind RAM, Objekte, Budget und Kernel-Heap
+  byte-genau wie vorher. Ohne das waren es 57 MB weniger.
 - **Endpunkte mit Lebensdauer (seit 0.38):** ein Endpunkt stirbt mit dem
   Prozess, der ihn erzeugt hat; offene Calls scheitern dann sofort (`EPIPE`
   in C) statt ewig zu hängen, auch die, die der Server schon angenommen
@@ -248,6 +256,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.40.0 Aufräumen | **Was ein Prozess hatte, kommt nach seinem Tod zurück:** Adressräume werden abgebaut (eigene Seiten per Software-Bit markiert, `vspace_destroy` auf beiden Architekturen), Frame-Objekte leben, solange eine Cap, eine Nachricht oder eine Abbildung sie nennt, Endpoints und Notifications sterben mit ihrem Erzeuger und ihre Plätze werden mit Generationszähler wiederverwendet, Budget fließt über die Ursprungskette zurück, Prozesseinträge werden vergessen, wenn niemand mehr fragen kann; Frame-Allocator als Bitmap im physischen Speicher (zusammenhängende Läufe auch aus Freigegebenem); DMA- und Frame-Fenster pro Adressraum; `SYSINFO` 6–10 für Leck-Prüfungen |
 | 0.39.0 Arm | **AArch64 als zweite Zielarchitektur, vollständig:** eigener HAL (`arch/aarch64`: TTBR0/TTBR1-Seitentabellen, Geräte-Fenster, Vektortabelle, `svc`-Syscalls, EL0-Eintritt, Kontextwechsel mit FP/SIMD-Sicherung, GICv3, Generic Timer auf festem Raster, PCIe über ECAM und I/O-Fenster, PL011, Semihosting-Exit); User-Target mit Hardware-FP; xtask `--arch aarch64`; ABI-Unterschiede benannt (`ENTRY_SP_MOD16`, `char` vorzeichenlos, Fehlervektor); Boot-Test meldet fehlende Hardware und fehlgeschlagene Cap-Prüfungen jetzt als FAILED |
 | 0.38.0 Lebensdauer | **Calls hängen nicht mehr an toten Servern:** Endpunkte sterben mit ihrem Erzeuger, eingereihte und angenommene Calls scheitern beim Tod des Servers (`CALL` → 2, C: `EPIPE`); `CALL_TIMEOUT` (58), `EP_STATUS` (59); Namensdienst räumt Namen toter Server ab; xlibc `xernel_call_timeout`, `xernel_endpoint_alive`, `xernel_budget_split`, `EPIPE`; Kernel-Fixes: `block_on` lässt die Zeit laufen, wenn irgendein Thread mit Frist wartet (ein ungetakteter Call blockierte sonst ein `nanosleep`), Boot-Test meldet Deadlocks als FAILED |
 
@@ -283,10 +292,16 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
 - XMM-Save im Context-Switch (Adressraum-Trennung selbst läuft seit 0.11)
 - **Kein argv-Transport** in `SPAWN` (nur Environment) — C-Programme sehen
   `argc == 1`
-- Aufräumen nach dem Tod eines Prozesses: seit 0.34 wird der Kernel-Stack
-  zurückgegeben; Frames, Adressraum und Capability-Space bleiben belegt, und wer
-  auf sein IPC-Endpoint (oder eine Antwort per `CALL`) wartet, erfährt nichts
-  davon
-- **Kernel-Heap fest 1 MiB:** reicht nach den Fixes aus 0.34, wächst aber nicht
+- **Kein Revoke und kein Unmap:** eine Cap lässt sich nur in den eigenen Slots
+  löschen, nicht in fremden zurücknehmen; geteilte Abbildungen bleiben, bis
+  der Adressraum endet (die Fenster-Adressen werden nicht wiederverwendet)
+- **DMA-Puffer toter Treiber** werden bewusst nicht freigegeben: das Gerät
+  könnte noch hineinschreiben (ohne IOMMU/Geräte-Reset nicht sicher)
+- Budget, das ein Prozess *direkt vom Kernel* hat (der Root), fließt nirgends
+  hin zurück; bricht die Ursprungskette ab, ist der Rest verloren
+- Endpoints/Notifications leben mit ihrem Erzeuger, nicht mit ihren Caps: wer
+  lange lebt und viele anlegt, ohne sie zu brauchen, hält sie fest
+- **Kernel-Heap fest 1 MiB:** wächst nicht; seit 0.40 bleiben tote Prozesse aber
+  nicht mehr darin liegen
 - ELF-Loader vom Kernel in einen Root-Server verlagern
 - Tastatur: Shift/Modifier; IO-APIC-Basis aus ACPI statt hartkodiert

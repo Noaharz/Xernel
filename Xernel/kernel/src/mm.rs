@@ -46,6 +46,11 @@ pub fn init_frames() {
     frame::init(crate::arch::usable_regions().map(|(start, end)| frame::Region::new(start, end)));
 }
 
+/// Bytes of kernel heap currently allocated.
+pub fn heap_used() -> usize {
+    ALLOCATOR.lock().used()
+}
+
 /// Log a one-line summary of physical memory.
 pub fn report() {
     let (in_use, total) = frame::stats();

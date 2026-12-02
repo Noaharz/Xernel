@@ -109,6 +109,15 @@ pub mod info {
     pub const TICK_NS: u64 = 4;
     /// Resolution of `CLOCK_NS` in ns.
     pub const CLOCK_RES_NS: u64 = 5;
+    /// Kernel objects alive right now (since 0.40) — what a leak check
+    /// compares before and after: endpoints, notifications, frame objects
+    /// (`FRAME_ALLOC`), and threads that have not ended.
+    pub const LIVE_ENDPOINTS: u64 = 6;
+    pub const LIVE_NOTIFICATIONS: u64 = 7;
+    pub const FRAME_OBJECTS: u64 = 8;
+    pub const LIVE_PROCESSES: u64 = 9;
+    /// Bytes of kernel heap in use.
+    pub const KERNEL_HEAP_USED: u64 = 10;
 }
 
 /// Keys for `SYSINFO_STR(which, buf, len)`.

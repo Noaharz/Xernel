@@ -2095,6 +2095,18 @@ fn combined_client() -> ! {
     if env_has(b"XERNEL_ROLE=granted") {
         granted_child();
     }
+    if env_has(b"XERNEL_ROLE=leaker") {
+        leaker_child(false);
+    }
+    if env_has(b"XERNEL_ROLE=sharer") {
+        leaker_child(true);
+    }
+    if env_has(b"XERNEL_ROLE=reader") {
+        reader_child();
+    }
+    if env_has(b"XERNEL_ROLE=holder") {
+        holder_child();
+    }
 
     // Kernel objects cost Untyped; a client without budget cannot mint them.
     print("[Client] endpoint_new ohne Untyped-Budget: ");
@@ -3053,6 +3065,9 @@ pub extern "C" fn _start() -> ! {
             if !fault_demo() {
                 root_status = 1;
             }
+            if !cleanup_check() {
+                root_status = 1;
+            }
             // Always stop a started server, even if the test failed — a
             // server left running would hang the boot test instead of failing it.
             let up = services_start();
@@ -3083,4 +3098,228 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+// --- Aufraeumen (0.40): was ein Prozess hatte, kommt nach seinem Tod zurueck ---
+
+const SYS_NOTIFICATION_NEW: u64 = 54;
+const CLEAN_PROC_SLOT: u64 = 34;
+const CLEAN_EP_SLOT: u64 = 35;
+const CLEAN_FRAME_SLOT: u64 = 36;
+const CLEAN_BUDGET_SLOT: u64 = 37;
+const CLEAN_STALE_SLOT: u64 = 38;
+const SYS_EP_STATUS: u64 = 59;
+/// More rounds than there are endpoint slots (256): without slot reuse the
+/// children would run out of endpoints part-way.
+const CLEAN_ROUNDS: u64 = 300;
+/// Budget each child gets; it spends 4416 of it (endpoint 256, notification
+/// 64, one frame 4096).
+const CLEAN_BUDGET: u64 = 8192;
+/// Child slots.
+const CHILD_EP_OWN: u64 = 20;
+const CHILD_NOTIF_OWN: u64 = 21;
+const CHILD_FRAME_OWN: u64 = 22;
+const CHILD_SHARE_EP: u64 = 8;
+const CHILD_READ_FRAME: u64 = 6;
+
+/// A child that takes one of everything: an endpoint, a notification, a
+/// shared frame (with a message carrying its cap left queued on its own
+/// endpoint), private heap pages. With `share` it also sends the frame cap
+/// to the parent's endpoint in slot 8. Exits 0 if all of it worked.
+fn leaker_child(share: bool) -> ! {
+    let mut va = 0u64;
+    let mut ok = syscall3(SYS_ENDPOINT_NEW, CHILD_EP_OWN, 0, 0) == 0
+        && syscall3(SYS_NOTIFICATION_NEW, CHILD_NOTIF_OWN, 0, 0) == 0
+        && frame_alloc(1, CHILD_FRAME_OWN, &mut va) == 0;
+    if ok {
+        for (i, &b) in b"lebt\0".iter().enumerate() {
+            // SAFETY: frame_alloc mapped a full page at `va`.
+            unsafe { core::ptr::write_volatile((va as *mut u8).add(i), b) };
+        }
+        ok = ipc_send(CHILD_EP_OWN, 1, CHILD_FRAME_OWN) == 0;
+    }
+    if ok && share {
+        // The frame for the parent — and a cap to our own endpoint, which
+        // dies with us: the parent checks that this stale cap never reaches
+        // whatever lives in the slot next.
+        ok = ipc_send(CHILD_SHARE_EP, 2, CHILD_FRAME_OWN) == 0 && ipc_send(CHILD_SHARE_EP, 3, CHILD_EP_OWN) == 0;
+    }
+    let heap = sbrk(3 * 4096);
+    if heap == u64::MAX {
+        ok = false;
+    } else {
+        for page in 0..3 {
+            // SAFETY: sbrk mapped these three pages.
+            unsafe { core::ptr::write_volatile((heap + page * 4096) as *mut u64, page) };
+        }
+    }
+    exit(if ok { 0 } else { 1 });
+}
+
+/// Creates an endpoint (taking a freed slot), reports ready over slot 8, and
+/// waits on it. Nobody holds a cap to it but us: anything arriving can only
+/// be a stale cap reaching the wrong object — exit 7 then.
+fn holder_child() -> ! {
+    if syscall3(SYS_ENDPOINT_NEW, CHILD_EP_OWN, 0, 0) != 0 || ipc_send(CHILD_SHARE_EP, 4, NO_CAP) != 0 {
+        exit(1);
+    }
+    let mut w = 0u64;
+    ipc_recv(CHILD_EP_OWN, &mut w, NO_CAP);
+    exit(7);
+}
+
+/// Maps the frame granted into slot 6 and checks it reads "lebt".
+fn reader_child() -> ! {
+    let mut va = 0u64;
+    if map_frame(CHILD_READ_FRAME, &mut va) != 0 {
+        exit(1);
+    }
+    let mut got = [0u8; 4];
+    for (i, b) in got.iter_mut().enumerate() {
+        // SAFETY: map_frame mapped a full page at `va`.
+        *b = unsafe { core::ptr::read_volatile((va as *const u8).add(i)) };
+    }
+    exit(if &got == b"lebt" { 0 } else { 2 });
+}
+
+fn sysinfo(which: u64) -> u64 {
+    syscall3(SYS_SYSINFO, which, 0, 0)
+}
+
+/// The root's whole Untyped budget (summed over all its Untyped caps).
+fn budget_total() -> u64 {
+    let mut sum = 0;
+    for slot in 0..64 {
+        let mut out = [0u64; 3];
+        if syscall3(SYS_CAP_IDENTIFY, slot, out.as_mut_ptr() as u64, 0) == 0 && out[0] == 1 {
+            sum += out[1];
+        }
+    }
+    sum
+}
+
+/// RAM in use, endpoints, notifications, frame objects, live processes, the
+/// root's budget, kernel heap.
+fn snapshot() -> [u64; 7] {
+    [sysinfo(1), sysinfo(6), sysinfo(7), sysinfo(8), sysinfo(9), budget_total(), sysinfo(10)]
+}
+
+/// Run init as a child in role `env` with `budget` bytes and the given
+/// `(our slot, its slot)` grants; wait for it, drop its Process cap. Its exit
+/// code (u64::MAX if it could not be started).
+fn run_child(env: &[u8], budget: u64, grants: &[(u64, u64)]) -> u64 {
+    if spawn_env(SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, CLEAN_PROC_SLOT) == u64::MAX {
+        return u64::MAX;
+    }
+    let mut ok = true;
+    if budget > 0 {
+        ok = syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, CLEAN_BUDGET_SLOT, budget) == 0
+            && cap_grant(CLEAN_PROC_SLOT, CLEAN_BUDGET_SLOT, CHILD_BUDGET_SLOT) == 0;
+    }
+    for &(from, to) in grants {
+        ok = ok && cap_grant(CLEAN_PROC_SLOT, from, to) == 0;
+    }
+    if !ok {
+        kill(CLEAN_PROC_SLOT, 9);
+    } else {
+        syscall3(SYS_RESUME, CLEAN_PROC_SLOT, 0, 0);
+    }
+    let code = wait_pid(CLEAN_PROC_SLOT);
+    syscall3(SYS_CAP_DELETE, CLEAN_PROC_SLOT, 0, 0);
+    if ok { code } else { u64::MAX }
+}
+
+fn print_row(label: &str, before: u64, after: u64) {
+    print("     ");
+    print(label);
+    print(": ");
+    print_u64(before);
+    print(" -> ");
+    print_u64(after);
+    print(if before == after { "\n" } else { "  (VERAENDERT)\n" });
+}
+
+/// What a process takes must come back when it ends — memory, kernel
+/// objects, budget, kernel bookkeeping — and shared memory must live exactly
+/// as long as someone still holds it.
+fn cleanup_check() -> bool {
+    print(" Aufraeum-Check: ");
+    print_u64(CLEAN_ROUNDS);
+    print(" Kinder, jedes mit Endpoint, Notification, Frame, Heap\n");
+    // The root's own endpoint for the sharing part: made before the baseline,
+    // it lives as long as the root does.
+    if syscall3(SYS_ENDPOINT_NEW, CLEAN_EP_SLOT, 0, 0) != 0 {
+        print("   endpoint_new: FEHLER\n");
+        return false;
+    }
+    // One warm-up child: the record of the most recent child lives until the
+    // next spawn reaps it, so the baseline must already contain one.
+    let mut failed = u64::from(run_child(b"XERNEL_ROLE=leaker\0\0", CLEAN_BUDGET, &[]) != 0);
+    let before = snapshot();
+    for _ in 0..CLEAN_ROUNDS {
+        if run_child(b"XERNEL_ROLE=leaker\0\0", CLEAN_BUDGET, &[]) != 0 {
+            failed += 1;
+        }
+    }
+    let after = snapshot();
+    print("   Kinder mit Fehler: ");
+    print_u64(failed);
+    print("\n");
+    let labels = ["RAM belegt (Bytes)", "Endpoints", "Notifications", "Frame-Objekte", "lebende Prozesse", "Budget (Bytes)"];
+    for (i, l) in labels.iter().enumerate() {
+        print_row(l, before[i], after[i]);
+    }
+    print_row("Kernel-Heap (Bytes)", before[6], after[6]);
+    let loop_ok = failed == 0 && after == before;
+
+    // Shared memory outlives its creator while a cap to it is in flight, is
+    // readable by a third process, and goes once the last holder lets go.
+    let sharer = run_child(b"XERNEL_ROLE=sharer\0\0", CLEAN_BUDGET, &[(CLEAN_EP_SLOT, CHILD_SHARE_EP)]);
+    let mut word = 0u64;
+    let got = sharer == 0 && ipc_recv(CLEAN_EP_SLOT, &mut word, CLEAN_FRAME_SLOT) == 0 && word == 2;
+    let alive = sysinfo(8) == before[3] + 1;
+    let reader = if got { run_child(b"XERNEL_ROLE=reader\0\0", 0, &[(CLEAN_FRAME_SLOT, CHILD_READ_FRAME)]) } else { u64::MAX };
+    let held = sysinfo(8) == before[3] + 1;
+    syscall3(SYS_CAP_DELETE, CLEAN_FRAME_SLOT, 0, 0);
+    // The sharer's endpoint died with it; a new child takes its slot. The old
+    // cap must read as dead and must not deliver into the new endpoint.
+    let mut w3 = 0u64;
+    let stale_got = got && ipc_recv(CLEAN_EP_SLOT, &mut w3, CLEAN_STALE_SLOT) == 0 && w3 == 3;
+    // A live child takes the freed slot and waits on its new endpoint.
+    let env = b"XERNEL_ROLE=holder\0\0";
+    let started = spawn_env(SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, CLEAN_PROC_SLOT) != u64::MAX
+        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, CLEAN_BUDGET_SLOT, CLEAN_BUDGET) == 0
+        && cap_grant(CLEAN_PROC_SLOT, CLEAN_BUDGET_SLOT, CHILD_BUDGET_SLOT) == 0
+        && cap_grant(CLEAN_PROC_SLOT, CLEAN_EP_SLOT, CHILD_SHARE_EP) == 0
+        && syscall3(SYS_RESUME, CLEAN_PROC_SLOT, 0, 0) == 0;
+    let mut w4 = 0u64;
+    let ready = started && ipc_recv(CLEAN_EP_SLOT, &mut w4, NO_CAP) == 0 && w4 == 4;
+    let stale_dead = syscall3(SYS_EP_STATUS, CLEAN_STALE_SLOT, 0, 0) == 1;
+    let stale_refused = ipc_send(CLEAN_STALE_SLOT, 99, NO_CAP) == u64::MAX;
+    // Had the stale send reached the holder, it would have exited with 7 by
+    // now; alive, it is killed (9).
+    syscall3(SYS_YIELD, 0, 0, 0);
+    kill(CLEAN_PROC_SLOT, 9);
+    let holder = wait_pid(CLEAN_PROC_SLOT);
+    syscall3(SYS_CAP_DELETE, CLEAN_PROC_SLOT, 0, 0);
+    syscall3(SYS_CAP_DELETE, CLEAN_STALE_SLOT, 0, 0);
+    let stale_ok = stale_got && ready && stale_dead && stale_refused && holder == 9;
+    let last = snapshot();
+    print("   geteilter Frame: Erzeuger tot, Cap unterwegs -> ");
+    print(if got && alive { "lebt" } else { "FEHLER" });
+    print(", dritter Prozess liest: ");
+    print(if reader == 0 { "\"lebt\"" } else { "FEHLER" });
+    print(", nach letzter Cap -> ");
+    print(if held && last[3] == before[3] { "freigegeben\n" } else { "FEHLER\n" });
+    print("   alte Endpoint-Cap nach Wiederverwendung des Platzes: ");
+    print(if stale_ok { "tot, Senden verweigert\n" } else { "FEHLER\n" });
+    for (i, l) in labels.iter().enumerate() {
+        if last[i] != before[i] {
+            print_row(l, before[i], last[i]);
+        }
+    }
+    let share_ok = got && alive && reader == 0 && held && stale_ok && last[..6] == before[..6];
+    print("   Aufraeumen — ");
+    print(if loop_ok && share_ok { "ok\n" } else { "FEHLER\n" });
+    loop_ok && share_ok
 }

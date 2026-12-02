@@ -65,10 +65,20 @@ pub fn phys_of(l4_phys: u64, virt: u64) -> Option<u64> {
         .map(|p| p.as_u64())
 }
 
+/// Software bit marking a leaf whose frame the address space *owns* (it was
+/// allocated for it by [`alloc_map_user`]) and frees in [`destroy`]. Every
+/// other mapping — shared frames, DMA, device memory — is borrowed.
+const OWNED: PageTableFlags = PageTableFlags::BIT_9;
+
 /// Map a user page into address space `l4_phys` (not necessarily the active
-/// one). `writable`/`executable` control W and NX.
+/// one). `writable`/`executable` control W and NX. The frame stays the
+/// caller's (borrowed).
 pub fn map_user(l4_phys: u64, virt: u64, phys: u64, writable: bool, executable: bool) -> bool {
-    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    map_user_flags(l4_phys, virt, phys, writable, executable, PageTableFlags::empty())
+}
+
+fn map_user_flags(l4_phys: u64, virt: u64, phys: u64, writable: bool, executable: bool, extra: PageTableFlags) -> bool {
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | extra;
     if writable {
         flags |= PageTableFlags::WRITABLE;
     }
@@ -128,8 +138,10 @@ pub fn selftest() -> bool {
         p.write_volatile(SENTINEL);
         ok = p.read_volatile() == SENTINEL;
         switch(original);
+        // The space owns TEST_VA's frame: tearing it down returns that frame
+        // and the four tables (PML4..PT) it needed.
+        ok && destroy(space) == 5
     }
-    ok
 }
 
 /// Allocate, map (read/write) and zero one fresh user page in `l4_phys` at
@@ -142,5 +154,44 @@ pub fn alloc_map_user(l4_phys: u64, virt: u64, writable: bool, executable: bool)
     unsafe {
         core::ptr::write_bytes((phys + paging::hhdm_offset()) as *mut u8, 0, 4096);
     }
-    map_user(l4_phys, virt, phys, writable, executable)
+    if map_user_flags(l4_phys, virt, phys, writable, executable, OWNED) {
+        true
+    } else {
+        frame::free(phys);
+        false
+    }
+}
+
+/// Tear down address space `l4_phys`: free every frame it owns, every page
+/// table of its lower (private) half, and the PML4 itself. The kernel half is
+/// shared and untouched. Returns the number of frames given back.
+///
+/// # Safety
+/// `l4_phys` must come from [`new`], must not be active, and must never be
+/// used again.
+pub unsafe fn destroy(l4_phys: u64) -> u64 {
+    fn walk(table_phys: u64, level: u8) -> u64 {
+        let mut freed = 0;
+        let table = table_mut(table_phys);
+        let end = if level == 4 { KERNEL_PML4_START } else { 512 };
+        for i in 0..end {
+            let e = &table[i];
+            let flags = e.flags();
+            if !flags.contains(PageTableFlags::PRESENT) {
+                continue;
+            }
+            let next = e.addr().as_u64();
+            if level == 1 {
+                if flags.contains(OWNED) {
+                    frame::free(next);
+                    freed += 1;
+                }
+            } else if !flags.contains(PageTableFlags::HUGE_PAGE) {
+                freed += walk(next, level - 1);
+            }
+        }
+        frame::free(table_phys);
+        freed + 1
+    }
+    walk(l4_phys, 4)
 }

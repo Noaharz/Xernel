@@ -1,48 +1,67 @@
-//! Reference counting for shared (delegated) frames — the lifetime half of
-//! capability revocation.
+//! Frame objects — shared memory that outlives no one who still uses it.
 //!
-//! A `Frame` capability can be copied to other processes over IPC (the file-
-//! service hands clients a page). The physical memory must stay alive while ANY
-//! holder still references it and be reclaimed the moment the last reference
-//! goes away. We track that with one counter per physical base address.
+//! `FRAME_ALLOC` makes a *frame object*: a physically contiguous run of pages,
+//! named by `Frame` capabilities (`object` = physical base, `badge` = pages)
+//! and mapped into address spaces (`FRAME_ALLOC` itself, `MAP_FRAME`). Caps are
+//! copied freely (SEND copies), so no single holder may decide when the memory
+//! goes back to the pool.
 //!
-//! The count is maintained at exactly the points a Frame-cap reference is
-//! created or destroyed:
-//!   - `SYS_FRAME_ALLOC` installs the first cap            -> [`inc`] (0 -> 1)
-//!   - `SYS_SEND` copies a Frame cap into a message        -> [`inc`] (in-flight)
-//!   - `SYS_RECV` discards an arriving Frame cap           -> [`dec`]
-//!     (installing it instead just relocates the same reference — no change)
-//!   - `SYS_FRAME_DROP` removes an installed cap           -> [`dec`]
-//! When [`dec`] returns `true`, the caller frees the underlying frames.
+//! Since 0.40 the rule is: a frame object lives while something references it
+//! — a `Frame` cap in any CNode, a cap riding in a queued message or an
+//! undelivered reply, or a mapping in an address space that still exists.
+//! Whenever a reference may have disappeared (a cap deleted or dropped, a
+//! process died, an address space torn down) the kernel *sweeps* the objects
+//! concerned (`process::sweep_frames`): it looks for any remaining reference
+//! and frees the pages if there is none. A sweep over everything is cheap at
+//! Xernel's scale and, unlike a counter, cannot be forgotten on one of the
+//! many paths a cap travels.
 //!
-//! Limitation (honest): a process that exits while still holding a Frame cap is
-//! not swept, so its reference — and the frame — leaks. A full seL4-style
-//! capability-derivation tree (revoke a child's authority from the parent) is a
-//! larger, later piece; this closes the common alloc → share → drop → free path.
+//! This module is the registry: which physical bases are frame objects, and
+//! how many pages each has. Memory of other kinds (a process's private pages,
+//! DMA buffers) is not here.
 
 use alloc::collections::BTreeMap;
 
 use spin::Mutex;
 
-/// Physical base address -> number of live Frame-cap references to it.
-static REFS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+use crate::mm::frame;
 
-/// Record one more reference to the frame at physical base `phys`.
-pub fn inc(phys: u64) {
-    *REFS.lock().entry(phys).or_insert(0) += 1;
+/// Physical base address -> (number of pages, the process that paid).
+static OBJECTS: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Record a fresh frame object, paid for by process `payer`.
+pub fn register(phys: u64, pages: u64, payer: u64) {
+    OBJECTS.lock().insert(phys, (pages, payer));
 }
 
-/// Drop one reference to the frame at `phys`. Returns `true` if that was the
-/// last reference (the count hit zero and the entry was removed) — the caller
-/// must then free the physical frames.
-pub fn dec(phys: u64) -> bool {
-    let mut refs = REFS.lock();
-    if let Some(count) = refs.get_mut(&phys) {
-        *count -= 1;
-        if *count == 0 {
-            refs.remove(&phys);
-            return true;
+/// Is `phys` the base of a live frame object?
+pub fn is_object(phys: u64) -> bool {
+    OBJECTS.lock().contains_key(&phys)
+}
+
+/// The record of process `from` is being forgotten: objects it paid for are
+/// now accounted to `to` (where its budget came from), so a later free still
+/// refunds someone.
+pub fn repoint(from: u64, to: u64) {
+    for (_, payer) in OBJECTS.lock().values_mut() {
+        if *payer == from {
+            *payer = to;
         }
     }
-    false
+}
+
+/// Number of live frame objects (for the boot test's leak check).
+pub fn count() -> usize {
+    OBJECTS.lock().len()
+}
+
+/// Free frame object `phys` — the caller has established that nothing
+/// references it any more. Returns `(pages, payer)` so the caller can refund
+/// the payer's budget.
+pub fn release(phys: u64) -> Option<(u64, u64)> {
+    let (pages, payer) = OBJECTS.lock().remove(&phys)?;
+    for i in 0..pages {
+        frame::free(phys + i * frame::FRAME_SIZE);
+    }
+    Some((pages, payer))
 }

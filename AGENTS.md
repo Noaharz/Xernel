@@ -280,7 +280,7 @@ Die schweren *Konzepte* sind erledigt; das hier ist überwiegend Muster-Arbeit.
 | ~~4~~ | ~~Echte Wait-Queues statt busy-yield~~ **ERLEDIGT (0.23.0)**: `Blocked`-State + `block_on`/`wake`, `RECV`/`WAIT` schlafen wirklich | — | — | — |
 | 5 | **Server-Crates füllen**: Datei-Service nach `servers/vfs`, Netz nach `servers/netstack` ziehen. Mehrere Images gehen seit 0.30 (`SPAWN(1)` lädt `libctest.elf`); es fehlt ein Namens-Lookup für Images | mittel | servers/*, xtask, process.rs | ein Server läuft als eigenes Image und bedient init |
 | 9 | **xlibc ausbauen**: `open/read/close` über einen Datei-Server mit fd-Protokoll, argv-Transport in `SPAWN` (printf-Gleitkomma seit 0.37) | mittel | libs/xlibc, servers/vfs | ein C-Programm liest eine Datei aus XernelFS per `fopen` |
-| 6 | **Cap-Revocation + Unmap**: `Frame`-Caps zurücknehmen, geteilte VAs freigeben (heute nur monoton hoch) | hoch (Kernel) | syscall.rs, cap.rs, paging | ein freigegebener Frame ist nicht mehr mappbar |
+| 6 | **Cap-Revocation + Unmap**: Freigabe beim Tod und bei der letzten Cap läuft seit 0.40; es fehlen ein echtes Revoke (fremde Kopien zurücknehmen) und `UNMAP` (geteilte VAs freigeben) | hoch (Kernel) | syscall.rs, cap.rs, paging | ein zurückgenommener Frame ist bei keinem Halter mehr mappbar |
 | 7 | **`SPAWN` ausbauen**: Eltern/Kind, `wait`/Exit-Status, Caps gezielt mitgeben | mittel | process.rs, syscall.rs | Root erfährt den Exit-Code eines Kindes |
 | ~~8~~ | ~~Andere Arch~~ **AArch64 ERLEDIGT (0.39.0)**: voller Boot-Test auf QEMU `virt`. Offen: Device Tree statt fester `virt`-Adressen, RISC-V | — | — | — |
 
@@ -367,6 +367,22 @@ nicht pushen, melden.
   Erzeuger, ist der Endpunkt tot, egal wer ihn sonst hält. Prozess-Ende
   läuft immer über `on_group_death` (EXIT, Absturz, KILL) — neue Pfade, die
   einen Prozess beenden, müssen es auch aufrufen.
+- **Aufräumen (seit 0.40) — neue Ressourcen müssen mitmachen.** Wer etwas
+  Neues einem Prozess gibt, muss sagen, wann es zurückkommt:
+  - User-Seiten, die der Adressraum *besitzt*, nur über `vspace_alloc_map`
+    anlegen (setzt das OWNED-Bit; `vspace_destroy` gibt genau diese frei).
+    `vspace_map`/`map_user` sind *geliehen* und werden nie freigegeben.
+  - Endpoint-/Notification-Caps tragen ein **Handle** (Platz | Generation
+    << 32), nie einen nackten Index. Immer über die Modul-Funktionen gehen,
+    die die Generation prüfen.
+  - Jeder Pfad, auf dem eine Cap verschwindet (gelöscht, beim Empfang
+    verworfen, Nachricht verworfen), ruft `process::cap_dropped` — sonst
+    bleibt ein Frame-Objekt für immer liegen.
+  - Wer Budget verbraucht, registriert den Zahler (Vorbild: `frame_ref::
+    register(.., getpid())`), damit die Kosten beim Freigeben zurückfließen.
+  - Abgebaut wird erst, wenn der Adressraum nicht aktiv ist: `process::reap()`
+    läuft in spawn, wait_pid und kill. Der Boot-Test vergleicht SYSINFO 1, 6–10
+    vor und nach 300 Kindern; ein Leck macht ihn rot.
 - **Nachricht eingereiht → `endpoint::arrived(id)`** statt nur
   `wake(Endpoint)`: nur so wird eine per `EP_BIND` gebundene Notification
   signalisiert.

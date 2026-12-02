@@ -20,7 +20,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::{arch, mm::frame};
+use crate::arch;
 
 const PAGE: u64 = 4096;
 
@@ -37,7 +37,6 @@ pub enum ElfError {
     TooSmall,
     BadMagic,
     NotElf64Le,
-    NoFrame,
     MapFailed,
     Malformed,
 }
@@ -126,19 +125,14 @@ pub fn load(image: &[u8], space: u64) -> Result<u64, ElfError> {
         }
     }
 
-    // Pass 2: allocate, zero, and map each page.
+    // Pass 2: allocate, zero, and map each page — owned by the space, so the
+    // image goes back to the frame pool when the process's space is destroyed.
     let hhdm = arch::hhdm_offset();
     for (&page, info) in &mut pages {
-        let phys = frame::alloc().ok_or(ElfError::NoFrame)?;
-        // SAFETY: freshly allocated frame, reachable through the HHDM for a full
-        // page; nothing else aliases it yet.
-        unsafe {
-            core::ptr::write_bytes((phys + hhdm) as *mut u8, 0, PAGE as usize);
-        }
-        if !arch::vspace_map(space, page, phys, info.writable, info.executable) {
+        if !arch::vspace_alloc_map(space, page, info.writable, info.executable) {
             return Err(ElfError::MapFailed);
         }
-        info.phys = phys;
+        info.phys = arch::vspace_phys(space, page).ok_or(ElfError::MapFailed)?;
     }
 
     // Pass 3: copy each segment's file bytes into the mapped pages.
@@ -161,6 +155,12 @@ pub fn load(image: &[u8], space: u64) -> Result<u64, ElfError> {
             }
             copied += n;
         }
+    }
+
+    // Pass 4: the code was written through the data side; make it visible to
+    // instruction fetch (a no-op where the CPU keeps them coherent).
+    for info in pages.values().filter(|i| i.executable) {
+        arch::sync_icache(info.phys, PAGE);
     }
 
     Ok(entry)

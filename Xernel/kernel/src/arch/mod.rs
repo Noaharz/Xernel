@@ -14,7 +14,7 @@ pub use self::x86_64::{
     paging_selftest, pci_config_read, port_in, PCI_IO_WINDOW, PCI_MMIO_WINDOW,
     port_out, serial_write, set_kernel_stack, switch_context, tick_ns, timer_ticks, unmap_user, usable_regions,
     user_phys, user_range_ok, vspace_alloc_map, vspace_current, vspace_map, vspace_new,
-    vspace_phys, vspace_selftest,
+    vspace_destroy, vspace_phys, vspace_selftest, sync_icache,
     vspace_switch,
 };
 #[cfg(target_arch = "x86_64")]
@@ -30,7 +30,7 @@ pub use self::aarch64::{
     paging_selftest, pci_config_read, port_in, PCI_IO_WINDOW, PCI_MMIO_WINDOW,
     port_out, serial_write, set_kernel_stack, switch_context, tick_ns, timer_ticks, unmap_user, usable_regions,
     user_phys, user_range_ok, vspace_alloc_map, vspace_current, vspace_map, vspace_new,
-    vspace_phys, vspace_selftest,
+    vspace_destroy, vspace_phys, vspace_selftest, sync_icache,
     vspace_switch,
 };
 #[cfg(target_arch = "aarch64")]
@@ -46,7 +46,7 @@ pub use self::riscv64::{
     paging_selftest, pci_config_read, port_in, PCI_IO_WINDOW, PCI_MMIO_WINDOW,
     port_out, serial_write, set_kernel_stack, switch_context, tick_ns, timer_ticks, unmap_user, usable_regions,
     user_phys, user_range_ok, vspace_alloc_map, vspace_current, vspace_map, vspace_new,
-    vspace_phys, vspace_selftest,
+    vspace_destroy, vspace_phys, vspace_selftest, sync_icache,
     vspace_switch,
 };
 #[cfg(target_arch = "riscv64")]
