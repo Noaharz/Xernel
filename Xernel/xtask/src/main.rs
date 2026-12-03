@@ -202,7 +202,7 @@ fn build_user(workspace: &Path, arch: Arch, release: bool) -> Result<PathBuf> {
     cmd.current_dir(workspace)
         .env("RUSTFLAGS", format!("-C link-arg=-T{}", linker.display()))
         .arg("build")
-        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names", "--package", "virtio"])
+        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names", "--package", "virtio", "--package", "netstack"])
         .arg("--target")
         .arg(&target_json)
         .arg("-Z")
@@ -354,6 +354,8 @@ fn build_iso(
     fs_err::copy(&crashd_elf, iso_root.join("boot").join("crashd.elf"))?;
     // The virtio-blk driver (since 0.41): its own process, serves "blk".
     fs_err::copy(user_dir.join("virtio"), iso_root.join("boot").join("virtio.elf"))?;
+    // The network server (since 0.42): NIC + TCP/IP, serves sockets as "net".
+    fs_err::copy(user_dir.join("netstack"), iso_root.join("boot").join("netstack.elf"))?;
     // Applications: appN.elf, found by init through IMAGE_FIND.
     let mut cfg = fs_err::read_to_string(workspace.join("boot").join("limine.cfg"))?;
     for (i, app) in apps.iter().enumerate() {

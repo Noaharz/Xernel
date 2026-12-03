@@ -172,10 +172,58 @@ unsafe fn path_of<'a>(p: *const c_char) -> Result<&'a [u8], c_int> {
     Ok(s)
 }
 
-fn desc(fd: c_int) -> Result<Desc, c_int> {
+/// Marks a descriptor as a socket (`crate::net`); `sfd` is then the
+/// server's socket handle and `off` the receive timeout in ms.
+pub(crate) const F_SOCKET: u64 = 1 << 62;
+
+fn raw_desc(fd: c_int) -> Result<Desc, c_int> {
     let i = usize::try_from(fd).map_err(|_| errno::EBADF)?;
     // SAFETY: single-threaded process.
     unsafe { (*FDS.get()).get(i).copied().flatten() }.ok_or(errno::EBADF)
+}
+
+/// A FILE descriptor; sockets have no offset, size or path.
+fn desc(fd: c_int) -> Result<Desc, c_int> {
+    let d = raw_desc(fd)?;
+    if d.flags & F_SOCKET != 0 {
+        return Err(errno::ESPIPE);
+    }
+    Ok(d)
+}
+
+/// The socket behind `fd`: `(handle, receive timeout in ms)`.
+pub(crate) fn socket_of(fd: c_int) -> Result<(u64, u64), c_int> {
+    let d = raw_desc(fd)?;
+    if d.flags & F_SOCKET == 0 {
+        return Err(errno::ENOTSOCK);
+    }
+    Ok((d.sfd, d.off))
+}
+
+pub(crate) fn is_socket(fd: c_int) -> bool {
+    socket_of(fd).is_ok()
+}
+
+/// Enter a socket into the descriptor table.
+pub(crate) fn socket_fd(handle: u64) -> Result<c_int, c_int> {
+    let _guard = FsGuard::new();
+    // SAFETY: under FS_LOCK.
+    let slot = unsafe { (*FDS.get()).iter().skip(FIRST_FILE_FD).position(Option::is_none) }
+        .map(|i| i + FIRST_FILE_FD)
+        .ok_or(errno::EMFILE)?;
+    set_desc(slot as c_int, Some(Desc { sfd: handle, off: 0, flags: F_SOCKET }));
+    Ok(slot as c_int)
+}
+
+pub(crate) fn socket_set_timeout(fd: c_int, ms: u64) -> Result<(), c_int> {
+    let _guard = FsGuard::new();
+    let mut d = raw_desc(fd)?;
+    if d.flags & F_SOCKET == 0 {
+        return Err(errno::ENOTSOCK);
+    }
+    d.off = ms;
+    set_desc(fd, Some(d));
+    Ok(())
 }
 
 fn set_desc(fd: c_int, d: Option<Desc>) {
@@ -185,7 +233,7 @@ fn set_desc(fd: c_int, d: Option<Desc>) {
 
 /// Is `fd` a file (not the console)? Used by unistd/stdio to route.
 pub(crate) fn is_file(fd: c_int) -> bool {
-    desc(fd).is_ok()
+    raw_desc(fd).is_ok()
 }
 
 // ------------------------------------------------------------------- fcntl.h
@@ -217,6 +265,13 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: u32) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
+    if let Ok((h, _)) = socket_of(fd) {
+        {
+            let _guard = FsGuard::new();
+            set_desc(fd, None);
+        }
+        return crate::net::close_handle(h);
+    }
     let _guard = FsGuard::new();
     if (0..FIRST_FILE_FD as c_int).contains(&fd) {
         return 0; // the console stays; closing it is a no-op
@@ -269,6 +324,10 @@ fn file_size(d: Desc) -> Result<u64, c_int> {
 
 /// `read()` for a file descriptor (called from `unistd::read`).
 pub(crate) fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t {
+    if is_socket(fd) {
+        // SAFETY: forwarded C contract.
+        return unsafe { crate::net::recv(fd, buf, n, 0) };
+    }
     let _guard = FsGuard::new();
     let r = desc(fd).and_then(|mut d| {
         let got = pread_desc(d, buf.cast(), n, d.off)?;
@@ -281,6 +340,10 @@ pub(crate) fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t {
 
 /// `write()` for a file descriptor (called from `unistd::write`).
 pub(crate) fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t {
+    if is_socket(fd) {
+        // SAFETY: forwarded C contract.
+        return unsafe { crate::net::send(fd, buf, n, 0) };
+    }
     let _guard = FsGuard::new();
     let r = desc(fd).and_then(|mut d| {
         let put = pwrite_desc(d, buf.cast(), n, d.off)?;

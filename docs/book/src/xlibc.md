@@ -27,7 +27,9 @@ Stand 0.38.0: ein Fundament, keine vollständige libc. Verifiziert durch
 | `fcntl.h` | `open` (`O_RDONLY/WRONLY/RDWR/CREAT/EXCL/TRUNC/APPEND/DIRECTORY`, glibc-Werte), `creat` |
 | `sys/stat.h` | `stat`, `lstat`, `fstat`, `mkdir`, `S_IS*`; `struct stat` im x86_64-glibc-Layout (Zeiten und uid/gid = 0) |
 | `dirent.h` | `opendir`, `readdir`, `rewinddir`, `closedir`; `struct dirent` im glibc-Layout (`d_type` = `DT_REG`/`DT_DIR`) |
-| `errno.h` | `EPERM ENOENT EIO EBADF ENOMEM EACCES EFAULT EBUSY EEXIST ENOTDIR EISDIR EINVAL EMFILE EFBIG ENOSPC ESPIPE EPIPE ERANGE ENAMETOOLONG ENOSYS ENOTEMPTY` (klassische Unix-Werte, eine Quelle: `xstd::vfs::err`) |
+| `sys/socket.h`, `netinet/in.h`, `arpa/inet.h` (seit 0.42) | `socket` (`AF_INET`, `SOCK_STREAM`), `connect`, `send`, `recv`, `setsockopt` (`SO_RCVTIMEO`), `htons/ntohs/htonl/ntohl`, `inet_pton`, `inet_addr`; `read`/`write`/`close` gehen auch auf Sockets. Bedient vom Netz-Server `"net"` |
+| `sys/time.h` | `struct timeval` |
+| `errno.h` | `EPERM ENOENT EIO EBADF ENOMEM EACCES EFAULT EBUSY EEXIST ENOTDIR EISDIR EINVAL EMFILE EFBIG ENOSPC ESPIPE EPIPE ERANGE ENAMETOOLONG ENOSYS ENOTEMPTY`, seit 0.42 `ENOTSOCK EPROTONOSUPPORT EAFNOSUPPORT ECONNRESET EISCONN ENOTCONN ETIMEDOUT ECONNREFUSED EHOSTUNREACH` (klassische Unix-Werte, eine Quelle: `xstd::vfs::err`) |
 
 `stddef.h`, `stdint.h`, `stdarg.h`, `stdbool.h`, `limits.h` liefert clang selbst.
 
@@ -134,6 +136,8 @@ per `SPAWN`/`SPAWN_ENV` mit diesem Index.
 ## Was fehlt (ehrlich)
 
 `strtod`/`%a`/`long double`, `scanf`, `rename`, `dup`, Arbeitsverzeichnis, Pipes, Wanduhr, `signal.h`,
-`setjmp`/`longjmp`, `math.h`, Locale/`wchar`. Die nächsten Hebel sind
-XernelFS hinter dem VFS (persistente Dateien), ein argv-Transport in `SPAWN`
-und eine Wanduhr (RTC).
+`setjmp`/`longjmp`, `math.h`, Locale/`wchar`. Sockets: nur TCP-Clients —
+kein `bind`/`listen`/`accept`, kein UDP, kein `poll` auf Sockets, kein DNS
+(`getaddrinfo`); ein Prozess hat eine Netz-Sitzung, ein blockierendes `recv`
+hält andere Threads beim Senden auf. Die nächsten Hebel sind ein
+argv-Transport in `SPAWN` und eine Wanduhr (RTC).

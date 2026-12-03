@@ -11,6 +11,10 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -819,6 +823,93 @@ static void test_persistence(void) {
     printf("   [libctest] Startzaehler /data/boots: %d (Zeilen in /data/log/starts: %d)\n", boots, lines);
 }
 
+/* Read exactly n bytes (or until EOF/error). */
+static size_t recv_all(int fd, unsigned char *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = recv(fd, buf + got, n - got, 0);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    return got;
+}
+
+/* Sockets through the network server (since 0.42). SLIRP runs `cat` as a
+ * TCP echo server at 10.0.2.100:9 (xtask guestfwd). */
+static void test_network(void) {
+    struct in_addr a;
+    check(inet_pton(AF_INET, "10.0.2.100", &a) == 1 && a.s_addr == htonl(0x0a000264), "inet_pton");
+    check(inet_pton(AF_INET, "10.0.2.300", &a) == 0 && inet_addr("1.2.3") == INADDR_NONE, "inet_pton/inet_addr lehnen Unsinn ab");
+    errno = 0;
+    check(socket(10, SOCK_STREAM, 0) == -1 && errno == EAFNOSUPPORT, "socket(AF_INET6) -> EAFNOSUPPORT");
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    check(fd >= 3, "socket(AF_INET, SOCK_STREAM)");
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9);
+    sa.sin_addr.s_addr = inet_addr("10.0.2.100");
+    check(connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0, "connect 10.0.2.100:9 (TCP-Handshake)");
+
+    const char *hello = "HALLO NETZ\n";
+    unsigned char back[64];
+    check(send(fd, hello, 11, 0) == 11, "send");
+    check(recv_all(fd, back, 11) == 11 && memcmp(back, hello, 11) == 0, "recv: Echo stimmt");
+
+    /* Many segments: windowing, retransmission timer, reassembly. */
+    enum { BIG = 20000 };
+    static unsigned char out[BIG], in[BIG];
+    for (int i = 0; i < BIG; i++) out[i] = (unsigned char)(i * 7 + 3);
+    /* Generous: the server loses every 7th data segment on purpose, and the
+     * peer resends with its own back-off. */
+    struct timeval tv = { 30, 0 };
+    check(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "setsockopt SO_RCVTIMEO");
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    check(send(fd, out, BIG, 0) == BIG, "send 20000 Bytes");
+    size_t got = recv_all(fd, in, BIG);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long echo_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    check(got == BIG && memcmp(in, out, BIG) == 0, "20000 Bytes Echo zurueck, unveraendert");
+
+    /* read/write work on a socket descriptor too. */
+    char c = 0;
+    check(write(fd, "x", 1) == 1 && read(fd, &c, 1) == 1 && c == 'x', "write/read auf Socket-fd");
+
+    struct timeval quick = { 0, 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &quick, sizeof quick);
+    errno = 0;
+    check(recv(fd, back, sizeof back, 0) == -1 && errno == EAGAIN, "recv ohne Daten -> EAGAIN nach SO_RCVTIMEO");
+    errno = 0;
+    check(lseek(fd, 0, SEEK_SET) == -1 && errno == ESPIPE, "lseek auf Socket -> ESPIPE");
+    check(close(fd) == 0, "close(Socket)");
+    errno = 0;
+    check(send(fd, "x", 1, 0) == -1 && errno == EBADF, "send nach close -> EBADF");
+
+    /* Two connections at once: each gets its own echo. */
+    int s1 = socket(AF_INET, SOCK_STREAM, 0), s2 = socket(AF_INET, SOCK_STREAM, 0);
+    sa.sin_port = htons(9);
+    check(connect(s1, (struct sockaddr *)&sa, sizeof sa) == 0 && connect(s2, (struct sockaddr *)&sa, sizeof sa) == 0,
+          "zwei Verbindungen gleichzeitig");
+    check(send(s1, "eins\n", 5, 0) == 5 && send(s2, "zwei\n", 5, 0) == 5, "auf beiden senden");
+    check(recv_all(s2, back, 5) == 5 && memcmp(back, "zwei\n", 5) == 0, "Echo auf Verbindung 2");
+    check(recv_all(s1, back, 5) == 5 && memcmp(back, "eins\n", 5) == 0, "Echo auf Verbindung 1");
+    close(s1);
+    close(s2);
+
+    /* Nobody listens on the gateway's port 1: refused, not hung. */
+    int r = socket(AF_INET, SOCK_STREAM, 0);
+    sa.sin_port = htons(1);
+    sa.sin_addr.s_addr = inet_addr("10.0.2.2");
+    errno = 0;
+    int rc = connect(r, (struct sockaddr *)&sa, sizeof sa);
+    check(rc == -1 && (errno == ECONNREFUSED || errno == ETIMEDOUT), "connect ohne Gegenstelle -> Fehler statt Haengen");
+    printf("   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in %ld ms trotz Paketverlust), zwei Verbindungen, connect ohne Gegenstelle -> %s\n",
+           echo_ms, strerror(errno));
+    close(r);
+}
+
 int main(int argc, char **argv, char **envp) {
     const char *role = getenv("LIBCTEST_ROLE");
     if (role) return child_role(role);
@@ -838,6 +929,7 @@ int main(int argc, char **argv, char **envp) {
     test_threads();
     test_poll();
     test_call_lifetime();
+    test_network();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

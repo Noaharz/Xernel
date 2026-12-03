@@ -68,9 +68,8 @@ const REPLY_EP_SLOT: u64 = 4;
 const NOTIF_SLOT: u64 = 5;
 const NO_CAP: u64 = u64::MAX;
 
-/// Readiness bits the services raise on the notification once up.
+/// Readiness bit the service host raises on the notification once up.
 const READY_BIT: u64 = 0x1;
-const NET_READY_BIT: u64 = 0x2;
 
 /// File-service protocol. A request is one `u64`: the opcode in the top byte,
 /// its argument in the low 56 bits. Each request gets exactly one `u64` reply.
@@ -81,31 +80,6 @@ const OP_NAMECH: u64 = 3; // arg = index<<8 | pos   -> one byte of the name
 const OP_DATACH: u64 = 4; // arg = index<<16 | off  -> one byte of the contents
 const OP_READFILE: u64 = 5; // arg = index   -> size; reply GRANTS a Frame cap to
                             //                  the shared page holding the file
-
-/// Network-service protocol. Every net op carries the socket index in the top
-/// 4 bits of the 56-bit argument (see `SOCK_SHIFT`), so the service can track
-/// several concurrent TCP connections at once.
-const OP_NET_CONNECT: u64 = 10; // arg = sock | ip[31..0] | port[47..32] -> 0/MAX
-const OP_NET_SEND: u64 = 11; // arg = sock | len -> #bytes sent
-const OP_NET_RECV: u64 = 12; // arg = sock | max -> #bytes received
-const OP_NET_CLOSE: u64 = 13; // arg = sock -> 0
-const OP_NET_GET_FRAME: u64 = 14; // arg = sock -> size; reply GRANTS a Frame cap
-const OP_NET_GET_READY: u64 = 15; // arg = (unused) -> bitmask of sockets with data
-
-/// Concurrent TCP connections the network service tracks. Each socket gets its
-/// own local port (`49152 + index`) and its own shared data frame.
-const SOCK_MAX: usize = 4;
-/// Socket index lives in the top 4 bits of the op argument; the lower 52 bits
-/// hold the op-specific payload.
-const SOCK_SHIFT: u64 = 52;
-const SOCK_MASK: u64 = 0xF;
-const ARG_MASK: u64 = (1 << 52) - 1;
-
-/// Ready-set bits on the shared notification (slot 5): bits 0/1 report service
-/// readiness (`READY_BIT`, `NET_READY_BIT`), socket `i`'s data-readiness is
-/// `1 << (NET_SOCK_BIT + i)` — one WAIT yields which of several sockets are
-/// readable, the select/epoll shape.
-const NET_SOCK_BIT: u64 = 2;
 
 /// CNode slots for the shared-memory frames on BOTH sides (different address
 /// spaces, so the same indexes are free in each): the service allocates one
@@ -707,83 +681,12 @@ fn read_by_index(b: &mut Blk, i: usize, out: &mut [u8]) -> Option<usize> {
     fs_read(b, &name, out)
 }
 
-#[derive(Copy, Clone)]
-struct TcpState {
-    dmac: [u8; 6],
-    dip: [u8; 4],
-    sport: u16,
-    dport: u16,
-    our_seq: u32,
-    their_ack: u32,
-    active: bool,
-}
-
-impl TcpState {
-    fn new() -> Self {
-        Self {
-            dmac: [0; 6],
-            dip: [0; 4],
-            sport: 0,
-            dport: 0,
-            our_seq: 0,
-            their_ack: 0,
-            active: false,
-        }
-    }
-}
-
-/// The combined service loop: receives requests on the request endpoint,
-/// dispatches to the filesystem or network stack, and replies. This is
-/// the consolidated driver/service host for Xernel.
-fn combined_service(blk: &mut Blk, net: &mut Net) {
-    // One TCP state per socket; each uses its own local port so incoming
-    // segments can be demultiplexed by destination port.
-    let mut socks = [TcpState::new(); SOCK_MAX];
-    for (i, s) in socks.iter_mut().enumerate() {
-        s.sport = (49152 + i) as u16;
-    }
-    // Ready-set bookkeeping: `pending[i]` is set once a data frame for socket
-    // `i` arrived and was buffered into its shared frame but not yet handed
-    // out; `pending_len[i]` is how many bytes are waiting there.
-    let mut pending = [false; SOCK_MAX];
-    let mut pending_len = [0u32; SOCK_MAX];
-
-    // Initialize network: DHCP + ARP gateway.
-    print(" Service-Host: Initialisiere Netzwerk (DHCP)...\n");
-    if let Some(ip) = net_dhcp(net) {
-        print(" Service-Host: IP erhalten: ");
-        print_ip(&ip);
-        print("\n");
-    } else {
-        print(" Service-Host: DHCP fehlgeschlagen (nutze Default 10.0.2.15)\n");
-    }
-
-    print(" Service-Host: Aufloesen Gateway-MAC...\n");
-    let mut gmac = [0u8; 6];
-    if let Some(mac) = net_resolve(net, GW_IP) {
-        gmac = mac;
-        print(" Service-Host: Gateway bei ");
-        print_mac(&gmac);
-        print("\n");
-    } else {
-        print(" Service-Host: ARP-Gateway FEHLER\n");
-    }
-
-    // Allocate one shared page per socket; keep the Frame caps in slots 6..9.
-    let mut shm_va = [0u64; SOCK_MAX];
-    let mut have_shm = [false; SOCK_MAX];
-    for i in 0..SOCK_MAX {
-        have_shm[i] = frame_alloc(1, SHM_FRAME_SLOT + i as u64, &mut shm_va[i]) == 0;
-        if have_shm[i] {
-            print(" Service-Host: Socket-");
-            print_u64(i as u64);
-            print(" Frame bei 0x");
-            print_hex(shm_va[i], 8);
-            print(" (Cap in Slot ");
-            print_u64(SHM_FRAME_SLOT + i as u64);
-            print(")\n");
-        }
-    }
+/// The service loop of the root's legacy demo: serves the flat XernelFS on
+/// the demo disk to the combined client over the seeded endpoint pair. (The
+/// network moved to its own server in 0.42.)
+fn combined_service(blk: &mut Blk) {
+    let mut shm_va = 0u64;
+    let have_shm = frame_alloc(1, SHM_FRAME_SLOT, &mut shm_va) == 0;
     print(" Service-Host: bereit, warte auf Anfragen\n");
     loop {
         let mut req = 0u64;
@@ -797,894 +700,23 @@ fn combined_service(blk: &mut Blk, net: &mut Net) {
             print(" Service-Host: Abschied — beende\n");
             return;
         }
-
-        match op {
-            OP_READFILE => {
-                // Bulk file data is handed out through socket 0's shared frame
-                // (slot 6) — the same bulk-data page mechanism.
-                let (size, grant) = if have_shm[0] {
-                    let page =
-                        unsafe { core::slice::from_raw_parts_mut(shm_va[0] as *mut u8, PAGE_BYTES) };
-                    match read_by_index(blk, arg as usize, page) {
-                        Some(n) => (n as u64, SHM_FRAME_SLOT),
-                        None => (u64::MAX, NO_CAP),
-                    }
-                } else {
-                    (u64::MAX, NO_CAP)
-                };
-                ipc_send(REPLY_EP_SLOT, size, grant);
-            }
-            OP_NET_CONNECT => {
-                // arg = sock | ip[31..0] | port[47..32]
-                let sock = ((arg >> SOCK_SHIFT) & SOCK_MASK) as usize;
-                if sock >= SOCK_MAX {
-                    ipc_send(REPLY_EP_SLOT, u64::MAX, NO_CAP);
-                    continue;
+        if op == OP_READFILE {
+            // Bulk file data goes through a shared frame (slot 6).
+            let (size, grant) = if have_shm {
+                // SAFETY: frame_alloc mapped one page at shm_va.
+                let page = unsafe { core::slice::from_raw_parts_mut(shm_va as *mut u8, PAGE_BYTES) };
+                match read_by_index(blk, arg as usize, page) {
+                    Some(n) => (n as u64, SHM_FRAME_SLOT),
+                    None => (u64::MAX, NO_CAP),
                 }
-                let a = arg & ARG_MASK;
-                let dip = (a as u32).to_be_bytes();
-                let dport = (a >> 32) as u16;
-                print(" Service-Host: Socket ");
-                print_u64(sock as u64);
-                print(" Connect an ");
-                print_ip(&dip);
-                print(":");
-                print_u64(u64::from(dport));
-                print("\n");
-
-                let tcp = &mut socks[sock];
-                tcp.dip = dip;
-                tcp.dport = dport;
-                tcp.dmac = gmac;
-                tcp.active = net_connect(net, tcp);
-                ipc_send(REPLY_EP_SLOT, if tcp.active { 0 } else { u64::MAX }, NO_CAP);
-            }
-            OP_NET_SEND => {
-                // arg = sock | len
-                let sock = ((arg >> SOCK_SHIFT) & SOCK_MASK) as usize;
-                let len = (arg & ARG_MASK) as usize;
-                let mut res = u64::MAX;
-                if sock < SOCK_MAX && socks[sock].active && have_shm[sock] && len <= PAGE_BYTES {
-                    let tcp = &mut socks[sock];
-                    let data =
-                        unsafe { core::slice::from_raw_parts(shm_va[sock] as *const u8, len) };
-                    if net_tcp_send(
-                        net,
-                        tcp.dmac,
-                        tcp.dip,
-                        tcp.sport,
-                        tcp.dport,
-                        tcp.our_seq,
-                        tcp.their_ack,
-                        TCP_PSH | TCP_ACK,
-                        data,
-                    ) {
-                        tcp.our_seq += len as u32;
-                        res = len as u64;
-                    }
-                }
-                ipc_send(REPLY_EP_SLOT, res, NO_CAP);
-            }
-            OP_NET_RECV => {
-                // arg = sock | max. Drains any frame the ready-set already
-                // buffered for this socket; otherwise polls the NIC, buffering
-                // (not dropping) frames that belong to other sockets.
-                let sock = ((arg >> SOCK_SHIFT) & SOCK_MASK) as usize;
-                let max = (arg & ARG_MASK) as usize;
-                let mut res = u64::MAX;
-                if sock < SOCK_MAX && socks[sock].active && have_shm[sock] {
-                    let mut got = 0u64;
-                    if pending[sock] {
-                        got = pending_len[sock].min(max as u32) as u64;
-                        pending[sock] = false;
-                        pending_len[sock] = 0;
-                    } else {
-                        let my_port = socks[sock].sport;
-                        for _attempt in 0..6 {
-                            net_rx_arm(net);
-                            let mut e = [0u8; 256];
-                            if !net_rx_wait(net, &mut e) {
-                                break;
-                            }
-                            // TCP dest port (offset 34+2) demuxes which socket
-                            // this segment belongs to.
-                            let f_dport = (usize::from(e[36]) << 8) | usize::from(e[37]);
-                            if f_dport != usize::from(my_port) {
-                                net_buffer_frame(
-                                    net,
-                                    &e,
-                                    &mut socks,
-                                    &shm_va,
-                                    &mut pending,
-                                    &mut pending_len,
-                                );
-                                continue;
-                            }
-                            if net_buffer_frame(
-                                net,
-                                &e,
-                                &mut socks,
-                                &shm_va,
-                                &mut pending,
-                                &mut pending_len,
-                            ) == Some(sock)
-                            {
-                                got = pending_len[sock].min(max as u32) as u64;
-                                pending[sock] = false;
-                                pending_len[sock] = 0;
-                                break;
-                            }
-                        }
-                    }
-                    res = got;
-                }
-                ipc_send(REPLY_EP_SLOT, res, NO_CAP);
-            }
-            OP_NET_CLOSE => {
-                // arg = sock
-                let sock = ((arg >> SOCK_SHIFT) & SOCK_MASK) as usize;
-                if sock < SOCK_MAX && socks[sock].active {
-                    let tcp = &socks[sock];
-                    net_tcp_send(
-                        net,
-                        tcp.dmac,
-                        tcp.dip,
-                        tcp.sport,
-                        tcp.dport,
-                        tcp.our_seq,
-                        tcp.their_ack,
-                        TCP_FIN | TCP_ACK,
-                        &[],
-                    );
-                    socks[sock].active = false;
-                }
-                ipc_send(REPLY_EP_SLOT, 0, NO_CAP);
-            }
-            OP_NET_GET_FRAME => {
-                // arg = sock -> grant that socket's shared frame.
-                let sock = ((arg >> SOCK_SHIFT) & SOCK_MASK) as usize;
-                let (size, grant) = if sock < SOCK_MAX && have_shm[sock] {
-                    (PAGE_BYTES as u64, SHM_FRAME_SLOT + sock as u64)
-                } else {
-                    (u64::MAX, NO_CAP)
-                };
-                ipc_send(REPLY_EP_SLOT, size, grant);
-            }
-            OP_NET_GET_READY => {
-                // arg = (unused) -> bitmask of sockets whose shared frame holds
-                // buffered data. Blocks in the NIC until at least one tracked
-                // socket has data, buffering each frame per socket. Each buffer
-                // already raised the socket's ready bit on the shared
-                // notification, so a WAIT returns the same ready-set.
-                let mut mask = 0u64;
-                for (i, p) in pending.iter().enumerate() {
-                    if *p {
-                        mask |= 1u64 << i;
-                    }
-                }
-                for _attempt in 0..6 {
-                    if mask != 0 {
-                        break;
-                    }
-                    net_rx_arm(net);
-                    let mut e = [0u8; 256];
-                    if !net_rx_wait(net, &mut e) {
-                        break;
-                    }
-                    if let Some(sock) =
-                        net_buffer_frame(net, &e, &mut socks, &shm_va, &mut pending, &mut pending_len)
-                    {
-                        mask |= 1u64 << sock;
-                    }
-                }
-                ipc_send(REPLY_EP_SLOT, mask, NO_CAP);
-            }
-            _ => {
-                let reply = serve_one(blk, op, arg);
-                ipc_send(REPLY_EP_SLOT, reply, NO_CAP);
-            }
-        }
-    }
-}
-
-/// Ready-set helper: classify one received Ethernet frame. If it carries data
-/// for a tracked active socket, ACK it, buffer the payload into that socket's
-/// shared frame, and raise the socket's ready bit on the shared notification —
-/// so a `WAIT` on the notification wakes with exactly the set of readable
-/// sockets. Returns the socket that got data, or `None` if the frame was not
-/// socket data. Frames are buffered, never dropped.
-fn net_buffer_frame(
-    net: &mut Net,
-    e: &[u8],
-    socks: &mut [TcpState],
-    shm_va: &[u64],
-    pending: &mut [bool],
-    pending_len: &mut [u32],
-) -> Option<usize> {
-    let f_dport = (usize::from(e[36]) << 8) | usize::from(e[37]);
-    if !(49152..49152 + SOCK_MAX).contains(&f_dport) {
-        return None;
-    }
-    let sock = f_dport - 49152;
-    if shm_va[sock] == 0 || !socks[sock].active {
-        return None;
-    }
-    let ip_total = (usize::from(e[16]) << 8) | usize::from(e[17]);
-    let plen = ip_total.saturating_sub(40); // 20 IP + 20 TCP
-    if plen == 0 {
-        return None;
-    }
-    let seg_seq = u32::from_be_bytes([e[38], e[39], e[40], e[41]]);
-    let tcp = &mut socks[sock];
-    tcp.their_ack = seg_seq + plen as u32;
-    let n = plen.min(PAGE_BYTES).min(e.len() - 54);
-    let dest = unsafe { core::slice::from_raw_parts_mut(shm_va[sock] as *mut u8, PAGE_BYTES) };
-    dest[..n].copy_from_slice(&e[54..54 + n]);
-    net_tcp_send(
-        net,
-        tcp.dmac,
-        tcp.dip,
-        tcp.sport,
-        tcp.dport,
-        tcp.our_seq,
-        tcp.their_ack,
-        TCP_ACK,
-        &[],
-    );
-    pending[sock] = true;
-    pending_len[sock] = n as u32;
-    notify(NOTIF_SLOT, 1u64 << (NET_SOCK_BIT + sock as u64));
-    Some(sock)
-}
-
-// --- virtio-net: a user-space NIC driver, with ARP + IPv4/ICMP (ping) ---
-//
-// Same legacy virtio register block as virtio-blk, but two virtqueues: queue 0
-// is the receiveq (device writes incoming frames), queue 1 the transmitq. With
-// no features negotiated, each buffer is prefixed by a 10-byte virtio_net_hdr.
-// On top of the raw frames we speak just enough Ethernet/ARP/IPv4/ICMP to
-// resolve the gateway's MAC and ping it — real networking, all in Ring 3.
-
-const VNET_RX: u16 = 0; // receiveq index
-const VNET_TX: u16 = 1; // transmitq index
-const VNET_HDR_LEN: u64 = 10; // legacy virtio_net_hdr, no MRG_RXBUF
-const NET_BUF: u64 = 2048; // per-direction packet buffer
-
-const OUR_IP: [u8; 4] = [10, 0, 2, 15]; // our address on the SLIRP network
-const GW_IP: [u8; 4] = [10, 0, 2, 2]; // the SLIRP gateway
-const ECHO_IP: [u8; 4] = [10, 0, 2, 100]; // SLIRP guestfwd -> a `cat` TCP echo
-
-// TCP control-bit flags.
-const TCP_FIN: u8 = 0x01;
-const TCP_SYN: u8 = 0x02;
-const TCP_PSH: u8 = 0x08;
-const TCP_ACK: u8 = 0x10;
-
-/// A brought-up virtio-net device. `rx_posted`/`tx_posted` are the running
-/// counts of buffers handed to each queue; an exchange arms a receive buffer,
-/// transmits, then waits for the used ring to catch up to the count.
-struct Net {
-    io: u16,
-    mac: [u8; 6],
-    rx_ring: u64,
-    rx_used_off: u64,
-    rx_avail: u64,
-    rx_buf_va: u64,
-    rx_buf_phys: u64,
-    rx_posted: u16,
-    tx_ring: u64,
-    tx_used_off: u64,
-    tx_avail: u64,
-    tx_buf_va: u64,
-    tx_buf_phys: u64,
-    tx_posted: u16,
-}
-
-/// Lay out one legacy virtqueue `idx` in a fresh DMA buffer and tell the device
-/// its page frame. Returns (ring_va, used_off, avail_va).
-fn vq_setup(io: u16, idx: u16) -> Option<(u64, u64, u64)> {
-    port_out(io + VIO_QUEUE_SELECT, 2, u32::from(idx));
-    let n = u64::from(port_in(io + VIO_QUEUE_SIZE, 2));
-    if n == 0 {
-        return None;
-    }
-    let desc_sz = 16 * n;
-    let used_off = align_up(desc_sz + 6 + 2 * n, QALIGN);
-    let total = used_off + 6 + 8 * n;
-    let (q_va, q_phys) = dma_alloc(total);
-    if q_va == u64::MAX {
-        return None;
-    }
-    port_out(io + VIO_QUEUE_PFN, 4, (q_phys >> 12) as u32);
-    Some((q_va, used_off, q_va + desc_sz))
-}
-
-/// Bring up virtio-net device `dev`: status handshake, read the MAC, lay out the
-/// receive and transmit queues, go live. Receive buffers are armed per exchange
-/// (see `net_rx_arm`). Returns a handle, or `None` on failure.
-fn net_init(dev: u64) -> Option<Net> {
-    let bar0 = pci_read(0, dev, 0, 0x10);
-    if (bar0 & 1) != 1 {
-        print(" virtio-net: BAR0 ist kein I/O-Port\n");
-        return None;
-    }
-    let io = (bar0 & 0xFFFC) as u16;
-
-    port_out(io + VIO_STATUS, 1, 0);
-    port_out(io + VIO_STATUS, 1, ST_ACK);
-    port_out(io + VIO_STATUS, 1, ST_ACK | ST_DRIVER);
-
-    // Accept no optional features -> plain 10-byte header, no offloads.
-    let _ = port_in(io + VIO_DEVICE_FEATURES, 4);
-    port_out(io + VIO_GUEST_FEATURES, 4, 0);
-
-    // Device config begins at VIO_CONFIG; the first 6 bytes are the MAC.
-    let mut mac = [0u8; 6];
-    for (i, b) in mac.iter_mut().enumerate() {
-        *b = port_in(io + VIO_CONFIG + i as u16, 1) as u8;
-    }
-
-    let (rx_ring, rx_used_off, rx_avail) = vq_setup(io, VNET_RX)?;
-    let (rx_buf_va, rx_buf_phys) = dma_alloc(NET_BUF);
-    if rx_buf_va == u64::MAX {
-        return None;
-    }
-    let (tx_ring, tx_used_off, tx_avail) = vq_setup(io, VNET_TX)?;
-    let (tx_buf_va, tx_buf_phys) = dma_alloc(NET_BUF);
-    if tx_buf_va == u64::MAX {
-        return None;
-    }
-
-    port_out(io + VIO_STATUS, 1, ST_ACK | ST_DRIVER | ST_DRIVER_OK);
-
-    print(" virtio-net @ I/O 0x");
-    print_hex(u64::from(io), 4);
-    print(", MAC ");
-    print_mac(&mac);
-    print("\n");
-    Some(Net {
-        io,
-        mac,
-        rx_ring,
-        rx_used_off,
-        rx_avail,
-        rx_buf_va,
-        rx_buf_phys,
-        rx_posted: 0,
-        tx_ring,
-        tx_used_off,
-        tx_avail,
-        tx_buf_va,
-        tx_buf_phys,
-        tx_posted: 0,
-    })
-}
-
-/// Write one byte to a DMA buffer.
-///
-/// # Safety
-/// `va` must be a mapped, writable DMA address.
-unsafe fn wr_u8(va: u64, v: u8) {
-    (va as *mut u8).write_volatile(v);
-}
-
-/// Print a 6-byte MAC address as `xx:xx:xx:xx:xx:xx`.
-fn print_mac(mac: &[u8; 6]) {
-    for (i, b) in mac.iter().enumerate() {
-        if i > 0 {
-            print(":");
-        }
-        print_hex(u64::from(*b), 2);
-    }
-}
-
-/// The Internet checksum (RFC 1071) over `buf`: ones-complement sum of 16-bit
-/// words. Used for both the IPv4 header and the ICMP message.
-fn inet_checksum(buf: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        sum += u32::from(u16::from_be_bytes([buf[i], buf[i + 1]]));
-        i += 2;
-    }
-    if i < buf.len() {
-        sum += u32::from(buf[i]) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-/// Print an IPv4 address as dotted decimal.
-fn print_ip(ip: &[u8; 4]) {
-    for (i, b) in ip.iter().enumerate() {
-        if i > 0 {
-            print(".");
-        }
-        print_u64(u64::from(*b));
-    }
-}
-
-/// Arm one receive buffer so the device can deliver the next frame.
-fn net_rx_arm(n: &mut Net) {
-    n.rx_posted += 1;
-    // SAFETY: ring/avail are inside our mapped DMA queue buffer.
-    unsafe {
-        write_desc(n.rx_ring, 0, n.rx_buf_phys, NET_BUF as u32, DESC_WRITE, 0);
-        ((n.rx_avail + 4 + 2 * u64::from(n.rx_posted - 1)) as *mut u16).write_volatile(0);
-        ((n.rx_avail + 2) as *mut u16).write_volatile(n.rx_posted);
-    }
-    port_out(n.io + VIO_QUEUE_NOTIFY, 2, u32::from(VNET_RX));
-}
-
-/// Wait for the armed receive buffer to be filled, then copy the Ethernet frame
-/// (past the virtio-net header) into `out`. Returns false on timeout.
-fn net_rx_wait(n: &Net, out: &mut [u8]) -> bool {
-    let used = (n.rx_ring + n.rx_used_off + 2) as *const u16;
-    let mut spins = 0u64;
-    while unsafe { used.read_volatile() } != n.rx_posted {
-        spins += 1;
-        if spins > 800_000_000 {
-            return false;
-        }
-    }
-    for (k, b) in out.iter_mut().enumerate() {
-        // SAFETY: the device wrote the frame into our mapped RX buffer.
-        *b = unsafe { ((n.rx_buf_va + VNET_HDR_LEN + k as u64) as *const u8).read_volatile() };
-    }
-    true
-}
-
-/// Transmit one Ethernet `frame` (the virtio-net header is prepended for us) and
-/// wait for the device to consume it. Returns false on timeout.
-fn net_tx(n: &mut Net, frame: &[u8]) -> bool {
-    n.tx_posted += 1;
-    // SAFETY: every address is inside our mapped TX DMA buffer/queue.
-    unsafe {
-        for i in 0..VNET_HDR_LEN {
-            wr_u8(n.tx_buf_va + i, 0);
-        }
-        for (i, b) in frame.iter().enumerate() {
-            wr_u8(n.tx_buf_va + VNET_HDR_LEN + i as u64, *b);
-        }
-        write_desc(
-            n.tx_ring,
-            0,
-            n.tx_buf_phys,
-            (VNET_HDR_LEN + frame.len() as u64) as u32,
-            0,
-            0,
-        );
-        ((n.tx_avail + 4 + 2 * u64::from(n.tx_posted - 1)) as *mut u16).write_volatile(0);
-        ((n.tx_avail + 2) as *mut u16).write_volatile(n.tx_posted);
-    }
-    port_out(n.io + VIO_QUEUE_NOTIFY, 2, u32::from(VNET_TX));
-    let used = (n.tx_ring + n.tx_used_off + 2) as *const u16;
-    let mut spins = 0u64;
-    while unsafe { used.read_volatile() } != n.tx_posted {
-        spins += 1;
-        if spins > 200_000_000 {
-            return false;
-        }
-    }
-    true
-}
-
-/// Resolve `ip`'s hardware address via ARP. Returns the MAC, or None on timeout.
-fn net_resolve(n: &mut Net, ip: [u8; 4]) -> Option<[u8; 6]> {
-    let mut f = [0u8; 42];
-    for i in 0..6 {
-        f[i] = 0xFF; // dst = broadcast
-        f[6 + i] = n.mac[i]; // src = us
-    }
-    f[12] = 0x08;
-    f[13] = 0x06; // ethertype ARP
-    // htype=1, ptype=0x0800, hlen=6, plen=4, op=1 (request)
-    f[14..22].copy_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01]);
-    f[22..28].copy_from_slice(&n.mac); // sender HW
-    f[28..32].copy_from_slice(&OUR_IP); // sender IP
-    f[38..42].copy_from_slice(&ip); // target IP (target HW left zero)
-
-    net_rx_arm(n);
-    if !net_tx(n, &f) {
-        print(" net: ARP-TX-Timeout\n");
-        return None;
-    }
-    let mut r = [0u8; 42];
-    if !net_rx_wait(n, &mut r) {
-        print(" net: ARP keine Antwort\n");
-        return None;
-    }
-    if r[12] != 0x08 || r[13] != 0x06 {
-        return None; // not ARP
-    }
-    let mut mac = [0u8; 6];
-    mac.copy_from_slice(&r[22..28]); // reply's sender HW = target's MAC
-    Some(mac)
-}
-
-/// Send an ICMP echo request to `dst_ip` (reachable at `dst_mac`) and wait for
-/// the echo reply — a real ping, all in Ring 3. Returns true on a valid reply.
-#[allow(dead_code)] // Referenz-Implementierung: der Service-Host geht heute
-// ueber IPC, dieser direkte Pfad bleibt als Vorlage fuer neue Netz-Clients.
-fn net_ping(n: &mut Net, dst_mac: [u8; 6], dst_ip: [u8; 4]) -> bool {
-    const PAYLOAD: usize = 32;
-    let icmp_len = 8 + PAYLOAD;
-    let ip_len = 20 + icmp_len;
-    let frame_len = 14 + ip_len;
-    let mut f = [0u8; 14 + 20 + 8 + PAYLOAD];
-
-    // Ethernet.
-    for i in 0..6 {
-        f[i] = dst_mac[i];
-        f[6 + i] = n.mac[i];
-    }
-    f[12] = 0x08;
-    f[13] = 0x00; // IPv4
-
-    // IPv4 header (offset 14..34).
-    f[14] = 0x45; // version 4, IHL 5
-    f[16] = (ip_len >> 8) as u8;
-    f[17] = ip_len as u8;
-    f[18] = 0x12;
-    f[19] = 0x34; // identification
-    f[22] = 64; // TTL
-    f[23] = 1; // protocol ICMP
-    f[26..30].copy_from_slice(&OUR_IP);
-    f[30..34].copy_from_slice(&dst_ip);
-    let ipsum = inet_checksum(&f[14..34]);
-    f[24] = (ipsum >> 8) as u8;
-    f[25] = ipsum as u8;
-
-    // ICMP echo request (offset 34..).
-    f[34] = 8; // type: echo request
-    f[38] = 0x00;
-    f[39] = 0x01; // identifier
-    f[40] = 0x00;
-    f[41] = 0x01; // sequence
-    for (i, b) in f[42..42 + PAYLOAD].iter_mut().enumerate() {
-        *b = b'a' + (i % 26) as u8;
-    }
-    let icsum = inet_checksum(&f[34..34 + icmp_len]);
-    f[36] = (icsum >> 8) as u8;
-    f[37] = icsum as u8;
-
-    net_rx_arm(n);
-    if !net_tx(n, &f[..frame_len]) {
-        print(" net: ICMP-TX-Timeout\n");
-        return false;
-    }
-    let mut r = [0u8; 64];
-    if !net_rx_wait(n, &mut r) {
-        print(" net: ping keine Antwort (RX-Timeout)\n");
-        return false;
-    }
-    // IPv4 (r[12..14]) carrying ICMP (r[23]==1) with type echo-reply (r[34]==0)?
-    if r[12] == 0x08 && r[13] == 0x00 && r[23] == 1 && r[34] == 0 {
-        print(" net: ping-Antwort von ");
-        print_ip(&[r[26], r[27], r[28], r[29]]);
-        print(" (seq 1) — IPv4 + ICMP funktionieren!\n");
-        true
-    } else {
-        print(" net: Frame empfangen, aber keine ping-Antwort\n");
-        false
-    }
-}
-
-/// TCP checksum: the Internet checksum over a pseudo-header (src/dst IP, proto,
-/// TCP length) followed by the TCP segment `seg`.
-fn tcp_checksum(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
-    let mut buf = [0u8; 128];
-    buf[0..4].copy_from_slice(&src);
-    buf[4..8].copy_from_slice(&dst);
-    buf[9] = 6; // protocol TCP (byte 8 stays zero)
-    let len = seg.len();
-    buf[10] = (len >> 8) as u8;
-    buf[11] = len as u8;
-    buf[12..12 + len].copy_from_slice(seg);
-    inet_checksum(&buf[..12 + len])
-}
-
-/// Build and transmit one TCP segment (Ethernet/IPv4/TCP, no options) carrying
-/// `data`. Returns false on a transmit timeout.
-#[allow(clippy::too_many_arguments)]
-fn net_tcp_send(
-    n: &mut Net,
-    dmac: [u8; 6],
-    dip: [u8; 4],
-    sport: u16,
-    dport: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    data: &[u8],
-) -> bool {
-    let tcp_len = 20 + data.len();
-    let ip_len = 20 + tcp_len;
-    let frame_len = 14 + ip_len;
-    let mut f = [0u8; 14 + 20 + 20 + 64];
-
-    for i in 0..6 {
-        f[i] = dmac[i];
-        f[6 + i] = n.mac[i];
-    }
-    f[12] = 0x08;
-    f[13] = 0x00; // IPv4
-
-    f[14] = 0x45;
-    f[16] = (ip_len >> 8) as u8;
-    f[17] = ip_len as u8;
-    f[18] = 0x42; // identification
-    f[22] = 64; // TTL
-    f[23] = 6; // protocol TCP
-    f[26..30].copy_from_slice(&OUR_IP);
-    f[30..34].copy_from_slice(&dip);
-    let ipsum = inet_checksum(&f[14..34]);
-    f[24] = (ipsum >> 8) as u8;
-    f[25] = ipsum as u8;
-
-    // TCP header at offset 34.
-    f[34] = (sport >> 8) as u8;
-    f[35] = sport as u8;
-    f[36] = (dport >> 8) as u8;
-    f[37] = dport as u8;
-    f[38..42].copy_from_slice(&seq.to_be_bytes());
-    f[42..46].copy_from_slice(&ack.to_be_bytes());
-    f[46] = 5 << 4; // data offset = 5 (20 bytes), no options
-    f[47] = flags;
-    f[48] = 0x40; // window 0x4000
-    for (i, b) in data.iter().enumerate() {
-        f[54 + i] = *b;
-    }
-    let cks = tcp_checksum(OUR_IP, dip, &f[34..34 + tcp_len]);
-    f[50] = (cks >> 8) as u8;
-    f[51] = cks as u8;
-
-    net_tx(n, &f[..frame_len])
-}
-
-/// Perform a TCP three-way handshake for `tcp` (dmac/dip/dport/sport already
-/// set): SYN -> SYN/ACK -> ACK. On success `active` is set by the caller.
-/// Returns true if the connection is established.
-///
-/// Frames NOT destined for this socket (e.g. a leftover FIN/ACK from a previous
-/// connection) are skipped, so a fresh connect is not confused by stale traffic.
-fn net_connect(n: &mut Net, tcp: &mut TcpState) -> bool {
-    tcp.our_seq = 0x1000 + u32::from(tcp.sport);
-    tcp.their_ack = 0;
-
-    net_rx_arm(n);
-    if !net_tcp_send(
-        n,
-        tcp.dmac,
-        tcp.dip,
-        tcp.sport,
-        tcp.dport,
-        tcp.our_seq,
-        0,
-        TCP_SYN,
-        &[],
-    ) {
-        print(" Service-Host: SYN TX-Fehler\n");
-        return false;
-    }
-    print(" Service-Host: SYN gesendet, warte auf SYN/ACK...\n");
-    for _attempt in 0..4 {
-        let mut r = [0u8; 128];
-        if !net_rx_wait(n, &mut r) {
-            print(" Service-Host: SYN/ACK RX-Timeout\n");
-            return false;
-        }
-        // TCP dest port (offset 34+2): skip segments for other sockets.
-        let f_dport = (usize::from(r[36]) << 8) | usize::from(r[37]);
-        if f_dport != usize::from(tcp.sport) {
-            net_rx_arm(n);
+            } else {
+                (u64::MAX, NO_CAP)
+            };
+            ipc_send(REPLY_EP_SLOT, size, grant);
             continue;
         }
-        print(" Service-Host: Paket empfangen, pruefe SYN/ACK...\n");
-        if r[12] == 0x08
-            && r[13] == 0x00
-            && r[23] == 6
-            && (r[47] & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
-        {
-            let their_isn = u32::from_be_bytes([r[38], r[39], r[40], r[41]]);
-            tcp.our_seq += 1;
-            tcp.their_ack = their_isn + 1;
-            if net_tcp_send(
-                n,
-                tcp.dmac,
-                tcp.dip,
-                tcp.sport,
-                tcp.dport,
-                tcp.our_seq,
-                tcp.their_ack,
-                TCP_ACK,
-                &[],
-            ) {
-                print(" Service-Host: ACK gesendet, Verbindung AKTIV\n");
-                return true;
-            }
-        } else {
-            print(" Service-Host: Kein SYN/ACK (Flags 0x");
-            print_hex(u64::from(r[47]), 2);
-            print(")\n");
-            return false;
-        }
-    }
-    false
-}
-
-/// Open a TCP connection to `dip` (reachable at `dmac`), send a line, and verify
-/// the echo server sends it back — a real three-way handshake, data stream and
-/// close, all in Ring 3. Returns true if the echo matched.
-#[allow(dead_code)] // Referenz-Implementierung: der Service-Host geht heute
-// ueber IPC, dieser direkte Pfad bleibt als Vorlage fuer neue Netz-Clients.
-fn net_tcp_echo(n: &mut Net, dmac: [u8; 6], dip: [u8; 4]) -> bool {
-    let (sport, dport) = (49152u16, 9u16);
-    let isn = 0x0000_1000u32;
-
-    // 1. SYN.
-    net_rx_arm(n);
-    if !net_tcp_send(n, dmac, dip, sport, dport, isn, 0, TCP_SYN, &[]) {
-        return false;
-    }
-    let mut r = [0u8; 128];
-    if !net_rx_wait(n, &mut r) {
-        print(" net: TCP keine SYN/ACK\n");
-        return false;
-    }
-    if !(r[12] == 0x08 && r[13] == 0x00 && r[23] == 6 && (r[47] & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK))
-    {
-        print(" net: TCP-Handshake fehlgeschlagen\n");
-        return false;
-    }
-    let their_isn = u32::from_be_bytes([r[38], r[39], r[40], r[41]]);
-    let our_seq = isn + 1;
-    let our_ack = their_isn + 1;
-
-    // 2. ACK to finish the handshake.
-    if !net_tcp_send(n, dmac, dip, sport, dport, our_seq, our_ack, TCP_ACK, &[]) {
-        return false;
-    }
-
-    // 3. Send a line, armed to receive the echo.
-    let payload = b"HELLO XERNEL TCP\n";
-    net_rx_arm(n);
-    if !net_tcp_send(n, dmac, dip, sport, dport, our_seq, our_ack, TCP_PSH | TCP_ACK, payload) {
-        return false;
-    }
-    let our_seq2 = our_seq + payload.len() as u32;
-
-    // 4. Receive segments until one carries our echoed bytes (the server may ACK
-    //    first and send the data in a later segment).
-    let mut ok = false;
-    let mut their_end = our_ack;
-    for attempt in 0..4 {
-        let mut e = [0u8; 256];
-        if !net_rx_wait(n, &mut e) {
-            break;
-        }
-        let ip_total = (usize::from(e[16]) << 8) | usize::from(e[17]);
-        let plen = ip_total.saturating_sub(40); // 20 IP + 20 TCP
-        let seg_seq = u32::from_be_bytes([e[38], e[39], e[40], e[41]]);
-        if plen > 0 {
-            their_end = seg_seq + plen as u32;
-            let want = payload.len().min(plen);
-            if e[54..54 + want] == payload[..want] {
-                ok = true;
-            }
-            break;
-        }
-        if attempt < 3 {
-            net_rx_arm(n);
-        }
-    }
-
-    // 5. Close from our side (best effort, no wait).
-    net_tcp_send(n, dmac, dip, sport, dport, our_seq2, their_end, TCP_FIN | TCP_ACK, &[]);
-
-    if ok {
-        print(" net: TCP-Echo bestätigt — Handshake + Datenstrom funktionieren!\n");
-    } else {
-        print(" net: TCP verbunden, aber Echo kam nicht an\n");
-    }
-    ok
-}
-
-/// Obtain an IP address via DHCP: broadcast a DISCOVER, read the OFFER, return
-/// the offered address. Proof that UDP works — and the way a real machine boots
-/// onto a network. SLIRP answers DHCP entirely offline.
-fn net_dhcp(n: &mut Net) -> Option<[u8; 4]> {
-    let mut f = [0u8; 290];
-    // Ethernet: broadcast.
-    for i in 0..6 {
-        f[i] = 0xFF;
-        f[6 + i] = n.mac[i];
-    }
-    f[12] = 0x08;
-    f[13] = 0x00; // IPv4
-
-    // IPv4 (offset 14): UDP, src 0.0.0.0, dst 255.255.255.255.
-    let ip_len = 20 + 8 + 244;
-    f[14] = 0x45;
-    f[16] = (ip_len >> 8) as u8;
-    f[17] = ip_len as u8;
-    f[18] = 0x39;
-    f[19] = 0x03; // identification
-    f[22] = 64; // TTL
-    f[23] = 17; // protocol UDP
-    f[30] = 0xFF;
-    f[31] = 0xFF;
-    f[32] = 0xFF;
-    f[33] = 0xFF; // dst 255.255.255.255 (src stays 0.0.0.0)
-    let ipsum = inet_checksum(&f[14..34]);
-    f[24] = (ipsum >> 8) as u8;
-    f[25] = ipsum as u8;
-
-    // UDP (offset 34): src 68, dst 67, len, checksum 0 (optional for IPv4).
-    f[35] = 68;
-    f[37] = 67;
-    let udp_len = 8 + 244;
-    f[38] = (udp_len >> 8) as u8;
-    f[39] = udp_len as u8;
-
-    // DHCP/BOOTP (offset 42).
-    let b = 42;
-    f[b] = 1; // op = BOOTREQUEST
-    f[b + 1] = 1; // htype = Ethernet
-    f[b + 2] = 6; // hlen
-    f[b + 4..b + 8].copy_from_slice(&[0x39, 0x03, 0xF3, 0x26]); // xid
-    f[b + 10] = 0x80; // flags: broadcast (so the reply reaches us without an IP)
-    f[b + 28..b + 34].copy_from_slice(&n.mac); // chaddr
-    f[b + 236..b + 240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]); // magic cookie
-    // options: 53 (DHCP message type) = 1 (DISCOVER), 255 (end).
-    f[b + 240..b + 244].copy_from_slice(&[53, 1, 1, 255]);
-    let frame_len = 14 + ip_len;
-
-    net_rx_arm(n);
-    if !net_tx(n, &f[..frame_len]) {
-        print(" net: DHCP-TX-Timeout\n");
-        return None;
-    }
-    let mut r = [0u8; 128];
-    if !net_rx_wait(n, &mut r) {
-        print(" net: DHCP keine Antwort\n");
-        return None;
-    }
-    // IPv4/UDP from the DHCP server (src port 67), BOOTP reply (op = 2)?
-    if r[12] == 0x08 && r[13] == 0x00 && r[23] == 17 && r[35] == 67 && r[42] == 2 {
-        Some([r[58], r[59], r[60], r[61]]) // yiaddr (offered address)
-    } else {
-        None
-    }
-}
-
-/// Networking demo: get an IP via DHCP (UDP), resolve the gateway's MAC via ARP,
-/// then ping it. Proof that a user-space driver speaks Ethernet, ARP, IPv4, UDP
-/// and ICMP with the outside.
-#[allow(dead_code)] // Referenz-Implementierung: der Service-Host geht heute
-// ueber IPC, dieser direkte Pfad bleibt als Vorlage fuer neue Netz-Clients.
-fn net_demo(n: &mut Net) {
-    match net_dhcp(n) {
-        Some(ip) => {
-            print(" net: DHCP-Offer -> IP ");
-            print_ip(&ip);
-            print("\n");
-        }
-        None => print(" net: DHCP fehlgeschlagen\n"),
-    }
-    match net_resolve(n, GW_IP) {
-        Some(mac) => {
-            print(" net: Gateway 10.0.2.2 -> MAC ");
-            print_mac(&mac);
-            print("\n");
-            net_ping(n, mac, GW_IP);
-            // SLIRP serves all its addresses behind the gateway's MAC, so we can
-            // reach the guestfwd echo server (10.0.2.100) via the same MAC.
-            net_tcp_echo(n, mac, ECHO_IP);
-        }
-        None => print(" net: ARP fehlgeschlagen\n"),
+        let reply = serve_one(blk, op, arg);
+        ipc_send(REPLY_EP_SLOT, reply, NO_CAP);
     }
 }
 
@@ -2189,7 +1221,7 @@ fn combined_client() -> ! {
     // Wait until both services are ready.
     print("[Client] warte auf Service-Bereitschaft...\n");
     let mut bits = 0u64;
-    while (bits & (READY_BIT | NET_READY_BIT)) != (READY_BIT | NET_READY_BIT) {
+    while bits & READY_BIT == 0 {
         bits |= wait_notif(NOTIF_SLOT);
     }
     print("[Client] Services bereit (Signal-Bits 0x");
@@ -2399,115 +1431,6 @@ fn combined_client() -> ! {
         } else {
             print_u64(r);
             print(" (?! haette abgewiesen werden muessen)\n");
-        }
-    }
-
-    // 2. Network Service Test — two concurrent sockets.
-    print("[Client] Netzwerk-Service: Multi-Connection-Test via IPC\n");
-    // Ask the service for one shared frame per socket and map it.
-    let mut shm_va = [0u64; SOCK_MAX];
-    let mut frames_ok = true;
-    for sock in 0..2 {
-        if ipc_send(EP_SLOT, (OP_NET_GET_FRAME << 56) | (sock << SOCK_SHIFT), NO_CAP) == 0 {
-            let mut fsize = 0u64;
-            let slot = SHM_FRAME_SLOT + sock as u64;
-            if ipc_recv(REPLY_EP_SLOT, &mut fsize, slot) == 0 && fsize != u64::MAX {
-                if syscall3(
-                    SYS_MAP_FRAME,
-                    slot,
-                    core::ptr::addr_of_mut!(shm_va[sock as usize]) as u64,
-                    0,
-                ) != 0
-                {
-                    frames_ok = false;
-                }
-            } else {
-                frames_ok = false;
-            }
-        } else {
-            frames_ok = false;
-        }
-    }
-    if frames_ok {
-        // IP 10.0.2.100 (ECHO_IP), Port 9
-        let ip_val = u64::from(ECHO_IP[0]) << 24
-            | (u64::from(ECHO_IP[1]) << 16)
-            | (u64::from(ECHO_IP[2]) << 8)
-            | u64::from(ECHO_IP[3]);
-        // Open BOTH connections first — the ready-set test needs them live at
-        // the same time.
-        for sock in 0..2 {
-            let arg = ((sock as u64) << SOCK_SHIFT) | ip_val | (9u64 << 32);
-            if request(OP_NET_CONNECT, arg) == 0 {
-                print("[Client] Socket ");
-                print_u64(sock as u64);
-                print(" TCP verbunden!\n");
-            } else {
-                print("[Client] Socket ");
-                print_u64(sock as u64);
-                print(" Connect fehlgeschlagen\n");
-            }
-        }
-
-        // 3. Ready-Set test: send on BOTH sockets, then wait ONCE and learn
-        // which of them are readable — the select/epoll equivalent.
-        print("[Client] Ready-Set-Test: sende auf Socket 0 und 1, dann EIN WAIT\n");
-        let msgs: [&[u8]; 2] = [b"HELLO FROM SOCKET 0\n", b"HELLO FROM SOCKET 1\n"];
-        for sock in 0..2 {
-            let dest = unsafe {
-                core::slice::from_raw_parts_mut(shm_va[sock as usize] as *mut u8, PAGE_BYTES)
-            };
-            dest[..msgs[sock].len()].copy_from_slice(msgs[sock]);
-            let n = request(OP_NET_SEND, ((sock as u64) << SOCK_SHIFT) | msgs[sock].len() as u64);
-            if n == msgs[sock].len() as u64 {
-                print("[Client] Socket ");
-                print_u64(sock as u64);
-                print(" Nachricht gesendet\n");
-            }
-        }
-        let mut remaining = 0x3u64; // sockets 0 and 1
-        for _round in 0..4 {
-            if remaining == 0 {
-                break;
-            }
-            let mask = request(OP_NET_GET_READY, 0);
-            if mask == 0 {
-                break;
-            }
-            // The service raised the same mask on the shared notification — a
-            // WAIT returns exactly which sockets are readable.
-            let bits = wait_notif(NOTIF_SLOT);
-            print("[Client] Ready-Set per WAIT: 0x");
-            print_hex(bits >> NET_SOCK_BIT, 1);
-            print(" (Maske 0x");
-            print_hex(mask, 1);
-            print(")\n");
-            for sock in 0..2 {
-                if (mask & (1 << sock)) == 0 {
-                    continue;
-                }
-                let recv_len = request(
-                    OP_NET_RECV,
-                    ((sock as u64) << SOCK_SHIFT) | (PAGE_BYTES as u64),
-                );
-                if recv_len != u64::MAX && recv_len > 0 {
-                    print("[Client] Socket ");
-                    print_u64(sock as u64);
-                    print(" Echo: \"");
-                    let reply = unsafe {
-                        core::slice::from_raw_parts(
-                            shm_va[sock as usize] as *const u8,
-                            recv_len as usize,
-                        )
-                    };
-                    write(reply);
-                    print("\"\n");
-                    remaining &= !(1 << sock);
-                }
-            }
-        }
-        for sock in 0..2 {
-            request(OP_NET_CLOSE, (sock as u64) << SOCK_SHIFT);
         }
     }
 
@@ -2748,6 +1671,10 @@ const VIRTIO_REG_SPAN: u64 = 0x40;
 /// Queues, a DMA buffer and session frames for the block driver.
 const BLK_BUDGET: u64 = 56 * 1024;
 const BLK_NAMES_BADGE: u64 = 5;
+const NET_PROC_SLOT: u64 = 41;
+/// Rings, eight receive buffers and session frames for the network server.
+const NET_BUDGET: u64 = 128 * 1024;
+const NET_NAMES_BADGE: u64 = 6;
 const SYS_IOPORT_DERIVE: u64 = 60;
 /// Budget for the crash service (one endpoint) and for each app.
 const CRASHD_BUDGET: u64 = 4096;
@@ -2846,7 +1773,7 @@ fn services_start() -> bool {
         print("   Namensdienst-Start: FEHLER\n");
         return false;
     }
-    if !blk_start() {
+    if !drivers_start() {
         return false;
     }
     let vfs_up = spawn(vfs_img | SPAWN_SUSPENDED, VFS_PROC_SLOT) != u64::MAX
@@ -2898,25 +1825,34 @@ fn services_start() -> bool {
     ok && crashd_ok
 }
 
-/// Start the virtio-blk driver for the DATA disk (the second virtio-blk
-/// device; the first is the root's own demo disk). It gets the ports of its
-/// device and nothing else — derived from the root's IoPort cap.
-fn blk_start() -> bool {
-    let img = image(b"virtio.elf");
-    let dev = pci_find_virtio_nth(0x1001, 1);
-    print(" Blocktreiber: virtio.elf = Image ");
+/// Start a device-server image for the `nth` virtio device with `devid`.
+/// It gets the ports of its device and nothing else — derived from the
+/// root's IoPort cap — a name-service cap and `budget`, and must publish
+/// itself as `name`.
+#[allow(clippy::too_many_arguments)]
+fn driver_start(label: &str, img_name: &[u8], extra_env: &[u8], devid: u16, nth: usize, proc_slot: u64, badge: u64, budget: u64, name: &[u8]) -> bool {
+    let img = image(img_name);
+    let dev = pci_find_virtio_nth(devid, nth);
+    print(" ");
+    print(label);
+    print(": Image ");
     print_u64(img);
-    print(", Daten-Platte an PCI-Platz ");
+    print(", Geraet an PCI-Platz ");
     print_u64(dev);
     print("\n");
     if img == u64::MAX || dev == 0xFF {
-        print("   Blocktreiber: Image oder Daten-Platte FEHLT\n");
+        print("   Image oder Geraet FEHLT\n");
         return false;
     }
     let io = u64::from(pci_read(0, dev, 0, 0x10) & 0xFFFC);
-    let mut env = *b"XERNEL_PCI_DEV=00\0\0";
+    // "XERNEL_PCI_DEV=nn\0" + extra variables + the closing NUL.
+    let mut env = [0u8; 96];
+    env[..18].copy_from_slice(b"XERNEL_PCI_DEV=00\0");
     env[15] = b'0' + (dev / 10) as u8;
     env[16] = b'0' + (dev % 10) as u8;
+    let extra = extra_env.len().min(env.len() - 19);
+    env[18..18 + extra].copy_from_slice(&extra_env[..extra]);
+    let env = &env[..18 + extra + 1];
     let narrow = syscall4(SYS_IOPORT_DERIVE, 0, BLK_PORT_SLOT, io, VIRTIO_REG_SPAN) == 0;
     // Deriving only ever narrows: one port more than the narrow cap holds
     // must be refused (the negative case).
@@ -2924,22 +1860,29 @@ fn blk_start() -> bool {
     let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
     let ok = narrow
         && !widened
-        && spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, BLK_PROC_SLOT) != u64::MAX
-        && cap_grant(BLK_PROC_SLOT, BLK_PORT_SLOT, CHILD_PORT_SLOT) == 0
-        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, MINT_TMP_SLOT, BLK_NAMES_BADGE) == 0
-        && cap_grant(BLK_PROC_SLOT, MINT_TMP_SLOT, CHILD_NAMES_SLOT) == 0
-        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, BLK_BUDGET) == 0
-        && cap_grant(BLK_PROC_SLOT, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
-        && syscall3(SYS_RESUME, BLK_PROC_SLOT, 0, 0) == 0;
+        && spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, proc_slot) != u64::MAX
+        && cap_grant(proc_slot, BLK_PORT_SLOT, CHILD_PORT_SLOT) == 0
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, MINT_TMP_SLOT, badge) == 0
+        && cap_grant(proc_slot, MINT_TMP_SLOT, CHILD_NAMES_SLOT) == 0
+        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, budget) == 0
+        && cap_grant(proc_slot, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
+        && syscall3(SYS_RESUME, proc_slot, 0, 0) == 0;
     let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
     let _ = syscall3(SYS_CAP_DELETE, BLK_PORT_SLOT, 0, 0);
-    let up = ok && await_name(b"blk");
-    print(if up {
-        "   Blocktreiber — gestartet (nur die Ports seines Geraets; breitere Ableitung verweigert)\n"
-    } else {
-        "   Blocktreiber — FEHLER\n"
-    });
+    let up = ok && await_name(name);
+    print("   ");
+    print(label);
+    print(if up { " — gestartet (nur die Ports seines Geraets; breitere Ableitung verweigert)\n" } else { " — FEHLER\n" });
     up
+}
+
+/// The block driver for the DATA disk (the second virtio-blk device; the
+/// first is the root's own demo disk), then the network server for the NIC.
+fn drivers_start() -> bool {
+    driver_start("Blocktreiber (virtio.elf)", b"virtio.elf", b"", 0x1001, 1, BLK_PROC_SLOT, BLK_NAMES_BADGE, BLK_BUDGET, b"blk")
+        // Every 7th data segment lost: the TCP test then only passes if
+        // retransmission and reassembly really work.
+        && driver_start("Netz-Server (netstack.elf)", b"netstack.elf", b"XERNEL_NET_DROP=7\0", 0x1000, 0, NET_PROC_SLOT, NET_NAMES_BADGE, NET_BUDGET, b"net")
 }
 
 /// Run every `appN.elf` (put on the ISO by `xtask run --app`) under the full
@@ -3020,7 +1963,7 @@ fn libc_demo() -> bool {
 /// unsaved state yet (ramdisk, in-memory table), so termination is the stop.
 fn services_stop() -> bool {
     let mut ok = true;
-    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, BLK_PROC_SLOT, NAMES_PROC_SLOT] {
+    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, NET_PROC_SLOT, BLK_PROC_SLOT, NAMES_PROC_SLOT] {
         if syscall3(SYS_GET_STATUS, slot, 0, 0) == 0 {
             ok &= syscall3(SYS_KILL, slot, 15, 0) == 0;
         }
@@ -3059,11 +2002,6 @@ pub extern "C" fn _start() -> ! {
         service_blk = blk_init(bdev);
     }
 
-    let ndev = pci_find_virtio(0x1000); // virtio-net
-    let mut service_net = None;
-    if ndev != 0xFF {
-        service_net = net_init(ndev);
-    }
 
     dma_demo();
     cap_list();
@@ -3073,7 +2011,7 @@ pub extern "C" fn _start() -> ! {
     let mut root_status = if caps_ok { 0 } else { 1 };
 
     // Become the combined service host.
-    if let (Some(mut blk), Some(mut net)) = (service_blk, service_net) {
+    if let Some(mut blk) = service_blk {
         if fs_setup(&mut blk) {
             let client = spawn(0, PROC_SLOT_BASE);
             if client == u64::MAX {
@@ -3151,9 +2089,9 @@ pub extern "C" fn _start() -> ! {
             }
 
             // Signal readiness for both services.
-            notify(NOTIF_SLOT, READY_BIT | NET_READY_BIT);
+            notify(NOTIF_SLOT, READY_BIT);
             print(" Service-Host: Bereitschaft signalisiert (notify)\n");
-            combined_service(&mut blk, &mut net);
+            combined_service(&mut blk);
         }
     } else {
         // Without disk and NIC none of the services (and nothing after

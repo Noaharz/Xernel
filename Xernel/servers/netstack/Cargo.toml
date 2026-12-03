@@ -4,11 +4,13 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "User-space network stack (smoltcp-based) — phase 5"
+description = "Network server: virtio-net driver + TCP/IP, serves sockets as \"net\""
 
 [[bin]]
 name = "netstack"
 path = "src/main.rs"
+test = false
+bench = false
 
 [dependencies]
 xabi = { path = "../../libs/xabi" }

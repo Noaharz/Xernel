@@ -29,6 +29,14 @@ int *__errno_location(void);
 #define ENOSYS       38
 #define ENOTEMPTY    39
 #define EDEADLK      35
+#define ENOTSOCK     88
+#define EPROTONOSUPPORT 93
+#define EAFNOSUPPORT 97
+#define ECONNRESET  104
+#define EISCONN     106
+#define ENOTCONN    107
 #define ETIMEDOUT   110
+#define ECONNREFUSED 111
+#define EHOSTUNREACH 113
 
 #endif

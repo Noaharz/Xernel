@@ -149,6 +149,17 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   `sleep`/`usleep`; `errno` pro Thread; Heap, Datei-Sitzung und Slot-Vergabe
   sind threadsicher. Ein hängender Boot-Test bricht nach 300 s mit `FAILED`
   ab (`XERNEL_TEST_TIMEOUT`).
+- **Netz-Server und Sockets (seit 0.42):** NIC und TCP/IP sind aus init in
+  einen eigenen Prozess gezogen (`servers/netstack`, `"net"`), der nur die
+  Ports seiner Netzwerkkarte bekommt. DHCP (vollständig: Discover, Offer,
+  Request, Ack), ARP mit Cache (auch als Antwortender), ICMP-Echo-Antwort,
+  TCP-Client mit Fenster, Neuübertragung (nur das älteste Segment,
+  exponentiell, schnelle Neuübertragung nach drei doppelten ACKs),
+  Zusammensetzen von Segmenten außer der Reihe, FIN/RST. Wartende Aufrufe
+  werden später beantwortet; der Server bedient andere weiter. C-Programme
+  nutzen `socket/connect/send/recv/close` aus xlibc. Der Boot-Test verliert
+  absichtlich jedes 7. Datensegment und überträgt trotzdem 20000 Bytes
+  unverändert hin und zurück.
 - **Dauerhafte Dateien (seit 0.41):** der virtio-blk-Treiber ist ein eigener
   Prozess (`drivers/virtio`, veröffentlicht als `"blk"`) und bekommt per
   `IOPORT_DERIVE` nur die Ports seines Geräts. Der Datei-Server legt `/data`
@@ -265,6 +276,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.42.0 Netz-Server | **NIC + TCP/IP als eigener Prozess, Sockets in xlibc:** `servers/netstack` (`"net"`, nur eigene Ports per `IOPORT_DERIVE`), DHCP DORA, ARP-Cache, ICMP-Antwort, TCP mit Fenster, Neuübertragung (RFC 6298/5681), Zusammensetzen außer der Reihe; verzögerte Antworten über geparkte Reply-Caps; `xstd::net`; xlibc `socket/connect/send/recv/setsockopt(SO_RCVTIMEO)/inet_pton/htons…`; Netzcode aus init entfernt; Root-Budget 768 KiB; Boot-Test mit Fehlerinjektion (jedes 7. Datensegment verloren) |
 | 0.41.0 Dauerhafte Dateien | **`/data` überlebt einen Neustart:** virtio-blk-Treiber als eigener Prozess (`"blk"`, Protokoll `xstd::blk`: Sitzung, geteilte Seite, READ/WRITE/FLUSH, Flush-Feature ausgehandelt); `IOPORT_DERIVE` (60) gibt ihm nur seine Ports; Datei-Server speichert `/data` als Schnappschuss in einer von zwei Regionen (Prüfsumme, Generation, Kopf zuletzt), `ENOSPC` statt Überlauf, Mountpunkt nicht löschbar; xtask: Daten-Platte, zwei Starts pro Test, simulierter abgebrochener Commit dazwischen; `xstd::hw` für Treiber |
 | 0.40.0 Aufräumen | **Was ein Prozess hatte, kommt nach seinem Tod zurück:** Adressräume werden abgebaut (eigene Seiten per Software-Bit markiert, `vspace_destroy` auf beiden Architekturen), Frame-Objekte leben, solange eine Cap, eine Nachricht oder eine Abbildung sie nennt, Endpoints und Notifications sterben mit ihrem Erzeuger und ihre Plätze werden mit Generationszähler wiederverwendet, Budget fließt über die Ursprungskette zurück, Prozesseinträge werden vergessen, wenn niemand mehr fragen kann; Frame-Allocator als Bitmap im physischen Speicher (zusammenhängende Läufe auch aus Freigegebenem); DMA- und Frame-Fenster pro Adressraum; `SYSINFO` 6–10 für Leck-Prüfungen |
 | 0.39.0 Arm | **AArch64 als zweite Zielarchitektur, vollständig:** eigener HAL (`arch/aarch64`: TTBR0/TTBR1-Seitentabellen, Geräte-Fenster, Vektortabelle, `svc`-Syscalls, EL0-Eintritt, Kontextwechsel mit FP/SIMD-Sicherung, GICv3, Generic Timer auf festem Raster, PCIe über ECAM und I/O-Fenster, PL011, Semihosting-Exit); User-Target mit Hardware-FP; xtask `--arch aarch64`; ABI-Unterschiede benannt (`ENTRY_SP_MOD16`, `char` vorzeichenlos, Fehlervektor); Boot-Test meldet fehlende Hardware und fehlgeschlagene Cap-Prüfungen jetzt als FAILED |
@@ -306,6 +318,11 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   schreibt den ganzen Teilbaum neu (gut bis wenige MiB, Regionen je 2 MiB
   auf der 4-MiB-Testplatte); nur `/data` ist dauerhaft; kein `rename`, keine
   Rechte, keine Zeitstempel
+- **Netz:** nur TCP-Clients (kein `listen`/`accept`, keine UDP-Sockets, kein
+  DNS, kein IPv6); keine Staukontrolle über das feste Fenster von 8 Segmenten
+  hinaus; Prüfsummen eingehender Pakete werden nicht geprüft; Sockets eines
+  gestorbenen Clients bleiben bis zum Neustart des Servers belegt (höchstens
+  16); der Server pollt die Netzwerkkarte im Millisekundentakt
 - **Blocktreiber pollt** (kein Interrupt-Cap bis jetzt), nur das alte
   virtio-Interface (I/O-Port), eine Anfrage zur Zeit
 - **Kein Revoke und kein Unmap:** eine Cap lässt sich nur in den eigenen Slots

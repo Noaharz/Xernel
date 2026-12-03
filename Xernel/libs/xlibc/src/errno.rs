@@ -50,6 +50,14 @@ errnos! {
     ENOTEMPTY = "Directory not empty",
     EDEADLK = "Resource deadlock avoided",
     ETIMEDOUT = "Connection timed out",
+    ENOTSOCK = "Socket operation on non-socket",
+    EPROTONOSUPPORT = "Protocol not supported",
+    EAFNOSUPPORT = "Address family not supported by protocol",
+    ECONNRESET = "Connection reset by peer",
+    EISCONN = "Transport endpoint is already connected",
+    ENOTCONN = "Transport endpoint is not connected",
+    ECONNREFUSED = "Connection refused",
+    EHOSTUNREACH = "No route to host",
 }
 
 static ERRNO: Global<c_int> = Global::new(0);

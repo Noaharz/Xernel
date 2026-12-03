@@ -14,6 +14,7 @@
 pub mod blk;
 pub mod heap;
 pub mod names;
+pub mod net;
 pub mod vfs;
 
 use xabi::nr;

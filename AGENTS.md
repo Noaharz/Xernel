@@ -74,9 +74,10 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
                    eigene Header in include/. Siehe docs/book/src/xlibc.md
     xdriver        weitere User-Lib (Skelett)
   userland/
-    init/src/main.rs   DAS GROSSE USERLAND-PROGRAMM (~1500 Zeilen).
-                       Enthält ALLES: virtio-blk-Treiber, XernelFS, Datei-Service,
-                       virtio-net + TCP/IP-Stack, IPC-Client, Shared-Memory-Demo.
+    init/src/main.rs   DAS GROSSE USERLAND-PROGRAMM (der Root).
+                       Startet die Dienste und Treiber, prüft das System; dazu
+                       noch die alten Demos (XernelFS auf der Demo-Disk, Client).
+                       Das Netz ist seit 0.42 raus (servers/netstack).
                        Ein Binary; per PID nimmt es eine Rolle ein
                        (pid 0 = Root/Treiber/Service, pid != 0 = Client).
     libctest/main.c    das erste C-Programm: Boot-Image 1, prüft xlibc
@@ -91,7 +92,10 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
   drivers/virtio/      der virtio-blk-Treiber (seit 0.41): eigener Prozess,
                        bedient die Daten-Platte als "blk" (Protokoll in
                        libs/xstd/src/blk.rs); vfs legt /data darauf
-  servers/  drivers/   sonst noch STUBS (rootserver, netstack, disp, pm)
+  servers/netstack/    der Netz-Server (seit 0.42): virtio-net + ARP/IPv4/
+                       ICMP/DHCP/TCP, Sockets als "net" (Protokoll in
+                       libs/xstd/src/net.rs, C-Seite libs/xlibc/src/net.rs)
+  servers/  drivers/   sonst noch STUBS (rootserver, disp, pm)
                        — die geplante Mikrokernel-Zerlegung.
 docs/
   book/src/        mdBook: status.md (Stand), syscalls.md (die ABI) …
@@ -172,7 +176,7 @@ Hinweise:
   |---|---|---|
   | 0 | `IoPort` (PCI-I/O-Fenster) | nur pid 0 |
   | 1 | `IoMem` (PCI-MMIO-Fenster) | nur pid 0 |
-  | 2 | `Untyped` (DMA-/Frame-Budget, 256 KiB) | nur pid 0 |
+  | 2 | `Untyped` (DMA-/Frame-Budget, 768 KiB seit 0.42) | nur pid 0 |
   | 3 | `Endpoint 0` (Anfragen Client→Service) | alle |
   | 4 | `Endpoint 1` (Antworten Service→Client) | alle |
   | 5 | `Notification 0` (Readiness) | alle |
@@ -282,8 +286,8 @@ Die schweren *Konzepte* sind erledigt; das hier ist überwiegend Muster-Arbeit.
 
 | # | Ticket | Schwierigkeit | Dateien | Fertig, wenn … |
 |---|--------|---------------|---------|----------------|
-| 1 | **Netz-Service-Prozess**: NIC+TCP/IP in pid 0 halten, Socket-Handles über IPC vergeben (Muster: Datei-Service 0.19) | mittel | init/main.rs | ein Client ohne Geräte-Caps öffnet eine TCP-Verbindung rein per IPC |
-| 2 | **Socket-Protokoll**: OPs `connect/send/recv/close` über das Endpoint-Paar; Bulk-Daten über eine geteilte Frame-Seite (0.22), Aufwachen über Notification (0.21) | mittel-hoch | init/main.rs | ein Client schickt/empfängt Bytes über den Service, ohne zu pollen |
+| ~~1~~ | ~~Netz-Service-Prozess~~ **ERLEDIGT (0.42.0)**: `servers/netstack` als eigenes Image | — | — | — |
+| ~~2~~ | ~~Socket-Protokoll~~ **ERLEDIGT (0.42.0)**: `xstd::net` + xlibc-Sockets. Offen: `listen/accept`, UDP-Sockets, `poll` auf Sockets, DNS | — | — | — |
 | 3 | **Readiness-Set**: bei vielen Sockets eine Bitmaske im Notification-Wort ODER ein Shared-Memory-Ready-Ring; ein `WAIT` deckt N Sockets ab | hoch | syscall.rs, init/main.rs | `WAIT` liefert, welche von mehreren Verbindungen lesbar sind |
 | ~~4~~ | ~~Echte Wait-Queues statt busy-yield~~ **ERLEDIGT (0.23.0)**: `Blocked`-State + `block_on`/`wake`, `RECV`/`WAIT` schlafen wirklich | — | — | — |
 | 5 | **Server-Crates füllen**: Datei-Service nach `servers/vfs`, Netz nach `servers/netstack` ziehen. Mehrere Images gehen seit 0.30 (`SPAWN(1)` lädt `libctest.elf`); es fehlt ein Namens-Lookup für Images | mittel | servers/*, xtask, process.rs | ein Server läuft als eigenes Image und bedient init |
@@ -338,10 +342,11 @@ nicht pushen, melden.
   Datei-Service dieselbe Frame-Cap an viele Clients granten. `RECV`/`current_cap_
   install` schlägt fehl, wenn der Ziel-Slot belegt ist — Caps werden nie still
   überschrieben.
-- **Untyped-Budget** (pid 0: 256 KiB) deckt DMA *und* `FRAME_ALLOC` zusammen ab.
-  Wer zu viel allokiert, bekommt `[cap] DENY … budget exhausted`. Beim Erweitern
-  prüfen, ob das Budget reicht (es war zuletzt bei ~241 KiB Rest nach den
-  Treibern).
+- **Untyped-Budget** (pid 0: 768 KiB seit 0.42) deckt DMA *und* `FRAME_ALLOC`
+  zusammen ab. Wer zu viel allokiert, bekommt `[cap] DENY … budget exhausted`.
+  Die Dienste bekommen ihren Teil per `UNTYPED_SPLIT` (vfs 96 KiB, blk 56 KiB,
+  net 128 KiB). Eine Prüfung in init verlangt, dass 1 MiB DMA verweigert wird —
+  das Budget muss darunter bleiben.
 - **Blockieren ist echt (seit 0.23.0).** `RECV`/`WAIT` parken den Prozess
   (`State::Blocked`) und kehren erst zurück, wenn ein `wake` ihn weckt — `SEND`
   ruft `wake(Endpoint(id))`, `SIGNAL` ruft `wake(Notification(id))`. **Folge:**
@@ -395,6 +400,12 @@ nicht pushen, melden.
   I/O-Fenster) weitergeben, sondern per `IOPORT_DERIVE` die Register des
   Geräts ableiten. Auf Arm vergibt die Firmware I/O-Adressen ab **0x0000** —
   Port 0 ist dort ein gültiges Gerät, kein „nicht belegt“.
+- **Netz-Test mit Paketverlust (seit 0.42):** init startet den Netz-Server
+  mit `XERNEL_NET_DROP=7` — jedes 7. TCP-Datensegment geht in beide
+  Richtungen verloren. Ein TCP-Test, der nur ohne Verlust grün ist, beweist
+  nichts über Neuübertragung. Fehlerinjektion so bauen, dass sie nicht
+  periodisch mit dem Protokoll schwingt (Go-Back-N mit 7 Segmenten traf
+  sonst jedes Mal dasselbe Loch).
 - **Format der Daten-Platte** steht zweimal: `servers/vfs/src/store.rs` und
   `simulate_torn_commit` in xtask. Wer das eine ändert, ändert das andere.
 - **Nachricht eingereiht → `endpoint::arrived(id)`** statt nur

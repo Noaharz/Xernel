@@ -119,5 +119,13 @@ pub mod err {
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
     pub const EDEADLK: i64 = 35;
+    pub const ENOTSOCK: i64 = 88;
+    pub const EPROTONOSUPPORT: i64 = 93;
+    pub const EAFNOSUPPORT: i64 = 97;
+    pub const ECONNRESET: i64 = 104;
+    pub const EISCONN: i64 = 106;
+    pub const ENOTCONN: i64 = 107;
     pub const ETIMEDOUT: i64 = 110;
+    pub const ECONNREFUSED: i64 = 111;
+    pub const EHOSTUNREACH: i64 = 113;
 }

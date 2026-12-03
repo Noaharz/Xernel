@@ -1,0 +1,151 @@
+================================================================================
+0.42.0 — NETZ-SERVER UND SOCKETS: TCP/IP ALS EIGENER PROZESS
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Netzwerkkarte und TCP/IP laufen in einem eigenen Prozess
+               (servers/netstack, veroeffentlicht als "net"), der nur die
+               Ports seiner Karte bekommt. C-Programme benutzen socket,
+               connect, send, recv, close aus xlibc. Der TCP-Stack uebertraegt
+               neu, setzt Segmente ausser der Reihe zusammen und haelt ein
+               Fenster. Der Boot-Test verliert absichtlich jedes 7.
+               Datensegment und bekommt 20000 Bytes trotzdem unveraendert
+               zurueck. init enthaelt keinen Netzcode mehr.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Bis 0.41 sass der Netz-Stack im Root (init): ein Empfangspuffer, der pro
+Austausch neu scharf gemacht wurde, keine Neuuebertragung, kein Fenster, vier
+feste Sockets ueber ein Ad-hoc-Protokoll auf dem gemeinsamen Endpoint-Paar.
+Ein verlorenes Paket haette die Verbindung haengen lassen — in QEMU faellt
+das nie auf, weil SLIRP nichts verliert. Und ein Fehler im Netzcode haette
+den Root mitgerissen.
+
+Die universelle Form: ein Netz-Server wie jeder andere Dienst (Namensdienst,
+eigene Sitzung, geteilte Seite fuer Nutzdaten, nur seine Geraete-Ports) und
+die POSIX-Schnittstelle darauf, die jedes portierte Programm erwartet.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Der Treiber-Teil (servers/netstack): virtio-net (legacy), acht
+   Empfangspuffer dauerhaft im RX-Ring, nach Verbrauch sofort zurueckgegeben;
+   ein Sendepuffer. Keine Interrupt-Caps: die Schleife fragt die Karte ab,
+   wartet dazwischen mit RECV_TIMEOUT hoechstens 1 ms auf Anfragen.
+
+2. Die Protokolle:
+   - DHCP vollstaendig (DISCOVER, OFFER, REQUEST, ACK), uebernimmt Adresse,
+     Netzmaske und Router; ohne Adresse beendet sich der Server mit Fehler.
+   - ARP mit Cache, beantwortet auch Anfragen nach der eigenen Adresse.
+     Ziel im eigenen Netz -> direkt, sonst ueber den Router.
+   - ICMP: Echo-Anfragen werden beantwortet.
+   - TCP-Client: Handshake mit SYN-Wiederholung, Fenster (hoechstens acht
+     Segmente unterwegs, dazu das Fenster der Gegenseite), Neuuebertragung
+     nach RFC 6298 (beim Timeout nur das aelteste Segment, Wartezeit
+     verdoppelt sich) und RFC 5681 (nach drei doppelten ACKs sofort), Segmente
+     ausser der Reihe werden aufgehoben und eingefuegt, sobald das Loch
+     gefuellt ist; FIN in beide Richtungen, RST -> ECONNREFUSED bzw.
+     ECONNRESET; das Empfangsfenster meldet den freien Pufferplatz.
+
+3. Wartende Aufrufe (xstd::net). CONNECT, SEND (bis alles bestaetigt ist)
+   und RECV (bis Daten da sind) koennen dauern. Der Server verschiebt die
+   Reply-Cap per CAP_MOVE in einen Slot des Sockets und antwortet, wenn das
+   Ereignis eintritt. In der Zwischenzeit bedient er andere Sitzungen und
+   Sockets. RECV hat ein optionales Zeitlimit (-> EAGAIN).
+
+4. xlibc (src/net.rs, Header sys/socket.h, netinet/in.h, arpa/inet.h,
+   sys/time.h): Sockets teilen die Deskriptortabelle mit Dateien (Markierung
+   im Deskriptor), darum gehen read, write und close auch auf Sockets; lseek
+   auf einen Socket -> ESPIPE. Die Sitzung zu "net" entsteht beim ersten
+   socket(). Neue errno-Werte stehen wie alle in der einen Liste
+   xstd::vfs::err.
+
+5. init: der ganze Netzcode (rund 900 Zeilen) ist entfernt; der Root startet
+   Block- und Netz-Server ueber eine gemeinsame Funktion driver_start (Image
+   per Name, Geraet per PCI-Suche, abgeleitete Port-Cap, Budget). Das
+   Root-Budget steigt von 256 auf 768 KiB (Netz-Server: 128 KiB fuer Ringe,
+   Puffer und Sitzungsseiten).
+
+6. Fehlerinjektion: XERNEL_NET_DROP=n verwirft jedes n-te TCP-Segment mit
+   Nutzdaten, beim Senden wie beim Empfangen. init setzt n = 7.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+x86_64 (Start 1 von 2):
+ Netz-Server (netstack.elf): Image 4, Geraet an PCI-Platz 4
+[cap] DENY ioport_derive 0xc140+0x41 (not inside the source IoPort cap)
+[net] bereit als "net": IP 10.0.2.15 per DHCP, Gateway 10.0.2.2, nur eigene Ports, Fehlerinjektion: jedes 7. Datensegment geht verloren
+   Netz-Server (netstack.elf) — gestartet (nur die Ports seines Geraets; breitere Ableitung verweigert)
+   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in 3049 ms trotz Paketverlust), zwei Verbindungen, connect ohne Gegenstelle -> Connection refused
+   [libctest] 184/184 Pruefungen bestanden
+xtask: boot-test PASSED
+
+AArch64: dieselben Zeilen (3462 ms, im zweiten Start 8962 ms, weil die
+Gegenseite ihre Wartezeit verdoppelt hat), PASSED. Gemessen wird send und
+recv zusammen — eine erste Fassung mass nur recv und zeigte einmal "0 ms",
+weil das Echo schon da war, waehrend send noch auf die Bestaetigung wartete.
+
+Gepruefte Zusagen in libctest (19 neue): inet_pton/inet_addr (auch
+Unsinn abgelehnt), socket(AF_INET6) -> EAFNOSUPPORT, connect, send/recv
+mit Echo, 20000 Bytes hin und zurueck unveraendert, read/write auf dem
+Socket-fd, SO_RCVTIMEO -> EAGAIN, lseek -> ESPIPE, close, send nach close ->
+EBADF, zwei Verbindungen gleichzeitig mit getrenntem Echo, connect ohne
+Gegenstelle -> ECONNREFUSED statt Haengen.
+
+Was die Fehlerinjektion gefunden hat (vor dem Gruen):
+  1. Die erste Fassung schickte beim Timeout das ganze Fenster neu
+     (Go-Back-N). Bei 9084 offenen Bytes sind das 7 Segmente — und "jedes 7."
+     traf jede Runde genau das Loch. Acht Neuuebertragungen, dann ETIMEDOUT.
+     Jetzt: nur das aelteste Segment, plus schnelle Neuuebertragung.
+  2. Segmente hinter einem verlorenen wurden verworfen; die Gegenseite
+     musste jedes einzeln nach ihrem Timeout schicken (mehr als 5 s). Jetzt
+     werden sie aufgehoben und eingefuegt.
+Gegenprobe: Neuuebertragung abgeschaltet -> "FEHLER: send 20000 Bytes",
+die folgenden Pruefungen scheitern, boot-test FAILED.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Nur TCP-Clients: kein listen/accept, keine UDP-Sockets, kein DNS, kein
+  IPv6, kein poll/select auf Sockets.
+- Keine Staukontrolle ausser dem festen Fenster von acht Segmenten; keine
+  RTT-Messung (feste 400 ms, verdoppelt).
+- Pruefsummen eingehender IP/TCP-Pakete werden nicht geprueft.
+- Sockets eines gestorbenen Clients bleiben belegt (16 pro Server), bis
+  der Server neu startet — es fehlt ein Signal "Sitzung tot".
+- Eine Netz-Sitzung pro Prozess in xlibc: ein blockierendes recv haelt
+  andere Threads beim Senden auf.
+- Der Server pollt die Karte (keine Interrupt-Caps) und wacht jede
+  Millisekunde auf.
+- Die Gegenseite (SLIRP) bestimmt, wie schnell Verluste in ihrer Richtung
+  repariert werden: 3 bis 9 s fuer den Test. Das Zeitlimit im Test ist
+  30 s.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/servers/netstack/            -> neu: NIC-Treiber + TCP/IP-Server
+Xernel/libs/xstd/src/net.rs         -> neu: Socket-Protokoll
+Xernel/libs/xstd/src/vfs.rs         -> Netz-errno in der einen Liste
+Xernel/libs/xlibc/src/net.rs        -> neu: socket/connect/send/recv/...
+Xernel/libs/xlibc/src/fs.rs         -> Socket-Deskriptoren, Weiterleitung
+Xernel/libs/xlibc/src/errno.rs, include/errno.h -> neue Fehlercodes
+Xernel/libs/xlibc/include/{sys/socket.h,sys/time.h,netinet/in.h,arpa/inet.h}
+Xernel/userland/init/src/main.rs    -> Netzcode entfernt, driver_start
+Xernel/userland/libctest/main.c     -> test_network
+Xernel/kernel/src/process.rs        -> Root-Budget 768 KiB
+Xernel/kernel/src/syscall.rs        -> 0.42.0
+Xernel/xtask/src/main.rs, boot/limine.cfg -> netstack.elf
+docs/book/src/{status,xlibc}.md, AGENTS.md

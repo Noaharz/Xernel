@@ -42,7 +42,7 @@ const PCI_MMIO_LEN: u64 = arch::PCI_MMIO_WINDOW.1;
 /// DMA-allocation budget granted to the root driver task as an `Untyped`
 /// capability. Generous enough for real virtqueue/request buffers (tens of KiB),
 /// but bounded — a driver cannot pin unbounded physical memory for DMA.
-const DMA_BUDGET: u64 = 256 * 1024;
+const DMA_BUDGET: u64 = 768 * 1024;
 /// CNode slots holding the two `Endpoint` capabilities every process is seeded
 /// with: endpoint 0 (slot 3) carries requests from a client to a service, and
 /// endpoint 1 (slot 4) carries the service's replies back. A request/reply pair
