@@ -1,0 +1,127 @@
+================================================================================
+0.45.0 — WANDUHR: DATUM UND UHRZEIT, STELLEN NUR MIT CAPABILITY
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Xernel kennt Datum und Uhrzeit. REALTIME (61) liefert
+               Nanosekunden seit 1970 (UTC), REALTIME_SET (62) stellt die Uhr —
+               aber nur mit dem neuen Cap-Typ Clock, den allein der Root vom
+               Kernel bekommt. C-Programme haben CLOCK_REALTIME, time,
+               gettimeofday, gmtime, timegm, mktime. Auf x86_64 und AArch64
+               gleich, ohne einen RTC-Treiber im Kernel.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Bis 0.44 gab es nur monotone Zeit; CLOCK_REALTIME lieferte EINVAL. Ohne
+Datum keine Dateizeiten, keine Protokolle mit Zeitstempel, kein TLS
+(Zertifikate laufen ab), kein make. Jedes portierte Programm ruft time().
+
+Woher das Datum kommt, ist die eigentliche Frage. Ein RTC-Treiber im Kernel
+waere Geraetecode pro Architektur (CMOS auf x86, PL031 auf Arm virt) — genau
+das, was ein Mikrokernel nicht enthalten soll. Ein Treiber im Userland
+braeuchte Zugang zu Ports/MMIO ausserhalb der PCI-Fenster. Die Firmware hat
+die Uhr aber beim Booten ohnehin gelesen (BIOS: CMOS; UEFI: GetTime), und
+Limine reicht das Datum weiter. Der Kernel nimmt es als Startwert und laesst
+es mit der kalibrierten monotonen Uhr laufen.
+
+Stellen ist Autoritaet: wer die Uhr verstellt, kann Fristen, Zertifikate
+und Protokolle taeuschen. Darum ein eigener Cap-Typ statt einer Pruefung auf
+"pid 0" — der Root kann das Recht an einen Zeitdienst (spaeter: NTP)
+weitergeben, ohne irgendetwas anderes abzugeben.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. HAL (x86_64 und aarch64): DateAtBootRequest bei Limine,
+   arch::boot_unix_time() -> Option<i64> (riscv64: None).
+
+2. kernel/src/syscall.rs: WALL_AT_ZERO = Nanosekunden seit 1970 zum
+   monotonen Zeitpunkt 0, beim ersten Lesen aus dem Bootdatum gesetzt.
+   REALTIME = WALL_AT_ZERO + clock_ns(). REALTIME_SET(slot, ns) prueft die
+   Clock-Cap im Slot und setzt WALL_AT_ZERO = ns - clock_ns(); unplausible
+   Werte (vor dem Boot) werden abgelehnt.
+
+3. Cap-Typ Clock = 14 (xabi::cap), CapEntry::clock(), der Kernel legt sie
+   dem Root in Slot 63 (xabi::cap::ROOT_CLOCK_SLOT).
+
+4. xstd::time::realtime_ns / set_realtime; xlibc: CLOCK_REALTIME in
+   clock_gettime/clock_getres, clock_settime (Cap in Slot 63, sonst EPERM),
+   time, gettimeofday, gmtime(_r), localtime(_r) (= UTC), timegm, mktime,
+   difftime; struct tm im glibc-Layout. Datumsrechnung nach H. Hinnants
+   days_from_civil/civil_from_days (proleptisch gregorianisch, auch vor 1970).
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+x86_64:
+ Wanduhr: 1796303358 s seit 1970 (Datum der Firmware beim Boot)
+[cap] DENY realtime_set (no Clock cap in slot 2)
+   Uhr gestellt (+1 h) und zurueck, fremde Cap verweigert — ok
+[Grant-Kind] Uhr stellen ohne Clock-Cap: [cap] DENY realtime_set (no Clock cap in slot 63)
+   [libctest] Wanduhr: 2026-12-03 13:09:18 UTC
+   [libctest] 195/195 Pruefungen bestanden
+xtask: boot-test PASSED
+
+AArch64 (UEFI GetTime):
+   [libctest] Wanduhr: 2026-12-03 13:10:03 UTC
+xtask: boot-test PASSED
+
+Neue Pruefungen: Root stellt die Uhr eine Stunde vor, liest sie zurueck,
+stellt sie zurueck; eine Cap des falschen Typs wird abgelehnt. Das Grant-
+Kind (ohne Clock-Cap) darf lesen, aber nicht stellen. libctest (9 neu):
+echtes Datum, time() und gettimeofday passen dazu, die Wanduhr laeuft 20 ms
+lang genau mit der monotonen Uhr, clock_settime ohne Cap -> EPERM,
+gmtime_r fuer 0 (Do 1970-01-01), 951782400 (Di 2000-02-29, Tag 59) und -1
+(1969-12-31 23:59:59), timegm normalisiert 2024-12-31 23:59:60 zu
+2025-01-01 00:00:00, timegm(gmtime(t)) == t.
+
+Gegenproben (je rot):
+  A. Kein Bootdatum: "Wanduhr: FEHLER (kein Datum vom Bootloader)",
+     libctest "FEHLER: CLOCK_REALTIME: echtes Datum" u. a.
+  B. REALTIME_SET ohne Cap-Pruefung: "Uhr stellen — FEHLER" (fremde Cap
+     wurde angenommen), "FEHLER: clock_settime ohne Clock-Cap -> EPERM".
+     Dabei fiel auf: die Pruefung im Grant-Kind setzte den Wert 1 — der
+     scheitert schon an der Plausibilitaet, die Pruefung war also blind fuer
+     die Cap. Jetzt setzt sie die aktuelle Zeit; Gegenprobe B macht sie rot
+     ("Grant-Kind beendet, Exit-Code 4").
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Startwert nur auf die Sekunde genau (Limine liefert Sekunden) und um die
+  Zeit zwischen Firmware und Timer-Start verschoben (Bruchteile einer
+  Sekunde).
+- Die Uhr driftet mit dem kalibrierten Timer; es gibt keinen Abgleich mit
+  der Hardware-RTC und keinen Zeitdienst (NTP) — dafuer ist REALTIME_SET da.
+- REALTIME_SET springt; es gibt kein sanftes Nachfuehren (adjtime).
+- Keine Zeitzonen, kein strftime, kein asctime/ctime.
+- Ohne Limine-Datum (riscv64, fremde Bootloader) bleibt die Uhr unbekannt,
+  bis jemand sie stellt.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/libs/xabi/src/cap.rs         -> CapType::Clock, ROOT_CLOCK_SLOT
+Xernel/libs/xabi/src/nr.rs          -> REALTIME 61, REALTIME_SET 62
+Xernel/kernel/src/arch/{x86_64,aarch64,riscv64}/mod.rs, arch/mod.rs
+                                    -> DateAtBootRequest, boot_unix_time
+Xernel/kernel/src/syscall.rs        -> die beiden Syscalls, 0.45.0
+Xernel/kernel/src/cap.rs            -> CapEntry::clock
+Xernel/kernel/src/process.rs        -> Root bekommt Clock in Slot 63,
+                                       current_has_clock_cap
+Xernel/libs/xstd/src/lib.rs         -> time::realtime_ns, set_realtime
+Xernel/libs/xlibc/src/time.rs, net.rs, include/time.h, include/sys/time.h
+Xernel/userland/init/src/main.rs    -> wallclock_check, Grant-Kind-Pruefung
+Xernel/userland/libctest/main.c     -> 9 Pruefungen
+docs/book/src/{status,syscalls,xlibc}.md, AGENTS.md

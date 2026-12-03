@@ -32,4 +32,10 @@ pub enum CapType {
     /// One-shot right to answer a `CALL` (handed out by `RECV_MSG`, consumed
     /// by `REPLY`).
     Reply = 13,
+    /// Right to set the wall clock (`REALTIME_SET`, since 0.45). The root
+    /// starts with it in [`ROOT_CLOCK_SLOT`]; reading the clock needs nothing.
+    Clock = 14,
 }
+
+/// Where the root (pid 0) finds its `Clock` capability.
+pub const ROOT_CLOCK_SLOT: u64 = 63;

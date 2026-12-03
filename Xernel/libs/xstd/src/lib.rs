@@ -194,6 +194,19 @@ pub mod time {
         check(unsafe { syscall3(nr::CLOCK_NS, 0, 0, 0) })
     }
 
+    /// Wall clock (since 0.45): nanoseconds since 1970-01-01 UTC. Fails if
+    /// the machine's date is unknown.
+    pub fn realtime_ns() -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::REALTIME, 0, 0, 0) })
+    }
+
+    /// Set the wall clock; needs a `Clock` capability in `clock_slot`.
+    pub fn set_realtime(clock_slot: u64, ns: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::REALTIME_SET, clock_slot, ns, 0) }).map(|_| ())
+    }
+
     /// Granularity of [`monotonic_ns`] in nanoseconds.
     pub fn resolution_ns() -> Result<u64> {
         super::sysinfo::get(nr::info::CLOCK_RES_NS)

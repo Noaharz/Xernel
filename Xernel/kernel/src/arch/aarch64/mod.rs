@@ -10,7 +10,7 @@ mod mmu;
 mod trap;
 mod uart;
 
-use limine::request::{HhdmRequest, MemmapRequest, ModulesRequest, MpRequest};
+use limine::request::{DateAtBootRequest, HhdmRequest, MemmapRequest, ModulesRequest, MpRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 #[used]
@@ -36,6 +36,12 @@ static MODULES: ModulesRequest = ModulesRequest::new();
 #[used]
 #[link_section = ".requests"]
 static MP: MpRequest = MpRequest::new(0);
+
+/// The wall-clock time at boot, read by the firmware (BIOS: the CMOS RTC;
+/// UEFI: `GetTime`) and handed over by Limine — no RTC driver in the kernel.
+#[used]
+#[link_section = ".requests"]
+static DATE_AT_BOOT: DateAtBootRequest = DateAtBootRequest::new();
 
 #[used]
 #[link_section = ".requests_end_marker"]
@@ -139,6 +145,11 @@ pub fn clock_resolution_ns() -> u64 {
 
 pub fn tick_ns() -> u64 {
     gic::tick_ns()
+}
+
+/// Seconds since 1970-01-01 UTC at boot, if the bootloader knew.
+pub fn boot_unix_time() -> Option<i64> {
+    DATE_AT_BOOT.response().map(|r| r.timestamp).filter(|&t| t > 0)
 }
 
 pub fn cpu_count() -> u64 {

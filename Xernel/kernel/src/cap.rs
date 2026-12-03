@@ -115,6 +115,11 @@ impl CapEntry {
         Self { cap_type: CapType::Reply, object: pid, badge: seq }
     }
 
+    /// The right to set the wall clock (0.45). No object, no badge.
+    pub const fn clock() -> Self {
+        Self { cap_type: CapType::Clock, object: 0, badge: 0 }
+    }
+
     pub const fn endpoint(id: u64) -> Self {
         Self::new(CapType::Endpoint, id)
     }

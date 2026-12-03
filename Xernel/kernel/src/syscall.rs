@@ -286,6 +286,13 @@ pub const SYS_EP_STATUS: u64 = 59;
 /// sub-range of the one in `src_slot` — so a parent hands a driver exactly its
 /// device's registers, not the whole I/O window. Least privilege for ports.
 pub const SYS_IOPORT_DERIVE: u64 = 60;
+/// `REALTIME() -> ns` — nanoseconds since 1970-01-01 UTC (the wall clock,
+/// since 0.45); `u64::MAX` if unknown. Needs no authority: everyone may read
+/// the time. Follows the monotonic clock between settings.
+pub const SYS_REALTIME: u64 = 61;
+/// `REALTIME_SET(clock_slot, ns) -> 0` — set the wall clock. Gated by a
+/// `Clock` capability in `clock_slot` (the root has one in slot 63).
+pub const SYS_REALTIME_SET: u64 = 62;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -320,6 +327,7 @@ const _: () = {
     assert!(SYS_RECV_TIMEOUT == nr::RECV_TIMEOUT && SYS_EP_BIND == nr::EP_BIND);
     assert!(SYS_CALL_TIMEOUT == nr::CALL_TIMEOUT && SYS_EP_STATUS == nr::EP_STATUS);
     assert!(SYS_IOPORT_DERIVE == nr::IOPORT_DERIVE);
+    assert!(SYS_REALTIME == nr::REALTIME && SYS_REALTIME_SET == nr::REALTIME_SET);
 };
 
 // The DMA window [0x6000_0000, 0x7000_0000) and the shared-frame window
@@ -344,7 +352,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.44.0";
+const KERNEL_VERSION: &str = "0.45.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -456,6 +464,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_CALL_TIMEOUT => sys_call_timeout(args[0], args[1], args[2], args[3], args[4]),
         SYS_EP_STATUS => sys_ep_status(args[0]),
         SYS_IOPORT_DERIVE => sys_ioport_derive(args[0], args[1], args[2], args[3]),
+        SYS_REALTIME => realtime_ns(),
+        SYS_REALTIME_SET => sys_realtime_set(args[0], args[1]),
         SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
             Some(c) => {
                 crate::process::cap_dropped(Some(c));
@@ -1474,3 +1484,41 @@ fn sys_cap_grant(proc_slot: u64, src_slot: u64, dst_slot: u64) -> u64 {
     }
 }
 
+
+/// The wall clock: nanoseconds since the epoch at monotonic time 0.
+/// `UNSET` = not read yet; `UNKNOWN` = the bootloader had no date.
+static WALL_AT_ZERO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(WALL_UNSET);
+const WALL_UNSET: u64 = u64::MAX;
+const WALL_UNKNOWN: u64 = u64::MAX - 1;
+
+/// Nanoseconds since 1970-01-01 UTC, or `u64::MAX` if unknown. The date at
+/// boot (seconds, from the firmware via Limine) counts as monotonic time 0:
+/// the clock starts within a second of it.
+fn realtime_ns() -> u64 {
+    use core::sync::atomic::Ordering;
+    let mut base = WALL_AT_ZERO.load(Ordering::Relaxed);
+    if base == WALL_UNSET {
+        base = arch::boot_unix_time().map_or(WALL_UNKNOWN, |t| (t as u64).saturating_mul(1_000_000_000));
+        // A concurrent REALTIME_SET wins over the boot value.
+        let _ = WALL_AT_ZERO.compare_exchange(WALL_UNSET, base, Ordering::Relaxed, Ordering::Relaxed);
+        base = WALL_AT_ZERO.load(Ordering::Relaxed);
+    }
+    if base == WALL_UNKNOWN || arch::tick_ns() == 0 {
+        return u64::MAX;
+    }
+    base.saturating_add(arch::clock_ns())
+}
+
+/// Set the wall clock to `ns` (since the epoch) — `Clock` cap required.
+fn sys_realtime_set(slot: u64, ns: u64) -> u64 {
+    if !crate::process::current_has_clock_cap(slot as usize) {
+        println!("[cap] DENY realtime_set (no Clock cap in slot {slot})");
+        return u64::MAX;
+    }
+    let mono = arch::clock_ns();
+    if arch::tick_ns() == 0 || ns < mono || ns >= WALL_UNKNOWN {
+        return u64::MAX;
+    }
+    WALL_AT_ZERO.store(ns - mono, core::sync::atomic::Ordering::Relaxed);
+    0
+}

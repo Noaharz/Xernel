@@ -31,11 +31,7 @@ pub struct sockaddr_in {
     pub sin_zero: [u8; 8],
 }
 
-#[repr(C)]
-pub struct timeval {
-    pub tv_sec: i64,
-    pub tv_usec: i64,
-}
+pub use crate::time::timeval;
 
 #[derive(Clone, Copy)]
 struct Session {

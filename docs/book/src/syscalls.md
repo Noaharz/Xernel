@@ -91,8 +91,10 @@ Register unterscheiden sich.
 | 58 | `CALL_TIMEOUT` | ep_slot, msg_ptr, cap_slot, recv_slot, timeout_ns | 0 / 1 / 2 / `u64::MAX` | `CALL` mit Zeitlimit (`u64::MAX` = keins). 1 = keine Antwort in der Zeit: eine Anfrage, die noch kein Empfänger genommen hat, wird zurückgezogen; eine schon genommene kann noch ausgeführt werden, ihre späte Antwort wird verworfen. 2 = niemand wird antworten (s. `CALL`). |
 | 59 | `EP_STATUS` | ep_slot | 0 / 1 / `u64::MAX` | 1 = der Endpoint ist tot (sein Erzeuger hat geendet), 0 = lebt. Für Register wie den Namensdienst, die veraltete Einträge abräumen. |
 | 60 | `IOPORT_DERIVE` | src_slot, dst_slot, base, count | 0 / `u64::MAX` | Legt in `dst_slot` eine `IoPort`-Cap für die Ports `[base, base+count)` an, abgeleitet aus der `IoPort`-Cap in `src_slot`. Der Bereich muss ganz in der Quelle liegen — Ableiten macht nur **enger**. So gibt ein Elternprozess einem Treiber genau die Register seines Geräts statt des ganzen I/O-Fensters (seit 0.41). |
+| 61 | `REALTIME` | — | ns / `u64::MAX` | **Seit 0.45:** Wanduhr in Nanosekunden seit 1970-01-01 UTC; `u64::MAX`, wenn das Datum unbekannt ist. Ohne Autorität lesbar. Startwert ist das Datum der Firmware beim Boot (von Limine, auf Sekunden genau), danach läuft sie mit `CLOCK_NS`. |
+| 62 | `REALTIME_SET` | clock_slot, ns | 0 / `u64::MAX` | **Seit 0.45, gated:** stellt die Wanduhr auf `ns`. Braucht eine `Clock`-Capability (`CapType` 14) in `clock_slot`; der Root bekommt sie vom Kernel in Slot 63 (`xabi::cap::ROOT_CLOCK_SLOT`) und kann sie weitergeben. |
 
-Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–38, 42–45, 54, 57) prüfen
+Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–38, 42–45, 54, 57, 60, 62) prüfen
 eine Capability des aufrufenden Prozesses und liefern `u64::MAX` ohne Wirkung,
 wenn sie fehlt — es gibt keine ambiente Hardware-Autorität. Mit `CAP_IDENTIFY` kann
 ein Prozess seine eigenen Capabilities aufzählen (nur die eigenen — keine
@@ -205,7 +207,8 @@ lazy gemappt (nur Angefasstes kostet RAM).
   Signal (SIGTERM/SIGKILL); `WAIT_PID` blockiert bis ein Kind beendet ist und
   liefert den Exit-Code.
 - Noch **nicht** verfügbar: Dateisystem-*Syscalls* (XernelFS ist eine Ring-3-
-  Bibliothek über die Block-Primitive), eine Wanduhr (nur monotone Zeit).
+  Bibliothek über die Block-Primitive). Die Wanduhr gibt es seit 0.45
+  (`REALTIME`), aber keine Zeitzonen.
 
 ## Speicher-Layout (User-Sicht)
 

@@ -104,6 +104,10 @@ pub fn timer_ticks() -> u64 {
     0
 }
 
+pub fn boot_unix_time() -> Option<i64> {
+    None
+}
+
 /// Not implemented on this architecture yet: no calibrated clock.
 pub fn clock_ns() -> u64 {
     0

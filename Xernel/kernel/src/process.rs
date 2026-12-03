@@ -318,6 +318,7 @@ fn seed_caps(pid: u64) -> CNode {
         let _ = caps.insert(0, CapEntry::io_port(PCI_IO_BASE, PCI_IO_COUNT));
         let _ = caps.insert(1, CapEntry::io_mem(PCI_MMIO_BASE, PCI_MMIO_LEN));
         let _ = caps.insert(2, CapEntry::untyped(DMA_BUDGET));
+        let _ = caps.insert(xabi::cap::ROOT_CLOCK_SLOT as usize, CapEntry::clock());
     }
     caps
 }
@@ -399,6 +400,15 @@ pub fn current_notification_id(slot: usize) -> Option<u64> {
 /// If the current process holds a `Frame` capability in slot `slot`, return the
 /// physical base and page count it names (`(phys, pages)`). Backs
 /// `SYS_MAP_FRAME` — a process can only map a frame it has a capability for.
+/// Does slot `slot` of the current process hold a `Clock` capability?
+pub fn current_has_clock_cap(slot: usize) -> bool {
+    let guard = SCHED.lock();
+    guard
+        .as_ref()
+        .and_then(|s| s.procs[s.lead()].caps.get(slot).ok())
+        .is_some_and(|c| c.cap_type == CapType::Clock)
+}
+
 pub fn current_frame_cap(slot: usize) -> Option<(u64, u64)> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;

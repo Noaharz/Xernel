@@ -181,6 +181,7 @@ Hinweise:
   | 4 | `Endpoint 1` (Antworten Service→Client) | alle |
   | 5 | `Notification 0` (Readiness) | alle |
   | 6+ | frei (z. B. delegierte `Frame`-Caps) | — |
+  | 63 | `Clock` (Wanduhr stellen, seit 0.45) | nur pid 0 |
 - **Treiber-Philosophie:** Der Kernel kennt das Wort "virtio" nicht. Er gibt nur
   `PCI_READ`, `IOMAP`, `DMA_ALLOC`, `PORT_IN/OUT` (alle cap-gated). Die ganze
   Geräte-*Policy* liegt in Ring 3.
@@ -206,7 +207,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 60).
+     Nimm die nächste freie Nummer (heute zuletzt 62).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.

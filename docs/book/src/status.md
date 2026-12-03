@@ -43,7 +43,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 60 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 62 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -230,7 +230,10 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   PIT gemessen; `CLOCK_NS` liefert monotone Nanosekunden (Auflösung ~17 ns in
   QEMU), `SYSINFO` die Tick-Dauer, die CPU-Anzahl und die Uhr-Auflösung,
   `SYSINFO_STR` Kernel-Version und CPU-Namen. Der Root prüft beim Boot, dass
-  die Uhr mit der gemessenen Tick-Rate übereinstimmt. Noch keine Wanduhr (RTC).
+  die Uhr mit der gemessenen Tick-Rate übereinstimmt. Seit 0.45 gibt es eine
+  Wanduhr (`REALTIME`): das Datum der Firmware beim Boot, über Limine, auf
+  beiden Architekturen ohne RTC-Treiber; stellen darf nur, wer die
+  `Clock`-Capability hält.
 - **C-Programme (xlibc, seit 0.30):** eine eigene C-Bibliothek im User-Space
   (`string.h`, `ctype.h`, `stdlib.h` mit `malloc`, `stdio.h` mit `printf` ohne
   Gleitkomma, `unistd.h`, `errno.h`) auf Xernels eigenen Syscalls. Ein mit clang
@@ -282,6 +285,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.45.0 Wanduhr | **Datum und Uhrzeit:** `REALTIME` (61) liest, `REALTIME_SET` (62) stellt — gated durch den neuen Cap-Typ `Clock` (14, Root in Slot 63); Startwert aus Limines Datum beim Boot (BIOS-CMOS bzw. UEFI `GetTime`); xlibc `CLOCK_REALTIME`, `clock_settime`, `time`, `gettimeofday`, `gmtime(_r)`, `localtime(_r)` (= UTC), `timegm`, `mktime`, `difftime` |
 | 0.44.0 argv | **Argumente beim Start:** der Startblock (`SPAWN_ENV`) trägt nach dem Environment und seinem leeren Abschluss-Eintrag die Argumente — abwärtskompatibel, kein neuer Syscall, der Kernel bleibt inhaltsblind; `xstd::env::args`/`build`; xlibc `_start` baut `argc/argv`, `xernel_spawnv`; init gibt libctest und Apps ihren Image-Namen als `argv[0]` |
 | 0.43.0 Wachsender Kernel-Heap | **Kernel-Heap wächst und schrumpft:** Liste von Bereichen (1 MiB Start in `.bss`, dazu Läufe frischer Seiten über die HHDM), leere Bereiche gehen an den Frame-Pool zurück; Prozesse und Threads kosten ihren Erzeuger 32 KiB Budget (Kernel-Stack), das beim Freigeben zurückfließt; ein voller Speicher lässt `SPAWN` scheitern statt den Kernel abstürzen zu lassen; `SYSINFO(11)`; Root-Budget 4 MiB; Boot-Test mit 40 gleichzeitigen Prozessen (Heap 1024 → 1536 → 1024 KiB) |
 | 0.42.0 Netz-Server | **NIC + TCP/IP als eigener Prozess, Sockets in xlibc:** `servers/netstack` (`"net"`, nur eigene Ports per `IOPORT_DERIVE`), DHCP DORA, ARP-Cache, ICMP-Antwort, TCP mit Fenster, Neuübertragung (RFC 6298/5681), Zusammensetzen außer der Reihe; verzögerte Antworten über geparkte Reply-Caps; `xstd::net`; xlibc `socket/connect/send/recv/setsockopt(SO_RCVTIMEO)/inet_pton/htons…`; Netzcode aus init entfernt; Root-Budget 768 KiB; Boot-Test mit Fehlerinjektion (jedes 7. Datensegment verloren) |

@@ -266,9 +266,45 @@ static void test_time_and_sysinfo(void) {
     check(monotone, "CLOCK_MONOTONIC laeuft nie rueckwaerts");
     check(now - ns_of(&a) >= 2000000u, "CLOCK_MONOTONIC schreitet voran (2 ms)");
 
+    /* Wall clock (0.45): the firmware's date at boot, then the monotonic
+     * clock. 1700000000 = November 2023: anything earlier is no real date. */
+    struct timespec r0, r1, m0, m1;
+    check(clock_gettime(CLOCK_REALTIME, &r0) == 0 && r0.tv_sec > 1700000000 && r0.tv_sec < 4000000000L,
+          "CLOCK_REALTIME: echtes Datum");
+    time_t t = time(0);
+    check(t >= r0.tv_sec && t <= r0.tv_sec + 1, "time() passt zu CLOCK_REALTIME");
+    struct timeval tv;
+    check(gettimeofday(&tv, 0) == 0 && tv.tv_sec >= r0.tv_sec && tv.tv_usec >= 0 && tv.tv_usec < 1000000,
+          "gettimeofday");
+    clock_gettime(CLOCK_REALTIME, &r0);
+    clock_gettime(CLOCK_MONOTONIC, &m0);
+    struct timespec nap = {0, 20000000};
+    nanosleep(&nap, 0);
+    clock_gettime(CLOCK_REALTIME, &r1);
+    clock_gettime(CLOCK_MONOTONIC, &m1);
+    long long dr = (long long)(ns_of(&r1) - ns_of(&r0)), dm = (long long)(ns_of(&m1) - ns_of(&m0));
+    check(dr >= 20000000 && dr - dm < 1000000 && dm - dr < 1000000, "Wanduhr laeuft mit der monotonen Uhr");
     errno = 0;
-    check(clock_gettime(CLOCK_REALTIME, &a) == -1 && errno == EINVAL,
-          "CLOCK_REALTIME -> EINVAL (keine Wanduhr)");
+    check(clock_settime(CLOCK_REALTIME, &r1) == -1 && errno == EPERM, "clock_settime ohne Clock-Cap -> EPERM");
+
+    struct tm g;
+    time_t zero = 0, leap = 951782400, before = -1;
+    check(gmtime_r(&zero, &g) && g.tm_year == 70 && g.tm_mon == 0 && g.tm_mday == 1 && g.tm_wday == 4 &&
+              g.tm_hour == 0,
+          "gmtime_r(0) = Do 1970-01-01");
+    check(gmtime_r(&leap, &g) && g.tm_year == 100 && g.tm_mon == 1 && g.tm_mday == 29 && g.tm_wday == 2 &&
+              g.tm_yday == 59,
+          "gmtime_r: 2000-02-29 (Schalttag, Di)");
+    check(gmtime_r(&before, &g) && g.tm_year == 69 && g.tm_mon == 11 && g.tm_mday == 31 && g.tm_hour == 23 &&
+              g.tm_sec == 59,
+          "gmtime_r(-1) = 1969-12-31 23:59:59");
+    struct tm odd = {.tm_year = 124, .tm_mon = 11, .tm_mday = 31, .tm_hour = 23, .tm_min = 59, .tm_sec = 60};
+    check(timegm(&odd) == 1735689600 && odd.tm_year == 125 && odd.tm_mon == 0 && odd.tm_mday == 1 && odd.tm_sec == 0,
+          "timegm normalisiert 2024-12-31 23:59:60 -> 2025-01-01");
+    check(timegm(gmtime_r(&leap, &g)) == leap, "timegm(gmtime(t)) == t");
+    gmtime_r(&t, &g);
+    printf("   [libctest] Wanduhr: %04d-%02d-%02d %02d:%02d:%02d UTC\n", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday,
+           g.tm_hour, g.tm_min, g.tm_sec);
 
     check(sysconf(_SC_PAGESIZE) == 4096, "sysconf(_SC_PAGESIZE)");
     long cpus = sysconf(_SC_NPROCESSORS_CONF);

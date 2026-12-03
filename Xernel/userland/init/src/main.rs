@@ -44,6 +44,10 @@ const SYS_ENDPOINT_NEW: u64 = 34;
 const SYS_FAULT_SET: u64 = 35;
 const SYS_FAULT_INFO: u64 = 36;
 const SYS_RESUME: u64 = 37;
+const SYS_REALTIME: u64 = 61;
+const SYS_REALTIME_SET: u64 = 62;
+/// The root's `Clock` capability (seeded by the kernel, 0.45).
+const CLOCK_SLOT: u64 = 63;
 const SYS_CAP_MINT: u64 = 38;
 const SYS_CAP_DELETE: u64 = 41;
 /// OR into SPAWN's module index: create the child suspended (xabi::nr).
@@ -933,6 +937,36 @@ fn cap_demo() -> bool {
     ok
 }
 
+/// The wall clock (0.45): the firmware's date at boot is there; only the
+/// holder of the `Clock` cap may set it, and it keeps running from there.
+fn wallclock_check() -> bool {
+    const NS: u64 = 1_000_000_000;
+    let now = syscall3(SYS_REALTIME, 0, 0, 0);
+    print(" Wanduhr: ");
+    if now == u64::MAX || now / NS < 1_700_000_000 {
+        print("FEHLER (kein Datum vom Bootloader)\n");
+        return false;
+    }
+    print_u64(now / NS);
+    print(" s seit 1970 (Datum der Firmware beim Boot)\n");
+    // Set it one hour ahead, read it back, put it back.
+    let set = syscall3(SYS_REALTIME_SET, CLOCK_SLOT, now + 3600 * NS, 0);
+    let ahead = syscall3(SYS_REALTIME, 0, 0, 0);
+    let wrong_slot = syscall3(SYS_REALTIME_SET, UNTYPED_SLOT, now, 0);
+    let back = syscall3(SYS_REALTIME, 0, 0, 0).wrapping_sub(3600 * NS);
+    let restored = syscall3(SYS_REALTIME_SET, CLOCK_SLOT, back, 0);
+    let after = syscall3(SYS_REALTIME, 0, 0, 0);
+    let ok = set == 0
+        && ahead >= now + 3600 * NS
+        && ahead - now - 3600 * NS < NS
+        && wrong_slot == u64::MAX
+        && restored == 0
+        && after >= now
+        && after - now < NS;
+    print(if ok { "   Uhr gestellt (+1 h) und zurueck, fremde Cap verweigert — ok\n" } else { "   Uhr stellen — FEHLER\n" });
+    ok
+}
+
 /// Signal a notification: OR `bits` into the notification in `notif_slot`.
 fn notify(notif_slot: u64, bits: u64) -> u64 {
     syscall3(SYS_SIGNAL, notif_slot, bits, 0)
@@ -1090,6 +1124,15 @@ fn granted_child() -> ! {
     } else {
         print("erlaubt (FEHLER)\n");
         exit(2);
+    }
+    print("[Grant-Kind] Uhr stellen ohne Clock-Cap: ");
+    // A valid value (the current time): only the missing cap may refuse it.
+    let now = syscall3(SYS_REALTIME, 0, 0, 0);
+    if now != u64::MAX && syscall3(SYS_REALTIME_SET, CLOCK_SLOT, now, 0) == u64::MAX {
+        print("VERWEIGERT, lesen geht (korrekt)\n");
+    } else {
+        print("FEHLER\n");
+        exit(4);
     }
     print("[Grant-Kind] spawn ohne Untyped-Budget: ");
     if spawn(0, 21) == u64::MAX {
@@ -2029,7 +2072,7 @@ pub extern "C" fn _start() -> ! {
 
     dma_demo();
     cap_list();
-    let caps_ok = cap_demo();
+    let caps_ok = cap_demo() && wallclock_check();
 
     // Exit status of the root = verdict of the boot test (see kernel exit path).
     let mut root_status = if caps_ok { 0 } else { 1 };
