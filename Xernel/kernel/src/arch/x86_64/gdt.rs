@@ -42,10 +42,12 @@ pub struct Selectors {
 }
 
 // The TSS is `static mut` because RSP0 (the kernel stack used on ring 3 -> ring
-// 0 interrupts) is updated per process by the scheduler. Single-CPU, so the
-// only writer is `set_rsp0`; the CPU reads RSP0 by hardware via the descriptor.
-static mut TSS: TaskStateSegment = TaskStateSegment::new();
-static GDT: Once<(GlobalDescriptorTable, Selectors)> = Once::new();
+// 0 interrupts) is updated per process by the scheduler. One per CPU (since
+// 0.48): each CPU only ever writes its own; the CPU reads RSP0 by hardware.
+const NO_TSS: TaskStateSegment = TaskStateSegment::new();
+static mut TSS: [TaskStateSegment; crate::smp::MAX_CPUS] = [NO_TSS; crate::smp::MAX_CPUS];
+static GDT: [Once<(GlobalDescriptorTable, Selectors)>; crate::smp::MAX_CPUS] =
+    [const { Once::new() }; crate::smp::MAX_CPUS];
 
 /// Top-of-stack address for a stack array. x86 stacks grow downward, so this
 /// points one past the end of the backing array.
@@ -59,46 +61,66 @@ pub fn rsp0() -> VirtAddr {
     stack_top(addr_of!(RSP0_STACK).cast(), KERNEL_STACK_SIZE)
 }
 
-/// Set the kernel stack the CPU switches to on a ring 3 -> ring 0 interrupt
+/// Set the kernel stack this CPU switches to on a ring 3 -> ring 0 interrupt
 /// (TSS RSP0). Called by the scheduler so each process is preempted onto its
 /// own kernel stack.
 pub fn set_rsp0(top: u64) {
-    // SAFETY: single-CPU; this is the only writer of RSP0, and a 64-bit aligned
-    // write is not torn from the CPU's point of view.
+    let cpu = super::cpu_id();
+    // SAFETY: only this CPU writes its own TSS; a 64-bit aligned write is not
+    // torn from the CPU's point of view.
     unsafe {
         // The TSS is `packed(4)`, so the field is not 8-byte aligned -> unaligned.
-        core::ptr::addr_of_mut!(TSS.privilege_stack_table[0]).write_unaligned(VirtAddr::new(top));
+        core::ptr::addr_of_mut!(TSS[cpu].privilege_stack_table[0]).write_unaligned(VirtAddr::new(top));
     }
 }
 
 pub fn selectors() -> Selectors {
-    GDT.get().expect("gdt not initialised").1
+    GDT[0].get().expect("gdt not initialised").1
 }
 
+/// GDT and TSS of the bootstrap CPU (static stacks).
 pub fn init() {
-    // SAFETY: init runs once before anything reads the TSS; we set the IST
-    // stacks and the default RSP0 via raw-pointer writes (no `&mut` to static).
+    let df = stack_top(addr_of!(DF_STACK).cast(), IST_STACK_SIZE);
+    let pf = stack_top(addr_of!(PF_STACK).cast(), IST_STACK_SIZE);
+    load(0, df, pf, rsp0());
+}
+
+/// GDT and TSS of secondary CPU `cpu` (SMP, 0.48): its own fault stacks from
+/// the kernel heap (never freed — a CPU stays for good).
+pub fn init_secondary(cpu: usize) {
+    let stack = || {
+        let v: alloc::vec::Vec<u8> = alloc::vec![0; IST_STACK_SIZE];
+        let top = v.as_ptr() as u64 + IST_STACK_SIZE as u64;
+        core::mem::forget(v);
+        VirtAddr::new(top & !0xf)
+    };
+    let (df, pf, rsp0) = (stack(), stack(), stack());
+    load(cpu, df, pf, rsp0);
+}
+
+fn load(cpu: usize, df: VirtAddr, pf: VirtAddr, rsp0: VirtAddr) {
+    // SAFETY: runs once per CPU before anything reads its TSS; raw-pointer
+    // writes (no `&mut` to the static).
     unsafe {
         // TSS is `packed(4)`; its VirtAddr fields are unaligned -> write_unaligned.
-        core::ptr::addr_of_mut!(TSS.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize])
-            .write_unaligned(stack_top(addr_of!(DF_STACK).cast(), IST_STACK_SIZE));
-        core::ptr::addr_of_mut!(TSS.interrupt_stack_table[PAGE_FAULT_IST_INDEX as usize])
-            .write_unaligned(stack_top(addr_of!(PF_STACK).cast(), IST_STACK_SIZE));
-        core::ptr::addr_of_mut!(TSS.privilege_stack_table[0]).write_unaligned(rsp0());
+        core::ptr::addr_of_mut!(TSS[cpu].interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize]).write_unaligned(df);
+        core::ptr::addr_of_mut!(TSS[cpu].interrupt_stack_table[PAGE_FAULT_IST_INDEX as usize]).write_unaligned(pf);
+        core::ptr::addr_of_mut!(TSS[cpu].privilege_stack_table[0]).write_unaligned(rsp0);
     }
 
-    let (gdt, selectors) = GDT.call_once(|| {
+    let (gdt, selectors) = GDT[cpu].call_once(|| {
         let mut gdt = GlobalDescriptorTable::new();
         // Order matters for syscall/sysret: kernel code, kernel data, then user
-        // data, user code. Do not reorder.
+        // data, user code. Do not reorder. Same order on every CPU, so the
+        // selectors are the same everywhere.
         let kernel_code = gdt.append(Descriptor::kernel_code_segment());
         let kernel_data = gdt.append(Descriptor::kernel_data_segment());
         let user_data = gdt.append(Descriptor::user_data_segment());
         let user_code = gdt.append(Descriptor::user_code_segment());
         // The descriptor only captures the TSS base address at build time; no
         // live reference to the (mutable) TSS is kept afterward.
-        // SAFETY: TSS is initialised above and lives for the whole kernel.
-        let tss_ref: &'static TaskStateSegment = unsafe { &*core::ptr::addr_of!(TSS) };
+        // SAFETY: the TSS is initialised above and lives for the whole kernel.
+        let tss_ref: &'static TaskStateSegment = unsafe { &*core::ptr::addr_of!(TSS[cpu]) };
         let tss = gdt.append(Descriptor::tss_segment(tss_ref));
         (
             gdt,

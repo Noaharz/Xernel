@@ -15,10 +15,13 @@ use super::mmu;
 
 const GICD: u64 = 0x0800_0000;
 const GICR: u64 = 0x080A_0000;
-const GICR_SGI: u64 = GICR + 0x1_0000;
+/// One redistributor frame pair per CPU (RD_base + SGI_base).
+const GICR_STRIDE: u64 = 0x2_0000;
 
 /// INTID of the EL1 virtual timer (a private peripheral interrupt).
 pub const TIMER_INTID: u32 = 27;
+/// Software-generated interrupt that wakes an idle CPU (SMP, 0.48).
+pub const WAKE_SGI: u32 = 0;
 /// Length of one scheduler tick.
 pub const TICK_NS: u64 = 10_000_000;
 
@@ -55,7 +58,6 @@ fn interval() -> u64 {
 }
 
 fn arm_timer(deadline: u64) {
-    NEXT.store(deadline, Ordering::Relaxed);
     // SAFETY: programming the EL1 virtual timer: absolute deadline + enable,
     // unmasked.
     unsafe {
@@ -72,17 +74,56 @@ pub fn init() {
 
     // Distributor: affinity routing on, group 1 enabled.
     w32(GICD, (1 << 4) | (1 << 1) | 1);
+    init_cpu();
+    let first = counter() + interval();
+    NEXT.store(first, Ordering::Relaxed);
+    arm_timer(first);
+}
+
+/// GIC and timer of a secondary CPU (SMP, 0.48): its own redistributor,
+/// the same tick rate.
+pub fn init_secondary() {
+    init_cpu();
+    arm_timer(counter() + interval());
+}
+
+/// This CPU's redistributor: the frame whose `GICR_TYPER` affinity is this
+/// CPU's `MPIDR` affinity.
+fn redistributor() -> u64 {
+    let mpidr: u64;
+    // SAFETY: reading an identification register.
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
+    let aff = (mpidr & 0xff_ffff) | ((mpidr >> 8) & 0xff00_0000);
+    let mut rd = GICR;
+    for _ in 0..crate::smp::MAX_CPUS * 4 {
+        let typer = u64::from(r32(rd + 8)) | (u64::from(r32(rd + 12)) << 32);
+        if typer >> 32 == aff {
+            return rd;
+        }
+        if typer & (1 << 4) != 0 {
+            break; // last frame
+        }
+        rd += GICR_STRIDE;
+    }
+    GICR
+}
+
+fn init_cpu() {
+    let rd = redistributor();
+    let sgi = rd + 0x1_0000;
     // Wake this CPU's redistributor.
-    w32(GICR + 0x14, r32(GICR + 0x14) & !(1 << 1));
-    while r32(GICR + 0x14) & (1 << 2) != 0 {
+    w32(rd + 0x14, r32(rd + 0x14) & !(1 << 1));
+    while r32(rd + 0x14) & (1 << 2) != 0 {
         core::hint::spin_loop();
     }
-    // SGIs/PPIs: group 1, priority 0x80, enable the timer PPI.
-    w32(GICR_SGI + 0x80, 0xffff_ffff);
-    let prio_reg = GICR_SGI + 0x400 + u64::from(TIMER_INTID & !3);
-    let shift = (TIMER_INTID & 3) * 8;
-    w32(prio_reg, (r32(prio_reg) & !(0xff << shift)) | (0x80 << shift));
-    w32(GICR_SGI + 0x100, 1 << TIMER_INTID);
+    // SGIs/PPIs: group 1, priority 0x80, enable the timer PPI and the wake SGI.
+    w32(sgi + 0x80, 0xffff_ffff);
+    for id in [TIMER_INTID, WAKE_SGI] {
+        let prio_reg = sgi + 0x400 + u64::from(id & !3);
+        let shift = (id & 3) * 8;
+        w32(prio_reg, (r32(prio_reg) & !(0xff << shift)) | (0x80 << shift));
+    }
+    w32(sgi + 0x100, (1 << TIMER_INTID) | (1 << WAKE_SGI));
 
     // CPU interface: system-register access, accept every priority, group 1.
     // SAFETY: ICC_SRE_EL1, ICC_PMR_EL1, ICC_BPR1_EL1, ICC_IGRPEN1_EL1.
@@ -94,7 +135,17 @@ pub fn init() {
             "msr S3_0_C12_C12_7, {one}", "isb",
             t = out(reg) _, pmr = in(reg) 0xffu64, one = in(reg) 1u64, options(nostack));
     }
-    arm_timer(counter() + interval());
+}
+
+/// Send the wake SGI to the CPU with affinity `mpidr`.
+pub fn send_wake_sgi(mpidr: u64) {
+    let aff0 = mpidr & 0xf;
+    let aff1 = (mpidr >> 8) & 0xff;
+    let aff2 = (mpidr >> 16) & 0xff;
+    let aff3 = (mpidr >> 32) & 0xff;
+    let v = (1 << aff0) | (aff1 << 16) | (u64::from(WAKE_SGI) << 24) | (aff2 << 32) | (aff3 << 48);
+    // SAFETY: ICC_SGI1R_EL1: generate a group-1 SGI for the target.
+    unsafe { core::arch::asm!("dsb ishst", "msr S3_0_C12_C11_5, {}", "isb", in(reg) v, options(nostack)) };
 }
 
 pub fn ticks() -> u64 {
@@ -137,6 +188,12 @@ pub fn eoi(intid: u32) {
 pub fn on_timer() {
     let step = interval();
     let now = counter();
+    if super::cpu_id() != 0 {
+        // Only the bootstrap CPU counts ticks; the others just keep their
+        // preemption timer running.
+        arm_timer(now + step);
+        return;
+    }
     let mut next = NEXT.load(Ordering::Relaxed);
     let mut n = 0;
     while next <= now {
@@ -144,5 +201,6 @@ pub fn on_timer() {
         n += 1;
     }
     TICKS.fetch_add(n.max(1), Ordering::Relaxed);
+    NEXT.store(next, Ordering::Relaxed);
     arm_timer(next);
 }

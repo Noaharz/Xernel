@@ -117,7 +117,8 @@ extern "C" {
 
 /// Kernel stack top of the process about to enter user mode for the first
 /// time (set by the scheduler on every switch, read by [`enter_user`]).
-static KSTACK_TOP: AtomicU64 = AtomicU64::new(0);
+/// One per CPU (since 0.48).
+static KSTACK_TOP: [AtomicU64; crate::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
 pub fn init() {
     // SAFETY: installing our vector table (2 KiB aligned by the section) and
@@ -134,7 +135,7 @@ pub fn init() {
 }
 
 pub fn set_kernel_stack(top: u64) {
-    KSTACK_TOP.store(top & !0xf, Ordering::Relaxed);
+    KSTACK_TOP[super::cpu_id()].store(top & !0xf, Ordering::Relaxed);
 }
 
 fn esr() -> u64 {
@@ -174,10 +175,11 @@ fn irq(from_user: bool) {
         if from_user {
             // Preempt: the full user context is in this frame, on this
             // process's own kernel stack — exactly like a blocking syscall.
-            crate::process::yield_now();
+            crate::process::preempt();
         }
         return;
     }
+    // The wake SGI only ends a `wfi`; the idle loop then looks for work.
     gic::eoi(id);
 }
 
@@ -187,9 +189,11 @@ extern "C" fn trap(frame: &mut TrapFrame, vector: u64) {
         8 => {
             let esr = esr();
             let ec = esr >> 26;
+            crate::smp::bkl_lock();
             if ec == 0x15 {
                 let x = &frame.x;
                 frame.x[0] = crate::syscall::dispatch(x[8], [x[0], x[1], x[2], x[3], x[4], x[5]]);
+                crate::process::leave_kernel();
                 return;
             }
             let addr = far();
@@ -227,7 +231,7 @@ extern "C" fn trap(frame: &mut TrapFrame, vector: u64) {
 /// # Safety
 /// `entry` and `user_sp` must be valid user mappings in the active space.
 pub unsafe fn enter_user_arg(entry: u64, user_sp: u64, arg: u64) -> ! {
-    let ktop = KSTACK_TOP.load(Ordering::Relaxed);
+    let ktop = KSTACK_TOP[super::cpu_id()].load(Ordering::Relaxed);
     // SAFETY: per the contract; SPSR = EL0t with all interrupts unmasked.
     unsafe {
         core::arch::asm!(

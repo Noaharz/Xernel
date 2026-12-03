@@ -29,7 +29,7 @@ käme später in den User-Space).
 
 1. **Code nur in `Xernel/Xernel/`, Doku nur in `Xernel/docs/`.** Strikt getrennt.
 2. **0 Warnungen.** `cargo` muss warnungsfrei bauen. (Ausnahme: eine *vorbestehende*
-   `unused_unsafe`-Warnung in `kernel/src/arch/x86_64/syscall.rs:118` wurde bewusst
+   `unused_unsafe`-Warnung in `kernel/src/arch/x86_64/syscall.rs:127` wurde bewusst
    stehen gelassen — fass sie nicht an, erzeuge aber keine neuen.)
 3. **Jeder Schritt wird dokumentiert** als `.txt`-Protokoll unter
    `docs/history/` (Format → Rezept E). Reproduzierbares Erzähl-Protokoll, deutsch.
@@ -64,7 +64,9 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
     arch/aarch64/  AArch64-HAL (seit 0.39): mmu, trap (Vektoren, svc,
                    Kontextwechsel), gic (GICv3 + Timer), uart (PL011)
     arch/riscv64   nur Stub (unimplemented)
-    smp.rs         Zweitkerne starten (seit 0.47, Stufe 1: sie parken)
+    smp.rs         Mehrere Kerne (seit 0.48): Kernel-Sperre (BKL), Weck-IPI,
+                   Zweitkerne starten; die Leerlauf-Schleife `cpu_loop`
+                   steht in process.rs
   libs/
     xabi/          die ABI-KONSTANTEN, von Kernel UND Userland geteilt
                    (z. B. CapType lebt in xabi/src/cap.rs)
@@ -437,11 +439,21 @@ nicht pushen, melden.
   den Kontext wechselt, muss das auch tun.
 - **Code-Seiten auf Arm:** wer Code in User-Seiten schreibt, muss danach den
   I-Cache synchronisieren (`vspace_map` mit `executable` tut das).
-- **SMP ist erst Stufe 1 (seit 0.47).** Die Zweitkerne laufen auf Limines
-  Seitentabellen und Stack, melden sich und parken mit gesperrten
-  Interrupts. Sie dürfen nie Kernel-Zustand (SCHED, Heap, Endpoints)
-  anfassen, solange es kein Locking und keine Daten pro CPU gibt — der ganze
-  Kernel nimmt noch an, dass genau eine CPU ihn ausführt.
+- **Mehrere Kerne (seit 0.48) — die große Kernel-Sperre.** Kernel-Code
+  läuft nur unter `smp::bkl_lock()`. Wer einen NEUEN Weg aus dem User-Mode
+  in den Kernel baut (Trap, Interrupt, der Kernel-Zustand anfasst), nimmt
+  die Sperre am Eingang und gibt sie vor der Rückkehr über
+  `process::leave_kernel()` zurück; wer im Kernel auf etwas warten will,
+  nie mit gehaltener Sperre schlafen — `block_on` bzw.
+  `smp::idle_unlocked()`. Daten pro CPU indexiert `arch::cpu_id()`;
+  `s.cur()` ist der Prozess *dieser* CPU (es gibt kein `s.current` mehr).
+  Ein Prozess, der irgendwo läuft (`s.running(i)`), wird nirgends sonst
+  gewählt, sein Stack und Adressraum nie abgebaut. Wer etwas lauffähig
+  macht, ohne `wake` zu benutzen, ruft `smp::kick()` (sonst wartet ein
+  schlafender Kern bis zum nächsten Tick). Tests, die auf Reihenfolge
+  zwischen Prozessen bauen ("das Kind ist sicher schon fertig"), sind mit
+  mehreren Kernen falsch — auf das Ergebnis warten, nicht auf die Zeit.
+  `XERNEL_CPUS=<n>` startet QEMU mit n Kernen (Standard 2).
 - **Arbeitsverzeichnis driftet** nach `git`-Befehlen zur Repo-Wurzel → Cargo
   findet `Cargo.toml` nicht. Immer mit `cd <repo>/Xernel &&` absichern.
 - **Versionsnummern divergieren:** GitHub-Release-Versionen ≠ interne Phasen-

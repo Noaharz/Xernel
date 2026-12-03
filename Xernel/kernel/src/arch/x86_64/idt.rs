@@ -46,6 +46,7 @@ pub fn init() {
         }
         idt[super::apic::SPURIOUS_VECTOR].set_handler_fn(super::apic::spurious_handler);
         idt[super::keyboard::KEYBOARD_VECTOR].set_handler_fn(super::keyboard::irq_handler);
+        idt[super::apic::WAKE_VECTOR].set_handler_fn(super::apic::wake_handler);
 
         // SAFETY: these IST indices are configured with valid stacks in the TSS
         // before the IDT is loaded.
@@ -98,6 +99,8 @@ fn record(frame: &InterruptStackFrame, vector: u64, addr: u64, code: u64) -> cra
 
 fn fatal(frame: &InterruptStackFrame, msg: &str, vector: u64, code: Option<u64>) -> ! {
     if from_user(frame) {
+        // A fault from user mode enters the kernel: take the kernel lock.
+        crate::smp::bkl_lock();
         crate::println!(
             "[xernel] user fault: {} (error code {:#x}) at rip={:#x} rsp={:#x}",
             msg,
@@ -159,6 +162,7 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) ->
 extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
     let addr = Cr2::read().map(|a| a.as_u64()).unwrap_or(u64::MAX);
     if from_user(&frame) {
+        crate::smp::bkl_lock();
         // A ring-3 page fault is a normal, expected event in a system with
         // address-space isolation: the process touched something that is not
         // its own. Print the faulting address (that is the useful half of the

@@ -83,6 +83,8 @@ pub fn init() {
     idt::init();
     cpu::enable_sse();
     paging::init(hhdm_offset());
+    let (root, _) = x86_64::registers::control::Cr3::read();
+    BOOT_CR3.store(root.start_address().as_u64(), core::sync::atomic::Ordering::Release);
     // apic::init();  // phase 1
 
     // Prove the IDT works: a software breakpoint must be caught and resumed.
@@ -198,30 +200,66 @@ pub fn boot_unix_time() -> Option<i64> {
     DATE_AT_BOOT.response().map(|r| r.timestamp).filter(|&t| t > 0)
 }
 
-/// Hand every secondary CPU Limine parked an entry point (SMP stage 1,
-/// 0.47); the number started.
+/// The kernel's boot page table: what the secondary CPUs switch to (Limine's
+/// own does not map what the kernel mapped later, the LAPIC), and the space
+/// an idle CPU sits in (it belongs to no process, so it is never torn down).
+static BOOT_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Handle of the kernel's own address space (no user half of any process).
+pub fn vspace_kernel() -> u64 {
+    BOOT_CR3.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Start every secondary CPU Limine parked (up to `smp::MAX_CPUS` in all);
+/// the number started. Each gets the next Xernel CPU index.
 pub fn start_secondary_cpus() -> u64 {
     let Some(r) = MP.response() else {
         return 0;
     };
     let mut n = 0;
     for cpu in r.cpus() {
-        if cpu.lapic_id != r.bsp_lapic_id {
-            cpu.bootstrap(secondary_entry, 0);
-            n += 1;
+        if cpu.lapic_id == r.bsp_lapic_id {
+            continue;
         }
+        if n + 1 >= crate::smp::MAX_CPUS {
+            break;
+        }
+        n += 1;
+        apic::set_cpu_apic_id(n, cpu.lapic_id);
+        cpu.bootstrap(secondary_entry, 0);
     }
-    n
+    n as u64
 }
 
-/// Where a secondary CPU starts (on Limine's page tables and stack, which
-/// map the kernel): report in, then park with interrupts off for good.
+/// Where a secondary CPU starts (on Limine's page tables and stack): switch
+/// to the kernel's table, set up this CPU (GDT/TSS, IDT, SSE, syscall MSRs,
+/// LAPIC timer) under the kernel lock, report in, and run processes.
 unsafe extern "C" fn secondary_entry(_info: &limine::mp::MpInfo) -> ! {
+    use x86_64::registers::control::{Cr3, Cr3Flags};
+    use x86_64::structures::paging::PhysFrame;
+    let root = BOOT_CR3.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the kernel's boot table maps the kernel, the HHDM and the LAPIC
+    // — everything this CPU touches from here on.
+    unsafe { Cr3::write(PhysFrame::containing_address(x86_64::PhysAddr::new(root)), Cr3Flags::empty()) };
+    crate::smp::bkl_lock();
+    let me = cpu_id();
+    gdt::init_secondary(me);
+    idt::init();
+    cpu::enable_sse();
+    syscall::init_msrs();
+    apic::init_secondary();
     crate::smp::arrived();
-    loop {
-        // SAFETY: masking interrupts and halting touches no memory.
-        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
-    }
+    crate::smp::secondary_main()
+}
+
+/// Index of the executing CPU (0 = the bootstrap CPU).
+pub fn cpu_id() -> usize {
+    apic::cpu_id()
+}
+
+/// Interrupt Xernel CPU `index` out of its idle halt.
+pub fn send_wake_ipi(index: usize) {
+    apic::send_wake_ipi(index);
 }
 
 pub fn cpu_count() -> u64 {

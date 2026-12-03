@@ -52,6 +52,9 @@ extern "C" fn kmain() -> ! {
         // We were entered twice. Halt this CPU; the BSP is already running.
         arch::halt_forever();
     }
+    // Kernel code runs under the big kernel lock (see `smp`); the boot CPU
+    // holds it until it first enters user mode.
+    smp::bkl_lock();
 
     arch::init();
     mm::init_early_heap();

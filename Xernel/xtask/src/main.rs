@@ -516,12 +516,13 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
     // process (since 0.41). It comes after disk0, so it is the second
     // virtio-blk function on the bus.
     let data_drive = format!("file={},if=none,id=disk1,format=raw", data.display());
+    // CPUs: 2 by default (since 0.48 all of them run processes);
+    // `XERNEL_CPUS=<n>` for more (Xernel drives up to 8).
+    let cpus = std::env::var("XERNEL_CPUS").unwrap_or_else(|_| "2".into());
     match arch {
         Arch::X86_64 => {
             let disk = ensure_disk(workspace)?;
-            // Two CPUs: Xernel schedules on one, but must report both
-            // (SYSINFO CPU_COUNT is checked by init's self-test).
-            cmd.args(["-M", "q35", "-m", "512M", "-smp", "2", "-cdrom"])
+            cmd.args(["-M", "q35", "-m", "512M", "-smp", &cpus, "-cdrom"])
                 .arg(iso)
                 .args(["-serial", "stdio", "-no-reboot"])
                 // A virtio-blk disk for the user-space block driver to discover.
@@ -562,7 +563,7 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
             // maps as device memory. Disk and NIC as on x86 (virtio-pci).
             let firmware = find_aarch64_firmware()?;
             let disk = ensure_disk(workspace)?;
-            cmd.args(["-M", "virt,gic-version=3,highmem=off", "-cpu", "cortex-a72", "-m", "512M", "-smp", "2"])
+            cmd.args(["-M", "virt,gic-version=3,highmem=off", "-cpu", "cortex-a72", "-m", "512M", "-smp", &cpus])
                 .arg("-bios")
                 .arg(&firmware)
                 .args(["-device", "virtio-scsi-pci,id=scsi0"])

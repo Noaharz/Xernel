@@ -108,6 +108,16 @@ pub fn start_secondary_cpus() -> u64 {
     0
 }
 
+pub fn cpu_id() -> usize {
+    0
+}
+
+pub fn send_wake_ipi(_index: usize) {}
+
+pub fn vspace_kernel() -> u64 {
+    0
+}
+
 pub fn boot_unix_time() -> Option<i64> {
     None
 }

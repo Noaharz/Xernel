@@ -107,7 +107,7 @@ pub mod info {
     pub const RAM_TOTAL: u64 = 0;
     pub const RAM_USED: u64 = 1;
     pub const PAGE_SIZE: u64 = 2;
-    /// CPUs present (Xernel schedules on one of them today).
+    /// CPUs present.
     pub const CPU_COUNT: u64 = 3;
     /// Length of one `GET_TICKS` tick in ns.
     pub const TICK_NS: u64 = 4;
@@ -124,9 +124,12 @@ pub mod info {
     pub const KERNEL_HEAP_USED: u64 = 10;
     /// Bytes the kernel heap spans (grows on demand since 0.43).
     pub const KERNEL_HEAP_SIZE: u64 = 11;
-    /// CPUs that reached Xernel's code (since 0.47; the secondaries are
-    /// parked, nothing is scheduled on them yet).
+    /// CPUs that reached Xernel's code (since 0.47) — and run processes
+    /// (since 0.48).
     pub const CPUS_ONLINE: u64 = 12;
+    /// Index of the CPU the caller runs on right now (since 0.48; 0 is the
+    /// bootstrap CPU). Only a snapshot: the thread may move at any moment.
+    pub const CURRENT_CPU: u64 = 13;
 }
 
 /// Keys for `SYSINFO_STR(which, buf, len)`.

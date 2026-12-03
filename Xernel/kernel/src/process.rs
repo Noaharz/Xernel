@@ -211,11 +211,24 @@ pub fn current_take_va(w: VaWindow, len: u64) -> Option<u64> {
 }
 
 impl Scheduler {
+    /// Index of the thread this CPU runs (since 0.48 there is one per CPU).
+    fn cur(&self) -> usize {
+        self.cpus[arch::cpu_id()].expect("no process on this CPU")
+    }
+
+    /// Is process `i` the current one of some CPU (running, or idling in
+    /// the kernel on its stack)? Such a process is never picked by another
+    /// CPU, and its kernel stack and address space are never freed.
+    fn running(&self, i: usize) -> bool {
+        self.cpus.contains(&Some(i))
+    }
+
     /// Index of the current thread's group leader — where the shared process
     /// state (caps, heap, environment, log, fault channel) lives.
     fn lead(&self) -> usize {
-        let tgid = self.procs[self.current].tgid;
-        self.procs.iter().position(|p| p.pid == tgid).unwrap_or(self.current)
+        let cur = self.cur();
+        let tgid = self.procs[cur].tgid;
+        self.procs.iter().position(|p| p.pid == tgid).unwrap_or(cur)
     }
 }
 
@@ -225,7 +238,10 @@ struct Scheduler {
     /// these structs, and `spawn` grows this vector at runtime — a reallocation
     /// must not relocate existing processes.
     procs: Vec<Box<Process>>,
-    current: usize,
+    /// Per CPU: index of the process it runs (`None`: idle).
+    cpus: [Option<usize>; crate::smp::MAX_CPUS],
+    /// Per CPU: index it ran last — where its round-robin search continues.
+    last: [usize; crate::smp::MAX_CPUS],
     /// Monotonic PID counter. The kernel boots pid 0; every `spawn` hands out the
     /// next id. Never reused (exited processes stay in `procs`, marked `Done`).
     next_pid: u64,
@@ -244,9 +260,11 @@ extern "C" fn trampoline() -> ! {
     let (entry, stack_top, arg) = {
         let guard = SCHED.lock();
         let s = guard.as_ref().expect("no scheduler");
-        let p = &s.procs[s.current];
+        let p = &s.procs[s.cur()];
         (p.entry, p.user_stack_top, p.user_arg)
     };
+    // Leaving the kernel for user mode: give the big kernel lock back.
+    crate::smp::bkl_unlock();
     // SAFETY: CR3 is this process's space; entry/stack are user-mapped; syscall
     // MSRs initialised. `arg` arrives in rdi (0 for a process's main thread).
     unsafe { arch::enter_user_arg(entry, stack_top, arg) }
@@ -515,7 +533,9 @@ pub fn current_cap_install(slot: usize, cap: CapEntry) -> bool {
 /// hold the scheduler lock; the actual context switch happens after releasing
 /// it.
 fn activate(s: &mut Scheduler, i: usize) -> u64 {
-    s.current = i;
+    let me = arch::cpu_id();
+    s.cpus[me] = Some(i);
+    s.last[me] = i;
     let p = &s.procs[i];
     arch::set_kernel_stack(p.kstack_top);
     arch::set_tls(p.tls);
@@ -530,7 +550,16 @@ fn activate(s: &mut Scheduler, i: usize) -> u64 {
 /// if nobody is runnable. Blocked and Done processes are skipped — this is what
 /// makes blocking real: a parked waiter is simply not a candidate.
 fn pick_next(s: &mut Scheduler) -> Option<usize> {
-    // A timed waiter whose deadline has passed is runnable again.
+    promote_deadlines(s);
+    let n = s.procs.len();
+    let start = s.last[arch::cpu_id()];
+    (1..=n)
+        .map(|off| (start + off) % n)
+        .find(|&i| s.procs[i].state == State::Ready && !s.running(i))
+}
+
+/// A timed waiter whose deadline has passed is runnable again.
+fn promote_deadlines(s: &mut Scheduler) {
     if s.procs.iter().any(|p| p.deadline.is_some()) {
         let now = arch::clock_ns();
         for p in s.procs.iter_mut() {
@@ -539,10 +568,79 @@ fn pick_next(s: &mut Scheduler) -> Option<usize> {
             }
         }
     }
-    let n = s.procs.len();
-    (1..=n)
-        .map(|off| (s.current + off) % n)
-        .find(|&i| s.procs[i].state == State::Ready)
+}
+
+/// Per CPU: the saved context of its idle loop ([`cpu_loop`]) — where a CPU
+/// goes when its process blocks or ends and nothing else is runnable.
+static IDLE_KSP: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+
+/// The scheduling loop of one CPU, on that CPU's boot stack (SMP, 0.48):
+/// run whatever is ready; with nothing ready, halt in the kernel's own
+/// address space with the kernel lock released. Idling here — not on the
+/// stack of the process that just blocked or died — leaves that process
+/// free to resume on any CPU, and its stack and address space free to be
+/// torn down. Called with the big kernel lock held; never returns.
+pub fn cpu_loop() -> ! {
+    let me = arch::cpu_id();
+    loop {
+        let (next, over) = {
+            let mut guard = SCHED.lock();
+            match guard.as_mut() {
+                Some(s) => match pick_next(s) {
+                    Some(i) => (Some(activate(s, i)), false),
+                    None => {
+                        let busy = s.cpus.iter().any(Option::is_some)
+                            || s.procs.iter().any(|p| p.state == State::Ready);
+                        let timed = s.procs.iter().any(|p| p.deadline.is_some() && matches!(p.state, State::Blocked(_)));
+                        (None, !busy && !timed)
+                    }
+                },
+                None => (None, false),
+            }
+        };
+        if over {
+            finished();
+        }
+        match next {
+            Some(ksp) => {
+                let save = IDLE_KSP[me].as_ptr();
+                // SAFETY: a process kernel stack prepared by `init_thread_stack`
+                // or saved by `switch_context`; our own context is saved for
+                // the next time this CPU has nothing to do.
+                unsafe { arch::switch_context(save, ksp) };
+            }
+            None => crate::smp::idle_unlocked(),
+        }
+    }
+}
+
+/// Leave the current thread's CPU (it blocks or ended): run the next ready
+/// process, or this CPU's idle loop. `save` receives the current context
+/// (`None`: the thread is gone, its context is discarded). Returns when a
+/// CPU picks the saved thread again.
+fn switch_away(save: Option<*mut u64>) {
+    let me = arch::cpu_id();
+    let next_ksp = {
+        let mut guard = SCHED.lock();
+        let s = guard.as_mut().expect("no scheduler");
+        match pick_next(s) {
+            Some(i) => activate(s, i),
+            None => {
+                s.cpus[me] = None;
+                // SAFETY: the kernel's own space: every process space may now
+                // be torn down while this CPU idles.
+                unsafe { arch::vspace_switch(arch::vspace_kernel()) };
+                IDLE_KSP[me].load(core::sync::atomic::Ordering::Relaxed)
+            }
+        }
+    };
+    let mut discard = 0u64;
+    let save = save.unwrap_or(&mut discard);
+    // SAFETY: `next_ksp` is a saved or prepared context (a process or this
+    // CPU's idle loop); the big kernel lock is held across the switch, so
+    // nobody resumes the saved thread before its context is complete.
+    unsafe { arch::switch_context(save, next_ksp) };
 }
 
 /// Create the processes and start running them. Never returns.
@@ -569,20 +667,14 @@ pub fn run() -> ! {
         procs.push(Box::new(p));
     }
 
-    let first_ksp = {
-        let mut guard = SCHED.lock();
-        *guard = Some(Scheduler {
-            procs,
-            current: 0,
-            next_pid: NUM_PROCESSES,
-        });
-        activate(guard.as_mut().unwrap(), 0)
-    };
-    let mut discard = 0u64;
-    // SAFETY: `first_ksp` was prepared by `init_thread_stack` to start at
-    // `trampoline`; the boot context is abandoned.
-    unsafe { arch::switch_context(&mut discard, first_ksp) };
-    unreachable!("returned to abandoned boot context");
+    *SCHED.lock() = Some(Scheduler {
+        procs,
+        cpus: [None; crate::smp::MAX_CPUS],
+        last: [NUM_PROCESSES as usize - 1; crate::smp::MAX_CPUS],
+        next_pid: NUM_PROCESSES,
+    });
+    // The boot stack becomes this CPU's idle loop; it picks the root first.
+    cpu_loop()
 }
 
 /// Create a new process at runtime and add it to the scheduler as `Ready`,
@@ -604,10 +696,10 @@ pub fn run() -> ! {
 /// does it: a `Done` process never runs again. Its record (exit code, log,
 /// fault) stays for `WAIT_PID`/`LOG_READ`/`FAULT_INFO`.
 fn reap_stacks(s: &mut Scheduler) {
-    let cur = s.current;
+    let busy: Vec<usize> = s.cpus.iter().flatten().copied().collect();
     let mut refunds = Vec::new();
     for (i, p) in s.procs.iter_mut().enumerate() {
-        if i != cur && p.state == State::Done && !p._kstack.is_empty() {
+        if !busy.contains(&i) && p.state == State::Done && !p._kstack.is_empty() {
             p._kstack = Vec::new();
             if let Some(payer) = p.kstack_payer.take() {
                 refunds.push(payer);
@@ -646,11 +738,13 @@ fn charge_kstack(s: &mut Scheduler) -> Option<u64> {
 /// the frame objects those spaces had mapped: the caller sweeps them.
 fn reap_spaces(s: &mut Scheduler) -> Vec<u64> {
     reap_stacks(s);
-    let active = arch::vspace_current();
+    // A space loaded on any CPU stays: every CPU runs (or idles) on the space
+    // of its current process.
+    let active: Vec<u64> = s.cpus.iter().flatten().map(|&i| s.procs[i].space).collect();
     let mut unmapped = Vec::new();
     for i in 0..s.procs.len() {
         let (tgid, space) = (s.procs[i].tgid, s.procs[i].space);
-        if s.procs[i].pid != tgid || space == 0 || space == active {
+        if s.procs[i].pid != tgid || space == 0 || active.contains(&space) {
             continue;
         }
         if s.procs.iter().any(|p| p.tgid == tgid && p.state != State::Done) {
@@ -710,9 +804,11 @@ fn forget_records(s: &mut Scheduler) {
             crate::frame_ref::repoint(p.pid, up);
         }
     }
-    let current_pid = s.procs[s.current].pid;
+    let pids: Vec<Option<u64>> = s.cpus.iter().map(|c| c.map(|i| s.procs[i].pid)).collect();
     s.procs.retain(|p| !forget.contains(&p.pid));
-    s.current = s.procs.iter().position(|p| p.pid == current_pid).unwrap_or(0);
+    for (slot, pid) in s.cpus.iter_mut().zip(pids) {
+        *slot = pid.and_then(|pid| s.procs.iter().position(|p| p.pid == pid));
+    }
 }
 
 /// Reap whatever has ended (see [`reap_spaces`]) and sweep what that freed.
@@ -964,23 +1060,25 @@ pub fn current_getenvp() -> (u64, u64) {
         .map_or((0, 0), |s| (s.procs[s.lead()].envp_user, s.procs[s.lead()].envp_len))
 }
 
-/// Yield the CPU to the next ready process.
+/// Yield the CPU to the next ready process (one not running elsewhere).
 pub fn yield_now() {
+    retire_if_done();
     let (save_ptr, next_ksp) = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
-        let next = match pick_next(s) {
-            Some(i) if i != s.current => i,
-            _ => return, // nobody else to run
+        let Some(next) = pick_next(s) else {
+            return; // nobody else to run
         };
-        let prev = s.current;
+        let prev = s.cur();
         let save_ptr = core::ptr::addr_of_mut!(s.procs[prev].ksp);
         let next_ksp = activate(s, next);
         (save_ptr, next_ksp)
     };
     // SAFETY: both stack pointers belong to processes whose kernel stacks live
     // in the shared higher half; processes are boxed, so growing the table via
-    // `spawn` never relocates them and `save_ptr` stays valid.
+    // `spawn` never relocates them and `save_ptr` stays valid. The big kernel
+    // lock is held across the switch, so no other CPU can pick `prev` before
+    // its context is saved.
     unsafe { arch::switch_context(save_ptr, next_ksp) };
 }
 
@@ -989,41 +1087,67 @@ pub fn yield_now() {
 /// must re-check its condition after this returns, because being woken only means
 /// the resource *might* now be available (several waiters can race for one
 /// message). The process resumes here once a matching [`wake`] makes it `Ready`
-/// again and the scheduler picks it.
+/// again and some CPU picks it.
 ///
-/// If nobody else is runnable, we cannot switch away; we re-mark ourselves
-/// `Ready` and return so the caller re-checks. That degrades to the old spin in
-/// the degenerate "only process, waiting forever" case (a program deadlock either
-/// way) but never parks the CPU with no one to wake it.
+/// If nobody else is runnable, this CPU goes to its idle loop (0.48); any CPU
+/// may resume the process once it is Ready. A process killed while blocked
+/// is simply never resumed.
 pub fn block_on(reason: BlockReason) {
-    let (save_ptr, next_ksp) = {
+    let save = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
-        let cur = s.current;
-        s.procs[cur].state = State::Blocked(reason);
-        let next = pick_next(s);
-        let Some(next) = next.filter(|&n| n != cur) else {
-            // Nobody else can run (or our own deadline just passed). Return so
-            // the caller re-checks — and if anyone (we or another thread)
-            // waits with a timeout, let time pass with interrupts on, or the
-            // clock would never reach it. (Until 0.38 only our own deadline
-            // counted: an untimed CALL spun while the callee slept in
-            // nanosleep, and that sleep never ended.)
-            s.procs[cur].state = State::Ready;
-            let timed = s.procs.iter().any(|p| p.deadline.is_some());
-            drop(guard);
-            if timed {
-                arch::idle_once();
-            }
+        let cur = s.cur();
+        if s.procs[cur].state != State::Ready {
             return;
-        };
-        let save_ptr = core::ptr::addr_of_mut!(s.procs[cur].ksp);
-        let next_ksp = activate(s, next);
-        (save_ptr, next_ksp)
+        }
+        s.procs[cur].state = State::Blocked(reason);
+        // A deadline that already passed: no need to sleep at all.
+        promote_deadlines(s);
+        if s.procs[cur].state == State::Ready {
+            return;
+        }
+        core::ptr::addr_of_mut!(s.procs[cur].ksp)
     };
-    // SAFETY: see `yield_now` — both kernel stacks live in the shared higher
-    // half; boxed processes never relocate, so `save_ptr` stays valid.
-    unsafe { arch::switch_context(save_ptr, next_ksp) };
+    // Some CPU picks us again once a `wake` (or our deadline) made us Ready.
+    switch_away(Some(save));
+}
+
+/// If the current thread was killed while it ran (another CPU ended its
+/// process), never return to its user code: retire it. Called on every way
+/// back to user mode.
+pub fn retire_if_done() {
+    let done = {
+        let guard = SCHED.lock();
+        guard.as_ref().is_some_and(|s| s.cpus[arch::cpu_id()].is_some_and(|i| s.procs[i].state == State::Done))
+    };
+    if done {
+        retire_current();
+    }
+}
+
+/// On every way back to user mode (end of a system call): a thread killed
+/// meanwhile does not return; if runnable work waits while another CPU
+/// idles, wake that CPU; then give the kernel lock back.
+pub fn leave_kernel() {
+    retire_if_done();
+    let waiting = {
+        let guard = SCHED.lock();
+        guard
+            .as_ref()
+            .is_some_and(|s| (0..s.procs.len()).any(|i| s.procs[i].state == State::Ready && !s.running(i)))
+    };
+    if waiting {
+        crate::smp::kick();
+    }
+    crate::smp::bkl_unlock();
+}
+
+/// A timer tick interrupted user mode (preemption): with the big kernel lock,
+/// give the CPU to the next ready process; back to user mode afterwards.
+pub fn preempt() {
+    crate::smp::bkl_lock();
+    yield_now();
+    leave_kernel();
 }
 
 /// Wake every process blocked on exactly `reason`, marking it `Ready` so the
@@ -1034,10 +1158,15 @@ pub fn block_on(reason: BlockReason) {
 pub fn wake(reason: BlockReason) {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
+        let mut any = false;
         for p in s.procs.iter_mut() {
             if p.state == State::Blocked(reason) {
                 p.state = State::Ready;
+                any = true;
             }
+        }
+        if any {
+            crate::smp::kick();
         }
     }
 }
@@ -1086,7 +1215,8 @@ pub fn fault_exit(what: &str, fault: Fault) -> ! {
 pub fn begin_call() -> (u64, u64) {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().expect("no scheduler");
-    let p = &mut s.procs[s.current];
+    let cur = s.cur();
+    let p = &mut s.procs[cur];
     p.call_seq += 1;
     p.reply = None;
     (p.pid, p.call_seq)
@@ -1097,7 +1227,8 @@ pub fn begin_call() -> (u64, u64) {
 pub fn abandon_call() {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
-        let p = &mut s.procs[s.current];
+        let cur = s.cur();
+        let p = &mut s.procs[cur];
         p.call_seq += 1;
         p.reply = None;
     }
@@ -1172,7 +1303,7 @@ fn on_group_death(tgid: u64) {
 pub fn take_reply() -> Option<crate::endpoint::Message> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
-    let cur = s.current;
+    let cur = s.cur();
     s.procs[cur].reply.take()
 }
 
@@ -1210,7 +1341,7 @@ pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     reap_stacks(s);
-    let me = s.current;
+    let me = s.cur();
     let (tgid, space) = (s.procs[me].tgid, s.procs[me].space);
     let alive = s.procs.iter().filter(|p| p.tgid == tgid && p.state != State::Done).count();
     if alive >= MAX_THREADS {
@@ -1266,7 +1397,7 @@ pub fn thread_join(tid: u64) -> Option<u64> {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut()?;
-            let (my_tgid, my_pid) = (s.procs[s.current].tgid, s.procs[s.current].pid);
+            let (my_tgid, my_pid) = (s.procs[s.cur()].tgid, s.procs[s.cur()].pid);
             let t = s.procs.iter_mut().find(|p| p.pid == tid)?;
             if t.tgid != my_tgid || t.pid == t.tgid || t.pid == my_pid {
                 return None;
@@ -1284,7 +1415,7 @@ pub fn thread_join(tid: u64) -> Option<u64> {
 pub fn set_tls(base: u64) {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
-        let me = s.current;
+        let me = s.cur();
         s.procs[me].tls = base;
     }
     arch::set_tls(base);
@@ -1296,7 +1427,7 @@ pub fn set_tls(base: u64) {
 pub fn set_deadline(deadline: Option<u64>) {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
-        let me = s.current;
+        let me = s.cur();
         s.procs[me].deadline = deadline;
     }
 }
@@ -1306,7 +1437,7 @@ pub fn deadline_passed() -> bool {
     let guard = SCHED.lock();
     guard
         .as_ref()
-        .is_some_and(|s| s.procs[s.current].deadline.is_some_and(|d| arch::clock_ns() >= d))
+        .is_some_and(|s| s.procs[s.cur()].deadline.is_some_and(|d| arch::clock_ns() >= d))
 }
 
 /// Outcome of [`futex_wait`].
@@ -1321,7 +1452,7 @@ pub fn futex_wait(addr: u64, deadline: Option<u64>) -> WaitOutcome {
     let space = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
-        let me = s.current;
+        let me = s.cur();
         s.procs[me].deadline = deadline;
         s.procs[me].futex_woken = false;
         s.procs[me].space
@@ -1330,7 +1461,7 @@ pub fn futex_wait(addr: u64, deadline: Option<u64>) -> WaitOutcome {
         block_on(BlockReason::Futex(space, addr));
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
-        let me = s.current;
+        let me = s.cur();
         if s.procs[me].futex_woken {
             s.procs[me].deadline = None;
             return WaitOutcome::Woken;
@@ -1349,7 +1480,7 @@ pub fn futex_wake(addr: u64, n: u64) -> u64 {
     let Some(s) = guard.as_mut() else {
         return 0;
     };
-    let space = s.procs[s.current].space;
+    let space = s.procs[s.cur()].space;
     let mut woken = 0;
     for p in s.procs.iter_mut() {
         if woken >= n {
@@ -1413,7 +1544,7 @@ pub fn thread_exit(code: u64) -> bool {
         let Some(s) = guard.as_ref() else {
             return false;
         };
-        let p = &s.procs[s.current];
+        let p = &s.procs[s.cur()];
         if p.pid == p.tgid {
             return false;
         }
@@ -1422,10 +1553,10 @@ pub fn thread_exit(code: u64) -> bool {
 }
 
 fn exit_common(code: u64, fault: Option<&str>, only_thread: bool) -> ! {
-    let root_code = {
+    {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("no scheduler");
-        let me = s.current;
+        let me = s.cur();
         let (pid, tgid) = (s.procs[me].pid, s.procs[me].tgid);
         s.procs[me].exit_code = code;
         s.procs[me].state = State::Done;
@@ -1451,42 +1582,35 @@ fn exit_common(code: u64, fault: Option<&str>, only_thread: bool) -> ! {
                 p.state = State::Ready;
             }
         }
-        s.procs.iter().find(|p| p.pid == 0).map(|p| p.exit_code)
-    };
+    }
     if !only_thread {
         let tgid = getpid();
         on_group_death(tgid);
     }
-    // Pick a successor. If nobody is runnable but a timed waiter exists, let
-    // time pass with interrupts on — its deadline will make it runnable.
-    let next_ksp = loop {
-        let mut guard = SCHED.lock();
-        let s = guard.as_mut().expect("no scheduler");
-        if let Some(i) = pick_next(s) {
-            break Some(activate(s, i));
-        }
-        let timed = s.procs.iter().any(|p| p.deadline.is_some() && matches!(p.state, State::Blocked(_)));
-        drop(guard);
-        if !timed {
-            break None;
-        }
-        arch::idle_once();
-    };
-    if let Some(ksp) = next_ksp {
-        let mut discard = 0u64;
-        // SAFETY: switching to a valid process kernel stack; the dying process
-        // is abandoned (its context is not saved).
-        unsafe { arch::switch_context(&mut discard, ksp) };
-        unreachable!("returned to an exited process");
-    }
-    // Nobody can run any more. Either everyone has ended — or the rest are
-    // blocked with nothing left to wake them: a deadlock. (Until 0.38 both
-    // read "all processes exited", and a deadlocked boot test passed with
-    // the root's unset exit code 0.)
-    let stuck: Vec<(u64, u64)> = {
+    retire_current()
+}
+
+/// Leave the current thread for good (it has ended): this CPU runs the next
+/// ready process or its idle loop. Never returns.
+fn retire_current() -> ! {
+    crate::smp::kick();
+    switch_away(None);
+    unreachable!("an exited thread was resumed");
+}
+
+/// Nothing can ever run again: no CPU runs a process, nothing is runnable,
+/// nobody waits with a deadline. Either everyone has ended — or the rest are
+/// blocked with nothing left to wake them: a deadlock. (Until 0.38 both read
+/// "all processes exited", and a deadlocked boot test passed with the root's
+/// unset exit code 0.)
+fn finished() -> ! {
+    let (stuck, root_code): (Vec<(u64, u64)>, Option<u64>) = {
         let guard = SCHED.lock();
-        guard.as_ref().map_or(Vec::new(), |s| {
-            s.procs.iter().filter(|p| p.state != State::Done).map(|p| (p.pid, p.tgid)).collect()
+        guard.as_ref().map_or((Vec::new(), None), |s| {
+            (
+                s.procs.iter().filter(|p| p.state != State::Done).map(|p| (p.pid, p.tgid)).collect(),
+                s.procs.iter().find(|p| p.pid == 0).map(|p| p.exit_code),
+            )
         })
     };
     if stuck.is_empty() {
@@ -1524,12 +1648,12 @@ pub fn live_count() -> u64 {
 /// PID of the currently running process.
 /// For a thread this is its process's pid (POSIX: all threads share getpid).
 pub fn getpid() -> u64 {
-    SCHED.lock().as_ref().map_or(0, |s| s.procs[s.current].tgid)
+    SCHED.lock().as_ref().map_or(0, |s| s.procs[s.cur()].tgid)
 }
 
 /// The calling thread's own id (== getpid for the main thread).
 pub fn gettid() -> u64 {
-    SCHED.lock().as_ref().map_or(0, |s| s.procs[s.current].pid)
+    SCHED.lock().as_ref().map_or(0, |s| s.procs[s.cur()].pid)
 }
 
 /// Maximum bytes kept in a process's log ring buffer (64 KiB).
@@ -1638,7 +1762,7 @@ pub fn wait_pid(target_pid: u64) -> u64 {
                 None => return u64::MAX,
             };
             // Don't wait for yourself.
-            if s.procs[s.current].tgid == target_pid {
+            if s.procs[s.cur()].tgid == target_pid {
                 return u64::MAX;
             }
             match s.procs.iter().find(|p| p.pid == target_pid) {

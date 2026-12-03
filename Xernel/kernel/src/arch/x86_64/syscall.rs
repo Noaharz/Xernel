@@ -30,10 +30,15 @@ struct PerCpu {
     user_rsp: u64,
 }
 
-static mut PERCPU: PerCpu = PerCpu {
-    kernel_rsp: 0,
-    user_rsp: 0,
-};
+/// One per CPU (since 0.48); `KERNEL_GS_BASE` of each CPU points at its own.
+static mut PERCPU: [PerCpu; crate::smp::MAX_CPUS] =
+    [const { PerCpu { kernel_rsp: 0, user_rsp: 0 } }; crate::smp::MAX_CPUS];
+
+/// This CPU's scratch area.
+fn percpu() -> u64 {
+    // SAFETY: only the address is taken.
+    unsafe { core::ptr::addr_of!(PERCPU[super::cpu_id()]) as u64 }
+}
 
 const SYSCALL_STACK_SIZE: usize = 4096 * 5;
 static mut SYSCALL_STACK: [u8; SYSCALL_STACK_SIZE] = [0; SYSCALL_STACK_SIZE];
@@ -54,7 +59,19 @@ pub struct SyscallFrame {
     pub r11: u64, // user RFLAGS (consumed by sysretq)
 }
 
+/// The syscall MSRs of this CPU; the bootstrap CPU also points its scratch
+/// at the boot syscall stack (secondaries enter user mode only after the
+/// scheduler set a process's kernel stack).
 pub fn init() {
+    init_msrs();
+    // SAFETY: single-CPU bring-up; nothing reads PERCPU[0] yet.
+    unsafe {
+        let top = core::ptr::addr_of!(SYSCALL_STACK).cast::<u8>() as u64 + SYSCALL_STACK_SIZE as u64;
+        PERCPU[0].kernel_rsp = top & !0xf;
+    }
+}
+
+pub fn init_msrs() {
     // Enable the SYSCALL/SYSRET instructions.
     // SAFETY: setting SCE on a long-mode CPU is the documented way to turn on
     // syscall; we set the related MSRs immediately below.
@@ -79,24 +96,16 @@ pub fn init() {
     LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
     SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG);
 
-    // Point the per-CPU scratch at our syscall kernel stack (16-byte aligned so
-    // the `call` inside the stub stays ABI-aligned).
-    // SAFETY: single-CPU bring-up; PERCPU/SYSCALL_STACK are touched only here
-    // and from the entry stub, which cannot run until these MSRs are set.
-    unsafe {
-        let top = core::ptr::addr_of!(SYSCALL_STACK).cast::<u8>() as u64 + SYSCALL_STACK_SIZE as u64;
-        PERCPU.kernel_rsp = top & !0xf;
-        KernelGsBase::write(VirtAddr::new(core::ptr::addr_of!(PERCPU) as u64));
-    }
+    KernelGsBase::write(VirtAddr::new(percpu()));
 }
 
 /// Set the kernel stack the syscall entry switches to (per-process). `top` is
 /// the top-of-stack address; it is 16-byte aligned for ABI correctness.
 pub fn set_kernel_stack(top: u64) {
-    // SAFETY: single-CPU; PERCPU is only mutated here and read by the entry stub
-    // (with interrupts masked during scheduling), so there is no race.
+    // SAFETY: each CPU writes only its own PERCPU entry, read by its own entry
+    // stub (with interrupts masked during scheduling), so there is no race.
     unsafe {
-        PERCPU.kernel_rsp = top & !0xf;
+        PERCPU[super::cpu_id()].kernel_rsp = top & !0xf;
     }
 }
 
@@ -117,7 +126,7 @@ pub unsafe fn enter_user(entry: u64, user_stack_top: u64) -> ! {
     // SAFETY: writing the GS-base MSRs is safe; we set both to known values.
     unsafe {
         GsBase::write(VirtAddr::new(0));
-        KernelGsBase::write(VirtAddr::new(core::ptr::addr_of!(PERCPU) as u64));
+        KernelGsBase::write(VirtAddr::new(percpu()));
     }
     unsafe {
         core::arch::asm!(
@@ -139,7 +148,7 @@ pub unsafe fn enter_user(entry: u64, user_stack_top: u64) -> ! {
 pub unsafe fn enter_user_arg(entry: u64, user_stack_top: u64, arg: u64) -> ! {
     // Same GS discipline as `enter_user` (see there).
     GsBase::write(VirtAddr::new(0));
-    KernelGsBase::write(VirtAddr::new(core::ptr::addr_of!(PERCPU) as u64));
+    KernelGsBase::write(VirtAddr::new(percpu()));
     // SAFETY: drop to ring 3 at a user-mapped entry with a user stack.
     unsafe {
         core::arch::asm!(
@@ -169,7 +178,7 @@ pub unsafe fn enter_user_arg(entry: u64, user_stack_top: u64, arg: u64) -> ! {
 /// imbalance [`enter_user`] documents, reached from the other side.
 pub fn gs_force_kernel() {
     // Both writes get known values; `enter_user` sets the mirror image of this.
-    GsBase::write(VirtAddr::new(core::ptr::addr_of!(PERCPU) as u64));
+    GsBase::write(VirtAddr::new(percpu()));
     KernelGsBase::write(VirtAddr::new(0));
 }
 
@@ -215,9 +224,11 @@ unsafe extern "C" fn syscall_entry() {
 }
 
 extern "C" fn dispatch(frame: &mut SyscallFrame) {
+    crate::smp::bkl_lock();
     let ret = crate::syscall::dispatch(
         frame.rax,
         [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9],
     );
     frame.rax = ret;
+    crate::process::leave_kernel();
 }

@@ -1,0 +1,295 @@
+================================================================================
+0.48.0 — SMP STUFE 2: ALLE KERNE FUEHREN PROZESSE AUS
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Jede CPU der Maschine (bis 8) fuehrt Prozesse aus, auf x86_64
+               und AArch64. User-Code laeuft echt parallel; Kernel-Code
+               laeuft unter einer grossen Kernel-Sperre (BKL) immer nur auf
+               einer CPU zur Zeit. Zwei Threads spielen ueber geteilten
+               Speicher Ping-Pong — 200 Runden in rund 0,2 ms auf zwei
+               Kernen, 6,4 s auf einem. Getestet mit 1, 2 und 4 Kernen.
+               Nebenbei: die x86-Uhr laeuft ueber den TSC, und der
+               Kontextwechsel sichert auf x86 endlich auch x87/SSE.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV — UND WARUM ZUERST MIT EINER GROSSEN SPERRE
+--------------------------------------------------------------------------------
+
+0.47 hat die Zweitkerne gestartet und geparkt. Die Rechenleistung jeder
+heutigen Maschine liegt aber in ihren Kernen; ein Kernel, der nur einen
+nutzt, ist als Fundament nicht universell.
+
+Der ganze Kernel beruht auf einer Annahme: "Kernel-Code laeuft auf einer
+CPU, mit gesperrten Interrupts, bis er zurueckkehrt oder blockiert". Darauf
+bauen SCHED, die Endpoint-/Notification-Tabellen, der Heap, das Blockieren
+ohne verlorenes Wecken und das Abbauen von Adressraeumen. Feine Sperren pro
+Objekt waeren der Umbau jedes dieser Teile auf einmal — mit vielen neuen
+Wegen, sich selbst zu verklemmen.
+
+Die grosse Kernel-Sperre haelt die Annahme fuer den Kernel-Code einfach
+WAHR: eine CPU nimmt sie, sobald sie aus dem User-Mode in den Kernel kommt
+(Syscall, Preemptions-Tick, User-Fault), und gibt sie vor der Rueckkehr in
+den User-Mode zurueck — oder waehrend sie im Leerlauf schlaeft. Alles unter
+der Sperre bleibt, wie es war. Gewonnen ist das, was zaehlt: Programme
+rechnen auf allen Kernen gleichzeitig. Linux, FreeBSD und andere sind genau
+so in die Mehrkern-Welt gegangen; feinere Sperren koennen spaeter Stueck fuer
+Stueck folgen, gemessen statt geraten.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. Die Sperre (kernel/src/smp.rs)
+
+     bkl_lock()        Spin auf einem AtomicBool (Interrupts sind im Kernel
+                       ohnehin aus)
+     bkl_unlock()
+     idle_unlocked()   Leerlauf: als "idle" markieren, Sperre frei, hlt/wfi,
+                       Sperre wieder nehmen
+     kick()            Weck-IPI an jede schlafende CPU
+
+   Genommen wird sie an jedem Eingang aus dem User-Mode:
+     x86:  syscall::dispatch, apic::timer_preempt -> process::preempt,
+           idt::fatal / page_fault (from_user)
+     Arm:  trap() Vektor 8 (svc und User-Fault), irq(true) -> preempt
+   Zurueckgegeben wird sie in process::leave_kernel() (Ende eines Syscalls
+   und einer Preemption), in trampoline() vor dem ersten Sprung in einen
+   Prozess, und in idle_unlocked(). Ueber switch_context hinweg wird die
+   Sperre "weitergereicht": wer wechselt, haelt sie; wer weiterlaeuft, gibt
+   sie auf seinem eigenen Rueckweg frei.
+
+   Der Startkern haelt sie ab kmain; smp::start gibt sie waehrend des
+   Wartens auf die Zweitkerne frei (die richten sich unter der Sperre ein).
+
+2. Zustand pro CPU (process.rs)
+
+   Scheduler.current wurde zu Scheduler.cpus: [Option<usize>; 8] — der
+   Prozess, den jede CPU gerade ausfuehrt — und last: [usize; 8], wo ihre
+   Round-Robin-Suche weitergeht. s.cur() ist der Prozess DIESER CPU
+   (arch::cpu_id()). pick_next waehlt nie einen Prozess, der auf einer
+   anderen CPU laeuft (s.running(i)); reap_stacks/reap_spaces bauen keinen
+   Stack und keinen Adressraum ab, den irgendeine CPU geladen hat.
+
+3. Eine Leerlauf-Schleife pro CPU (process::cpu_loop)
+
+   Jede CPU hat einen Leerlauf-Kontext: die Schleife cpu_loop auf ihrem
+   Boot-Stack, im Kernel-Adressraum (arch::vspace_kernel()). Sie nimmt den
+   naechsten lauffaehigen Prozess; findet sie keinen, schlaeft sie ohne
+   Sperre bis zum naechsten Interrupt.
+
+   Blockiert ein Prozess oder endet er, und niemand sonst ist lauffaehig,
+   wechselt die CPU in diesen Kontext (switch_away), traegt sich als frei
+   ein und laedt den Kernel-Adressraum. Das ist der entscheidende Punkt
+   dieses Schritts: der erste Entwurf liess die CPU auf dem Stack des
+   gerade blockierten/toten Prozesses schlafen. Dann war ein geweckter
+   Prozess an "seine" CPU gebunden, und ein toter blieb samt Kernel-Stack
+   und Datensatz liegen, solange die CPU schlief — der Kernel-Heap-Check
+   sah je nach Timing 2200 Bytes Unterschied. Und ein Adressraum, den eine
+   schlafende CPU noch in CR3 haelt, darf nicht abgebaut werden. Mit dem
+   eigenen Leerlauf-Kontext laeuft ein Geweckter auf jeder freien CPU
+   weiter, und ein Toter ist sofort abbaubar.
+
+   Das Ende des Systems ("alle beendet" bzw. DEADLOCK) erkennt cpu_loop:
+   keine CPU fuehrt einen Prozess aus, keiner ist lauffaehig, niemand
+   wartet mit Frist.
+
+4. Getoetet, waehrend er auf einer anderen CPU laeuft
+
+   KILL setzt den Zustand auf Done; die CPU, auf der das Opfer laeuft,
+   merkt es beim naechsten Eintritt in den Kernel (Syscall oder
+   Preemptions-Tick): retire_if_done() in leave_kernel/preempt laesst es
+   nie mehr in den User-Mode zurueck. Spaetestens nach einem Tick ist es weg.
+
+5. Wecken ueber Kerne hinweg
+
+   wake() und leave_kernel() rufen smp::kick(), wenn etwas lauffaehig ist,
+   das keine CPU ausfuehrt: jede schlafende CPU bekommt ein IPI (x86 LAPIC
+   ICR, Vektor 0xF0; Arm GICv3 SGI 0 ueber ICC_SGI1R_EL1) und sieht nach.
+   Ein Interrupt zwischen "Sperre frei" und hlt bleibt anhaengig und beendet
+   den hlt sofort — kein Wecken geht verloren.
+
+6. x86_64 pro CPU
+
+   - gdt.rs: GDT und TSS pro CPU (Zweitkerne: IST- und RSP0-Stacks aus dem
+     Heap), set_rsp0 schreibt den TSS dieser CPU. Gleiche Reihenfolge der
+     Deskriptoren ueberall, also gleiche Selektoren.
+   - syscall.rs: PERCPU (der gs-Bereich der Eintrittsroutine) pro CPU;
+     KERNEL_GS_BASE jeder CPU zeigt auf ihren; Syscall-MSRs auf jedem Kern.
+   - apic.rs: cpu_id() = LAPIC-ID-Register, nachgeschlagen in einer Tabelle
+     (Index 0 = Startkern); LAPIC-Timer pro Kern mit der Kalibrierung des
+     Startkerns; nur der Startkern zaehlt TICKS (die Tickrate bleibt gleich,
+     egal wie viele Kerne laufen).
+   - Zweitkerne wechseln zuerst auf die Kernel-Seitentabelle (Limines kennt
+     das spaeter gemappte LAPIC-Fenster nicht), dann GDT/TSS, IDT, SSE,
+     MSRs, LAPIC.
+   - Die Uhr: CLOCK_NS rechnete Ticks plus den LAPIC-Zaehler DIESER CPU —
+     auf einem Zweitkern laeuft der aber phasenverschoben, dort waere die
+     Uhr nur tickgenau gewesen (der erste Ping-Pong-Lauf zeigte "0 us").
+     Seit 0.48 ist die Uhr der TSC, im selben PIT-Fenster kalibriert wie
+     der LAPIC — aber nur, wenn er mit fester Rate laeuft (Invariant-TSC
+     oder Hypervisor laut CPUID); sonst bleibt es beim LAPIC-Weg.
+   - context.rs: switch() sichert jetzt FXSAVE/FXRSTOR (x87/SSE). Vorher
+     teilten sich preemptierte Prozesse ihre XMM-Register — ein alter Punkt
+     unter "Noch offen", den die Wanderung zwischen Kernen dringend machte.
+     Ein frischer Stack startet mit den Einschalt-Werten (FCW 0x037F, MXCSR
+     0x1F80), nicht mit Nullen (MXCSR 0 = alle SIMD-Ausnahmen scharf).
+
+7. AArch64 pro CPU
+
+   - cpu_id() = TPIDR_EL1 (beim Start gesetzt), CPU_MPIDR-Tabelle fuer IPIs.
+   - Zweitkerne: SP_EL1 wie beim Startkern, MAIR und TTBR1 vom Startkern
+     (er hat einen Geraete-Slot im MAIR belegt), TLB leeren, dann Vektoren,
+     eigener GIC-Redistributor (per GICR_TYPER-Affinitaet gesucht), Timer.
+   - KSTACK_TOP pro CPU; nur CPU 0 zaehlt Ticks, die anderen stellen nur
+     ihren Preemptions-Timer nach.
+   - Der TTBR0-Wechsel leert schon bisher per "tlbi aside1is" — das ist
+     inner-shareable, gilt also fuer alle Kerne.
+
+8. Sichtbar fuer Userland
+
+   SYSINFO(13) = CURRENT_CPU (xabi::nr::info), xlibc sched_getcpu();
+   sysconf(_SC_NPROCESSORS_ONLN) meldet die CPUs online (bisher fest 1).
+   xtask: XERNEL_CPUS=<n> startet QEMU mit n Kernen (Standard 2).
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+Der Test (libctest, test_smp): zwei Threads reichen sich 200-mal einen
+Zaehler ueber geteilten Speicher weiter — ohne einen einzigen Syscall. Auf
+einer CPU braucht jede Uebergabe eine Preemption (ein Tick, 10-16 ms);
+nur wenn beide Threads wirklich gleichzeitig auf zwei CPUs laufen, dauert
+eine Runde Mikrosekunden. Geprueft: beide Threads sahen verschiedene CPUs
+(sched_getcpu), und der Durchlauf war schneller als ein Viertel-Tick pro
+Runde.
+
+x86_64, 2 Kerne:
+
+    [xernel] clock: TSC 997 MHz, auf allen CPUs dieselbe Uhr
+    [xernel] smp: 2/2 CPUs laufen Xernel-Code
+     CPUs: 2 von 2 fuehren Prozesse aus — ok
+       [libctest] SMP: 200 Ping-Pong-Runden ohne Syscall in 233 us (CPU 0 und 1)
+       [libctest] 209/209 Pruefungen bestanden
+       ...
+       [libctest] 210/210 Pruefungen bestanden
+    xtask: boot-test PASSED
+
+AArch64, 2 Kerne:
+
+       [libctest] SMP: 200 Ping-Pong-Runden ohne Syscall in 400 us (CPU 1 und 0)
+       [libctest] 209/209 Pruefungen bestanden
+       [libctest] SMP: 200 Ping-Pong-Runden ohne Syscall in 214 us (CPU 1 und 0)
+       [libctest] 210/210 Pruefungen bestanden
+    xtask: boot-test PASSED
+
+Mit XERNEL_CPUS=4 (beide Architekturen PASSED):
+
+    x86:  SMP: 200 Ping-Pong-Runden ohne Syscall in 231 us (CPU 2 und 0)
+    Arm:  SMP: 200 Ping-Pong-Runden ohne Syscall in 484 us (CPU 3 und 2)
+
+Mit XERNEL_CPUS=1 (x86, PASSED — der Parallel-Test entfaellt ehrlich):
+
+    [xernel] smp: 1/1 CPUs laufen Xernel-Code
+       [libctest] SMP: nur 1 CPU online, Parallel-Test entfaellt
+
+Gegenprobe A — Zweitkerne waehlen keine Prozesse (pick_next liefert auf
+CPU != 0 nichts; alles laeuft wie vor 0.48 auf einer CPU):
+
+       [libctest] SMP: 200 Ping-Pong-Runden ohne Syscall in 6396665 us (CPU 0 und 0)
+       [libctest] FEHLER: SMP: die Threads liefen auf zwei CPUs zugleich
+       [libctest] FEHLER: SMP: Ping-Pong schneller als ein Tick pro Runde
+       [libctest] 207/209 Pruefungen bestanden
+    Error: boot-test FAILED
+
+   Diese Gegenprobe fand nebenbei einen Fehler: die Ende-Erkennung in
+   cpu_loop verliess sich darauf, dass pick_next "nichts lauffaehig"
+   bedeutet, und meldete faelschlich DEADLOCK. Sie prueft jetzt selbst, ob
+   ein Prozess Ready ist.
+
+Gegenprobe B — ohne Kernel-Sperre (bkl_lock kehrt sofort zurueck):
+
+    [xernel] user fault: #PF at 0x50000000, code PageFaultErrorCode(CAUSED_BY_WRITE | USER_MODE)
+    [user pid 406] killed by #PF page fault
+    [crashd] Bericht geschrieben: /var/crash/libctest-kind-406.txt
+    Error: boot-test FAILED (timeout after 200 s — guest hung)
+
+   Zwei CPUs im selben Kernel-Code ohne Sperre: der Gast haengt nach wenigen
+   hundert Prozessen. Die Sperre ist kein Zierrat.
+
+Zwei Fehler, die erst echte Parallelitaet zeigte:
+
+ - libctest pruefte den Absturzbericht von crashd mit "Datei da? -> lesen".
+   crashd legt die Datei per fopen an und schreibt den Inhalt erst beim
+   fclose — auf einer CPU war crashd immer fertig, bevor libctest las; auf
+   zweien sah libctest die Datei manchmal noch leer. Der Test liest jetzt,
+   bis der Bericht vollstaendig ist.
+ - init erwartete im Uhr-Check fest "2 CPUs" (aus der Zeit, als xtask immer
+   -smp 2 startete). Wie viele es sind, prueft smp_check gegen die CPUs
+   online.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Eine grosse Sperre: Kernel-Code laeuft nur auf einer CPU zur Zeit.
+  Rechenlast skaliert mit den Kernen, Syscall-lastige Last nicht. Feinere
+  Sperren (pro Endpoint, Scheduler, Heap) sind der naechste Schritt, wenn
+  Messungen es verlangen.
+- Kein TLB-Shootdown auf x86: heute gibt es kein Unmap ausser in
+  Fehlerpfaden direkt nach dem Mappen, und Adressraeume werden erst
+  abgebaut, wenn keine CPU sie geladen hat (CR3-Wechsel leert den TLB).
+  Wer UNMAP einfuehrt, muss die anderen Kerne per IPI abgleichen.
+- Getoetet waehrend der Ausfuehrung: das Opfer rechnet bis zum naechsten
+  Eintritt in den Kernel weiter (hoechstens ein Tick).
+- Keine Affinitaet, keine Lastverteilung ausser "wer frei ist, nimmt den
+  Naechsten"; hoechstens 8 CPUs (smp::MAX_CPUS).
+- x86: die Uhr ist nur dann fuer alle Kerne gleich fein, wenn der TSC mit
+  fester Rate laeuft; sonst hat sie auf Zweitkernen Tick-Aufloesung.
+- Arm: der Redistributor wird in einem zusammenhaengenden Block gesucht
+  (QEMU virt); echte Boards brauchen dafuer den Device Tree / ACPI.
+- Getestet nur unter QEMU (TCG), nicht auf echter Hardware.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/smp.rs                  BKL, idle_unlocked, kick, start
+                                          gibt die Sperre beim Warten frei
+Xernel/kernel/src/process.rs              cpus/last statt current, cur(),
+                                          running(), cpu_loop, switch_away,
+                                          block_on neu, retire_current,
+                                          finished, leave_kernel, preempt,
+                                          retire_if_done, Kick in wake
+Xernel/kernel/src/main.rs                 BKL ab kmain
+Xernel/kernel/src/syscall.rs              SYSINFO(13), KERNEL_VERSION 0.48.0
+Xernel/kernel/src/arch/mod.rs             cpu_id, send_wake_ipi, vspace_kernel
+Xernel/kernel/src/arch/x86_64/mod.rs      Zweitkern-Einstieg, BOOT_CR3,
+                                          cpu_id, vspace_kernel
+Xernel/kernel/src/arch/x86_64/gdt.rs      GDT/TSS pro CPU
+Xernel/kernel/src/arch/x86_64/syscall.rs  PERCPU pro CPU, BKL im dispatch
+Xernel/kernel/src/arch/x86_64/apic.rs     CPU-Tabelle, Weck-IPI, LAPIC pro
+                                          Kern, TSC-Uhr, preempt
+Xernel/kernel/src/arch/x86_64/idt.rs      Weck-Vektor, BKL bei User-Fault
+Xernel/kernel/src/arch/x86_64/context.rs  FXSAVE/FXRSTOR im Kontextwechsel
+Xernel/kernel/src/arch/aarch64/mod.rs     Zweitkern-Einstieg, TPIDR_EL1,
+                                          CPU_MPIDR, vspace_kernel
+Xernel/kernel/src/arch/aarch64/gic.rs     Redistributor pro CPU, SGI, Timer
+Xernel/kernel/src/arch/aarch64/trap.rs    KSTACK_TOP pro CPU, BKL, preempt
+Xernel/kernel/src/arch/riscv64/mod.rs     Stubs
+Xernel/libs/xabi/src/nr.rs                info::CURRENT_CPU
+Xernel/libs/xlibc/src/unistd.rs           sched_getcpu
+Xernel/libs/xlibc/src/time.rs             sysconf(_SC_NPROCESSORS_ONLN)
+Xernel/libs/xlibc/include/sched.h         sched_getcpu
+Xernel/libs/xlibc/include/unistd.h        Kommentar
+Xernel/userland/libctest/main.c           test_smp, crashd-Test wartet auf
+                                          den vollstaendigen Bericht
+Xernel/userland/init/src/main.rs          smp_check-Text, Uhr-Check ohne
+                                          feste CPU-Zahl
+Xernel/xtask/src/main.rs                  XERNEL_CPUS
+docs/book/src/status.md, syscalls.md, xlibc.md, AGENTS.md

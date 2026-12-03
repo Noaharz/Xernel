@@ -947,7 +947,7 @@ fn smp_check() -> bool {
     print(" von ");
     print_u64(present);
     let ok = online == present && present >= 1;
-    print(if ok { " laufen Xernel-Code (Zweitkerne geparkt) — ok\n" } else { " — FEHLER (Zweitkern nicht angekommen)\n" });
+    print(if ok { " fuehren Prozesse aus — ok\n" } else { " — FEHLER (Zweitkern nicht angekommen)\n" });
     ok
 }
 
@@ -1650,7 +1650,9 @@ fn clock_check() -> bool {
     // Allow one tick of slack on either side (the edges are polled).
     let ok = got + tick_ns >= expect && got <= expect + tick_ns;
     print(if ok { " — ok\n" } else { " — FEHLER\n" });
-    ok && cpus == 2 // xtask boots QEMU with -smp 2
+    // How many: `smp_check` compares them with the CPUs online (xtask boots
+    // 2 by default, `XERNEL_CPUS` more).
+    ok && cpus >= 1
 }
 
 /// Root's slots for the fault-channel demo.

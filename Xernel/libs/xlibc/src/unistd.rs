@@ -91,6 +91,19 @@ pub extern "C" fn sched_yield() -> c_int {
     0
 }
 
+/// Index of the CPU the caller runs on right now (a snapshot: the thread may
+/// move at any moment).
+#[no_mangle]
+pub extern "C" fn sched_getcpu() -> c_int {
+    match xstd::sysinfo::get(xabi::nr::info::CURRENT_CPU) {
+        Ok(c) => c as c_int,
+        Err(_) => {
+            errno::set(errno::ENOSYS);
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn isatty(fd: c_int) -> c_int {
     if (0..=2).contains(&fd) {

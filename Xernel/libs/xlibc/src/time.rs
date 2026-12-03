@@ -297,8 +297,8 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
     let key = match name {
         _SC_PAGESIZE => info::PAGE_SIZE,
         _SC_NPROCESSORS_CONF => info::CPU_COUNT,
-        // Xernel schedules on exactly one CPU today, whatever is present.
-        _SC_NPROCESSORS_ONLN => return 1,
+        // Since 0.48 every online CPU runs processes.
+        _SC_NPROCESSORS_ONLN => info::CPUS_ONLINE,
         _SC_PHYS_PAGES | _SC_AVPHYS_PAGES => {
             let page = xstd::sysinfo::get(info::PAGE_SIZE);
             let total = xstd::sysinfo::get(info::RAM_TOTAL);

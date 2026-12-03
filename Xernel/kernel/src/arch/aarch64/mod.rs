@@ -56,6 +56,7 @@ pub fn init() {
     // backing it changes.
     unsafe {
         core::arch::asm!("mov {t}, sp", "msr spsel, #1", "mov sp, {t}", t = out(reg) _, options(nomem));
+        core::arch::asm!("msr tpidr_el1, xzr", options(nomem, nostack));
     }
     // The device window first: the UART lives in it.
     mmu::init(hhdm_offset());
@@ -64,6 +65,7 @@ pub fn init() {
         halt_forever();
     }
     trap::init();
+    BOOT_TTBR0.store(mmu::current(), core::sync::atomic::Ordering::Release);
 }
 
 pub fn serial_write(s: &str) {
@@ -152,29 +154,101 @@ pub fn boot_unix_time() -> Option<i64> {
     DATE_AT_BOOT.response().map(|r| r.timestamp).filter(|&t| t > 0)
 }
 
-/// Hand every secondary CPU Limine parked an entry point (SMP stage 1,
-/// 0.47); the number started.
+/// `MPIDR` affinity of each Xernel CPU index (index 0: the bootstrap CPU).
+static CPU_MPIDR: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; crate::smp::MAX_CPUS];
+/// The bootstrap CPU's `MAIR_EL1` (it claimed a device slot) and `TTBR1_EL1`:
+/// each secondary takes them over before it touches the kernel half.
+static BOOT_MAIR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static BOOT_TTBR1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The boot lower half (`TTBR0_EL1` at entry): the space an idle CPU sits in
+/// — it belongs to no process, so it is never torn down.
+static BOOT_TTBR0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Handle of the kernel's own address space (no user half of any process).
+pub fn vspace_kernel() -> u64 {
+    BOOT_TTBR0.load(core::sync::atomic::Ordering::Acquire)
+}
+
+fn mpidr() -> u64 {
+    let v: u64;
+    // SAFETY: reading an identification register.
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) v, options(nomem, nostack)) };
+    v & 0xff_00ff_ffff
+}
+
+/// Start every secondary CPU Limine parked (up to `smp::MAX_CPUS` in all);
+/// the number started. Each gets the next Xernel CPU index.
 pub fn start_secondary_cpus() -> u64 {
     let Some(r) = MP.response() else {
         return 0;
     };
+    let (mair, ttbr1): (u64, u64);
+    // SAFETY: reading system registers.
+    unsafe {
+        core::arch::asm!("mrs {}, mair_el1", "mrs {}, ttbr1_el1", out(reg) mair, out(reg) ttbr1, options(nomem, nostack));
+    }
+    BOOT_MAIR.store(mair, core::sync::atomic::Ordering::Release);
+    BOOT_TTBR1.store(ttbr1, core::sync::atomic::Ordering::Release);
+    CPU_MPIDR[0].store(mpidr(), core::sync::atomic::Ordering::Release);
     let mut n = 0;
     for cpu in r.cpus() {
-        if cpu.mpidr != r.bsp_mpidr {
-            cpu.bootstrap(secondary_entry, 0);
-            n += 1;
+        if cpu.mpidr == r.bsp_mpidr {
+            continue;
         }
+        if n + 1 >= crate::smp::MAX_CPUS {
+            break;
+        }
+        n += 1;
+        CPU_MPIDR[n].store(cpu.mpidr & 0xff_00ff_ffff, core::sync::atomic::Ordering::Release);
+        cpu.bootstrap(secondary_entry, 0);
     }
-    n
+    n as u64
 }
 
-/// Where a secondary CPU starts (on Limine's page tables and stack, which
-/// map the kernel): report in, then park with interrupts off for good.
+/// Where a secondary CPU starts (Limine's stack, on `SP_EL0`): move onto
+/// `SP_EL1` as the bootstrap CPU did, take over its memory attributes and
+/// kernel table, then set up this CPU (vectors, GIC, timer) under the kernel
+/// lock, report in, and run processes.
 unsafe extern "C" fn secondary_entry(_info: &limine::mp::MpInfo) -> ! {
+    let me = CPU_MPIDR
+        .iter()
+        .position(|m| m.load(core::sync::atomic::Ordering::Acquire) == mpidr())
+        .unwrap_or(0);
+    let mair = BOOT_MAIR.load(core::sync::atomic::Ordering::Acquire);
+    let ttbr1 = BOOT_TTBR1.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: as in `init` (SP keeps its value); MAIR/TTBR1 become the
+    // bootstrap CPU's, which describe the same kernel mappings plus the
+    // device window; the TLB is flushed so nothing stale survives. TPIDR_EL1
+    // holds this CPU's index (`cpu_id`).
+    unsafe {
+        core::arch::asm!("mov {t}, sp", "msr spsel, #1", "mov sp, {t}", t = out(reg) _, options(nomem));
+        core::arch::asm!(
+            "msr mair_el1, {m}", "msr ttbr1_el1, {t}", "isb", "tlbi vmalle1", "dsb nsh", "isb",
+            "msr tpidr_el1, {i}",
+            m = in(reg) mair, t = in(reg) ttbr1, i = in(reg) me as u64, options(nostack));
+    }
+    crate::smp::bkl_lock();
+    trap::init();
+    gic::init_secondary();
     crate::smp::arrived();
-    loop {
-        // SAFETY: masking interrupts and halting touches no memory.
-        unsafe { core::arch::asm!("msr daifset, #0xf", "wfi", options(nomem, nostack)) };
+    crate::smp::secondary_main()
+}
+
+/// Index of the executing CPU (0 = the bootstrap CPU), kept in `TPIDR_EL1`.
+pub fn cpu_id() -> usize {
+    let v: u64;
+    // SAFETY: TPIDR_EL1 is a plain software register (set in `init` and
+    // `secondary_entry`).
+    unsafe { core::arch::asm!("mrs {}, tpidr_el1", out(reg) v, options(nomem, nostack)) };
+    (v as usize).min(crate::smp::MAX_CPUS - 1)
+}
+
+/// Interrupt Xernel CPU `index` out of its idle `wfi`.
+pub fn send_wake_ipi(index: usize) {
+    let m = CPU_MPIDR[index].load(core::sync::atomic::Ordering::Acquire);
+    if m != u64::MAX {
+        gic::send_wake_sgi(m);
     }
 }
 

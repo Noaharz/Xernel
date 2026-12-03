@@ -308,7 +308,8 @@ static void test_time_and_sysinfo(void) {
 
     check(sysconf(_SC_PAGESIZE) == 4096, "sysconf(_SC_PAGESIZE)");
     long cpus = sysconf(_SC_NPROCESSORS_CONF);
-    check(cpus >= 1 && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf CPUs");
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    check(cpus >= 1 && online >= 1 && online <= cpus, "sysconf CPUs");
     long phys = sysconf(_SC_PHYS_PAGES), avail = sysconf(_SC_AVPHYS_PAGES);
     check(phys > 1000 && avail > 0 && avail < phys, "sysconf RAM-Seiten");
 
@@ -531,19 +532,24 @@ static void test_native_api(void) {
     xernel_slot_free(child);
     char path[64], line[64];
     snprintf(path, sizeof path, "/var/crash/libctest-kind-%ld.txt", pid);
-    FILE *rep = 0;
-    for (int i = 0; i < 2000 && !rep; i++) {  /* crashd writes asynchronously */
-        rep = fopen(path, "r");
-        if (!rep) sched_yield();
+    /* crashd writes asynchronously — and, with several CPUs, truly in
+     * parallel: the file can exist before its content does (the data lands
+     * at fclose). Read until the report is complete. */
+    int have_file = 0, saw_addr = 0, saw_version = 0, saw_kind = 0;
+    for (int i = 0; i < 2000 && !(saw_addr && saw_version && saw_kind); i++) {
+        FILE *rep = fopen(path, "r");
+        if (rep) {
+            have_file = 1;
+            while (fgets(line, sizeof line, rep)) {
+                if (strcmp(line, "addr: 0x50000000\n") == 0) saw_addr = 1;
+                if (strcmp(line, "version: 0.35.0\n") == 0) saw_version = 1;
+                if (strcmp(line, "kind: page_fault\n") == 0) saw_kind = 1;
+            }
+            fclose(rep);
+        }
+        if (!(saw_addr && saw_version && saw_kind)) sched_yield();
     }
-    int saw_addr = 0, saw_version = 0, saw_kind = 0;
-    while (rep && fgets(line, sizeof line, rep)) {
-        if (strcmp(line, "addr: 0x50000000\n") == 0) saw_addr = 1;
-        if (strcmp(line, "version: 0.35.0\n") == 0) saw_version = 1;
-        if (strcmp(line, "kind: page_fault\n") == 0) saw_kind = 1;
-    }
-    if (rep) fclose(rep);
-    check(rep && saw_addr && saw_version && saw_kind, "crashd: Bericht-Datei mit Version, Art, Adresse");
+    check(have_file && saw_addr && saw_version && saw_kind, "crashd: Bericht-Datei mit Version, Art, Adresse");
 }
 
 /* ---------------------------------------------------------------- threads */
@@ -724,6 +730,52 @@ static void *blocked_sender(void *arg) {
     (void)arg;
     bp_sent = xernel_send(bp_ep, 1000, XERNEL_NO_CAP) == 0 ? 1 : -1;
     return 0;
+}
+
+/* SMP (0.48): two threads play ping-pong through shared memory, without a
+ * single system call. On one CPU every hand-over needs a preemption (a timer
+ * tick, 10-16 ms); only when both threads truly run at the same time on two
+ * CPUs does a round take microseconds. */
+#define PINGPONG_ROUNDS 200
+static volatile int pp_ball;
+static volatile int pp_partner_cpu = -1;
+
+static void *pp_partner(void *arg) {
+    (void)arg;
+    for (int i = 0; i < PINGPONG_ROUNDS; i++) {
+        while (__atomic_load_n(&pp_ball, __ATOMIC_ACQUIRE) != 2 * i + 1) { }
+        if (i == PINGPONG_ROUNDS / 2) pp_partner_cpu = sched_getcpu();
+        __atomic_store_n(&pp_ball, 2 * i + 2, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static void test_smp(void) {
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online < 2) {
+        printf("   [libctest] SMP: nur %ld CPU online, Parallel-Test entfaellt\n", online);
+        return;
+    }
+    pthread_t t;
+    pp_ball = 0;
+    check(pthread_create(&t, 0, pp_partner, 0) == 0, "SMP: Partner-Thread gestartet");
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int my_cpu = -1;
+    for (int i = 0; i < PINGPONG_ROUNDS; i++) {
+        __atomic_store_n(&pp_ball, 2 * i + 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&pp_ball, __ATOMIC_ACQUIRE) != 2 * i + 2) { }
+        if (i == PINGPONG_ROUNDS / 2) my_cpu = sched_getcpu();
+    }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    pthread_join(t, 0);
+    long us = (b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000;
+    long tick_us = 10000; /* the shortest tick of any port (Arm: 10 ms) */
+    printf("   [libctest] SMP: %d Ping-Pong-Runden ohne Syscall in %ld us (CPU %d und %d)\n",
+           PINGPONG_ROUNDS, us, my_cpu, pp_partner_cpu);
+    check(my_cpu >= 0 && pp_partner_cpu >= 0 && my_cpu != pp_partner_cpu,
+          "SMP: die Threads liefen auf zwei CPUs zugleich");
+    check(us < PINGPONG_ROUNDS * tick_us / 4, "SMP: Ping-Pong schneller als ein Tick pro Runde");
 }
 
 static void test_backpressure(void) {
@@ -1061,6 +1113,7 @@ int main(int argc, char **argv, char **envp) {
     test_native_api();
     test_threads();
     test_poll();
+    test_smp();
     test_backpressure();
     test_call_lifetime();
     test_network();

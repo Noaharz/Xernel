@@ -40,7 +40,7 @@ int     isatty(int fd);
 
 #define _SC_PAGESIZE          30
 #define _SC_NPROCESSORS_CONF  83  /* CPUs present */
-#define _SC_NPROCESSORS_ONLN  84  /* CPUs Xernel runs on: 1 today */
+#define _SC_NPROCESSORS_ONLN  84  /* CPUs that run processes */
 #define _SC_PHYS_PAGES        85  /* RAM pages in total */
 #define _SC_AVPHYS_PAGES      86  /* RAM pages not in use */
 long sysconf(int name);

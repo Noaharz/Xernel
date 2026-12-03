@@ -16,11 +16,17 @@ use super::paging;
 
 pub const TIMER_VECTOR: u8 = 0x20;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
+/// Inter-processor "look for work" interrupt (SMP, 0.48): it only ends a
+/// `hlt`; the idle loop then checks the scheduler.
+pub const WAKE_VECTOR: u8 = 0xf0;
 
 /// Fixed virtual address we map the LAPIC MMIO window to.
 const LAPIC_VIRT: u64 = 0xffff_9200_0000_0000;
 
 // LAPIC register offsets.
+const REG_ID: u64 = 0x20;
+const REG_ICR_LOW: u64 = 0x300;
+const REG_ICR_HIGH: u64 = 0x310;
 const REG_TPR: u64 = 0x80;
 const REG_EOI: u64 = 0xb0;
 const REG_SVR: u64 = 0xf0;
@@ -47,11 +53,67 @@ const SVR_ENABLE: u32 = 1 << 8;
 const IA32_APIC_BASE: u32 = 0x1b;
 
 static LAPIC: Once<u64> = Once::new();
+/// LAPIC ID of each Xernel CPU index (index 0: the bootstrap CPU).
+static CPU_APIC_ID: [AtomicU64; crate::smp::MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; crate::smp::MAX_CPUS];
 static TICKS: AtomicU64 = AtomicU64::new(0);
 /// LAPIC timer counts per second (after the divide-by-16), measured at boot.
 static COUNTS_PER_SEC: AtomicU64 = AtomicU64::new(0);
 /// Last value handed out by [`clock_ns`] — the floor that keeps it monotonic.
 static LAST_NS: AtomicU64 = AtomicU64::new(0);
+/// Time-stamp counter rate, measured in the same PIT window as the LAPIC
+/// (0: not usable — the TSC may change speed). Since 0.48 the TSC is the
+/// clock where it runs at a constant rate: it is one counter for all CPUs,
+/// while each CPU's LAPIC count runs out of phase with the others.
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+/// TSC value at the moment the tick timer started (clock zero).
+static TSC_ZERO: AtomicU64 = AtomicU64::new(0);
+
+fn rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: reading the time-stamp counter has no side effects.
+    unsafe { core::arch::asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Does the TSC tick at a constant rate? Invariant TSC (CPUID 0x8000_0007
+/// EDX bit 8), or a hypervisor (CPUID 1 ECX bit 31), which presents a
+/// constant-rate TSC to its guests.
+fn tsc_constant() -> bool {
+    use core::arch::x86_64::__cpuid;
+    let invariant = __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 8) != 0;
+    let hypervisor = __cpuid(1).ecx & (1 << 31) != 0;
+    invariant || hypervisor
+}
+
+/// Record that Xernel CPU `index` has LAPIC ID `apic_id`.
+pub fn set_cpu_apic_id(index: usize, apic_id: u32) {
+    CPU_APIC_ID[index].store(u64::from(apic_id), Ordering::Release);
+}
+
+/// Index of the executing CPU: its LAPIC ID looked up in the table. Before
+/// the LAPIC is mapped only the bootstrap CPU runs: 0.
+pub fn cpu_id() -> usize {
+    if LAPIC.get().is_none() {
+        return 0;
+    }
+    let id = u64::from(read_reg(REG_ID) >> 24);
+    CPU_APIC_ID.iter().position(|c| c.load(Ordering::Relaxed) == id).unwrap_or(0)
+}
+
+/// Send the wake-up IPI to Xernel CPU `index`.
+pub fn send_wake_ipi(index: usize) {
+    let id = CPU_APIC_ID[index].load(Ordering::Acquire);
+    if id == u64::MAX {
+        return;
+    }
+    // Wait until a previous IPI has left (delivery-status bit 12).
+    while read_reg(REG_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+    write_reg(REG_ICR_HIGH, (id as u32) << 24);
+    // Fixed delivery, physical destination, assert, edge.
+    write_reg(REG_ICR_LOW, u32::from(WAKE_VECTOR) | (1 << 14));
+}
 
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
@@ -75,6 +137,10 @@ pub fn tick_ns() -> u64 {
 
 /// Nanoseconds per LAPIC count — the granularity of [`clock_ns`], rounded up.
 pub fn resolution_ns() -> u64 {
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz != 0 {
+        return 1_000_000_000_u64.div_ceil(hz);
+    }
     let cps = COUNTS_PER_SEC.load(Ordering::Relaxed);
     if cps == 0 {
         0
@@ -94,6 +160,13 @@ pub fn resolution_ns() -> u64 {
 ///   lags, which would step time backwards. [`LAST_NS`] is a floor, so the
 ///   value never decreases — it stalls for at most one tick instead.
 pub fn clock_ns() -> u64 {
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz != 0 {
+        let d = rdtsc().saturating_sub(TSC_ZERO.load(Ordering::Relaxed));
+        let now = (u128::from(d) * 1_000_000_000 / u128::from(hz)) as u64;
+        let prev = LAST_NS.fetch_max(now, Ordering::AcqRel);
+        return now.max(prev);
+    }
     let cps = COUNTS_PER_SEC.load(Ordering::Relaxed);
     if cps == 0 {
         return 0;
@@ -105,7 +178,10 @@ pub fn clock_ns() -> u64 {
             break (t1, cur);
         }
     };
-    let elapsed = u64::from(TIMER_INIT_COUNT.saturating_sub(cur));
+    // Only the bootstrap CPU's timer counts TICKS; another CPU's count runs
+    // out of phase with it, so there the clock has tick resolution (the floor
+    // below keeps it monotonic across CPUs).
+    let elapsed = if cpu_id() == 0 { u64::from(TIMER_INIT_COUNT.saturating_sub(cur)) } else { 0 };
     let counts = u128::from(t) * u128::from(TIMER_INIT_COUNT) + u128::from(elapsed);
     let now = (counts * 1_000_000_000 / u128::from(cps)) as u64;
     let prev = LAST_NS.fetch_max(now, Ordering::AcqRel);
@@ -135,6 +211,7 @@ fn calibrate() -> u64 {
         ctrl.write(v | 0x01);
         write_reg(REG_LVT_TIMER, LVT_MASKED);
         write_reg(REG_TIMER_INIT, u32::MAX);
+        let tsc_start = rdtsc();
         // OUT2 (bit 5) goes high when the PIT reaches zero.
         let mut spins: u64 = 0;
         while ctrl.read() & 0x20 == 0 {
@@ -144,7 +221,11 @@ fn calibrate() -> u64 {
             }
         }
         let used = u64::from(u32::MAX - read_reg(REG_TIMER_CUR));
+        let tsc_used = rdtsc() - tsc_start;
         write_reg(REG_TIMER_INIT, 0);
+        if tsc_constant() {
+            TSC_HZ.store(tsc_used * 1_000_000_000 / CAL_NS, Ordering::Relaxed);
+        }
         used * 1_000_000_000 / CAL_NS
     }
 }
@@ -221,22 +302,62 @@ pub fn init() {
             u64::from(TIMER_INIT_COUNT) * 1_000_000 / cps
         );
     }
+    if cps != 0 {
+        match TSC_HZ.load(Ordering::Relaxed) {
+            0 => crate::println!("[xernel] clock: LAPIC-Zaehler (TSC nicht konstant)"),
+            hz => crate::println!("[xernel] clock: TSC {} MHz, auf allen CPUs dieselbe Uhr", hz / 1_000_000),
+        }
+    } else {
+        TSC_HZ.store(0, Ordering::Relaxed);
+    }
+    TSC_ZERO.store(rdtsc(), Ordering::Relaxed);
+    write_reg(REG_LVT_TIMER, u32::from(TIMER_VECTOR) | LVT_TIMER_PERIODIC);
+    write_reg(REG_TIMER_INIT, TIMER_INIT_COUNT);
+    set_cpu_apic_id(0, read_reg(REG_ID) >> 24);
+}
+
+/// The LAPIC of a secondary CPU (SMP, 0.48): enabled, and the same periodic
+/// timer as the bootstrap CPU — it drives preemption on this CPU. The
+/// calibration is the bootstrap CPU's (same bus clock).
+pub fn init_secondary() {
+    // SAFETY: as in `init`: set the global-enable bit of this CPU's APIC.
+    unsafe {
+        let mut msr = Msr::new(IA32_APIC_BASE);
+        let val = msr.read();
+        msr.write(val | (1 << 11));
+    }
+    write_reg(REG_TPR, 0);
+    write_reg(REG_SVR, SVR_ENABLE | u32::from(SPURIOUS_VECTOR));
+    write_reg(REG_TIMER_DIV, 0x3);
     write_reg(REG_LVT_TIMER, u32::from(TIMER_VECTOR) | LVT_TIMER_PERIODIC);
     write_reg(REG_TIMER_INIT, TIMER_INIT_COUNT);
 }
 
+/// Wake-up IPI: nothing to do but acknowledge.
+pub extern "x86-interrupt" fn wake_handler(_frame: InterruptStackFrame) {
+    eoi();
+}
+
+/// Count a tick — only the bootstrap CPU's timer does, so the tick rate is
+/// the same however many CPUs run.
+fn count_tick() {
+    if cpu_id() == 0 {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Tick the clock and acknowledge the interrupt.
 extern "C" fn timer_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    count_tick();
     eoi();
 }
 
 /// Tick, acknowledge, and (since we interrupted user mode) preempt: hand the CPU
 /// to the next ready process. Returns when this process is scheduled again.
 extern "C" fn timer_preempt() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    count_tick();
     eoi();
-    crate::process::yield_now();
+    crate::process::preempt();
 }
 
 /// Naked timer interrupt entry. If it interrupted ring 0 (we were in the kernel,
