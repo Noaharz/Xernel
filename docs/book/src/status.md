@@ -149,6 +149,12 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   `sleep`/`usleep`; `errno` pro Thread; Heap, Datei-Sitzung und Slot-Vergabe
   sind threadsicher. Ein hängender Boot-Test bricht nach 300 s mit `FAILED`
   ab (`XERNEL_TEST_TIMEOUT`).
+- **Wachsender Kernel-Heap (seit 0.43):** der Kernel-Heap war bis 0.42 fest
+  1 MiB — rund 25 gleichzeitige Prozesse. Jetzt holt er sich bei Bedarf
+  zusammenhängende Seiten aus dem Frame-Pool und gibt leere Bereiche zurück.
+  Damit nicht jeder Prozess den Kernel-Speicher aufzehren kann, kostet jeder
+  neue Prozess und Thread seinen Erzeuger 32 KiB Budget. Ist der Speicher
+  trotzdem voll, scheitert `SPAWN`, der Kernel bleibt stehen.
 - **Netz-Server und Sockets (seit 0.42):** NIC und TCP/IP sind aus init in
   einen eigenen Prozess gezogen (`servers/netstack`, `"net"`), der nur die
   Ports seiner Netzwerkkarte bekommt. DHCP (vollständig: Discover, Offer,
@@ -276,6 +282,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.43.0 Wachsender Kernel-Heap | **Kernel-Heap wächst und schrumpft:** Liste von Bereichen (1 MiB Start in `.bss`, dazu Läufe frischer Seiten über die HHDM), leere Bereiche gehen an den Frame-Pool zurück; Prozesse und Threads kosten ihren Erzeuger 32 KiB Budget (Kernel-Stack), das beim Freigeben zurückfließt; ein voller Speicher lässt `SPAWN` scheitern statt den Kernel abstürzen zu lassen; `SYSINFO(11)`; Root-Budget 4 MiB; Boot-Test mit 40 gleichzeitigen Prozessen (Heap 1024 → 1536 → 1024 KiB) |
 | 0.42.0 Netz-Server | **NIC + TCP/IP als eigener Prozess, Sockets in xlibc:** `servers/netstack` (`"net"`, nur eigene Ports per `IOPORT_DERIVE`), DHCP DORA, ARP-Cache, ICMP-Antwort, TCP mit Fenster, Neuübertragung (RFC 6298/5681), Zusammensetzen außer der Reihe; verzögerte Antworten über geparkte Reply-Caps; `xstd::net`; xlibc `socket/connect/send/recv/setsockopt(SO_RCVTIMEO)/inet_pton/htons…`; Netzcode aus init entfernt; Root-Budget 768 KiB; Boot-Test mit Fehlerinjektion (jedes 7. Datensegment verloren) |
 | 0.41.0 Dauerhafte Dateien | **`/data` überlebt einen Neustart:** virtio-blk-Treiber als eigener Prozess (`"blk"`, Protokoll `xstd::blk`: Sitzung, geteilte Seite, READ/WRITE/FLUSH, Flush-Feature ausgehandelt); `IOPORT_DERIVE` (60) gibt ihm nur seine Ports; Datei-Server speichert `/data` als Schnappschuss in einer von zwei Regionen (Prüfsumme, Generation, Kopf zuletzt), `ENOSPC` statt Überlauf, Mountpunkt nicht löschbar; xtask: Daten-Platte, zwei Starts pro Test, simulierter abgebrochener Commit dazwischen; `xstd::hw` für Treiber |
 | 0.40.0 Aufräumen | **Was ein Prozess hatte, kommt nach seinem Tod zurück:** Adressräume werden abgebaut (eigene Seiten per Software-Bit markiert, `vspace_destroy` auf beiden Architekturen), Frame-Objekte leben, solange eine Cap, eine Nachricht oder eine Abbildung sie nennt, Endpoints und Notifications sterben mit ihrem Erzeuger und ihre Plätze werden mit Generationszähler wiederverwendet, Budget fließt über die Ursprungskette zurück, Prozesseinträge werden vergessen, wenn niemand mehr fragen kann; Frame-Allocator als Bitmap im physischen Speicher (zusammenhängende Läufe auch aus Freigegebenem); DMA- und Frame-Fenster pro Adressraum; `SYSINFO` 6–10 für Leck-Prüfungen |
@@ -334,7 +341,10 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   hin zurück; bricht die Ursprungskette ab, ist der Rest verloren
 - Endpoints/Notifications leben mit ihrem Erzeuger, nicht mit ihren Caps: wer
   lange lebt und viele anlegt, ohne sie zu brauchen, hält sie fest
-- **Kernel-Heap fest 1 MiB:** wächst nicht; seit 0.40 bleiben tote Prozesse aber
-  nicht mehr darin liegen
+- **Kernel-Heap:** wächst seit 0.43 nur in zusammenhängenden Läufen von
+  mindestens 256 KiB (höchstens 64 Bereiche); ein zerstückelter physischer
+  Speicher kann Wachstum verhindern, obwohl genug frei ist. Nur Kernel-Stacks
+  kosten Budget — kleine Kernel-Objekte (Prozesseintrag, CNode, Log)
+  sind über die Endpoint-/Notification-Kosten nur grob abgedeckt
 - ELF-Loader vom Kernel in einen Root-Server verlagern
 - Tastatur: Shift/Modifier; IO-APIC-Basis aus ACPI statt hartkodiert

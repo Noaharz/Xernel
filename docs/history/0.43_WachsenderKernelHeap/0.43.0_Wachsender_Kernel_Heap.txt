@@ -1,0 +1,126 @@
+================================================================================
+0.43.0 — WACHSENDER KERNEL-HEAP, KERNEL-STACKS KOSTEN BUDGET
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Der Kernel-Heap ist nicht mehr fest 1 MiB. Reicht er nicht,
+               holt er sich zusammenhaengende Seiten aus dem Frame-Pool; ein
+               leer gewordener Bereich geht zurueck. Jeder neue Prozess und
+               Thread kostet seinen Erzeuger 32 KiB Untyped-Budget (sein
+               Kernel-Stack). Ist der Speicher voll, scheitert SPAWN — der
+               Kernel stuerzt nicht mehr ab.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Jeder Prozess und jeder Thread braucht einen Kernel-Stack von 32 KiB aus dem
+Kernel-Heap. Bei festen 1 MiB waren das rund 25 gleichzeitig — eine Grenze,
+die nichts mit dem vorhandenen RAM zu tun hatte (QEMU: 256 MiB). Ein
+Universal-Fundament muss so viele Prozesse tragen, wie Speicher da ist.
+
+Aber Wachstum allein waere ein Loch: dann koennte jeder Prozess per
+SPAWN-Schleife den ganzen RAM in Kernel-Stacks verwandeln, und die erste
+fehlgeschlagene Allokation war bisher eine Kernel-Panik. Im
+Capability-Modell ist Speicher Autoritaet. Darum zahlt der Erzeuger den
+Stack aus seinem Untyped-Budget, wie schon DMA, Frames, Endpoints und
+Notifications.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. kernel/src/mm.rs: der Allokator ist eine Liste von bis zu 64 Bereichen,
+   jeder ein eigener First-Fit-Heap (linked_list_allocator::Heap). Bereich 0
+   ist die bisherige 1-MiB-Arena in .bss. Findet kein Bereich Platz, holt
+   grow() einen zusammenhaengenden Lauf von mindestens 256 KiB per
+   frame::alloc_contiguous und erreicht ihn ueber die HHDM — auf x86_64 und
+   AArch64 gleich. Bei dealloc wird der Bereich ueber die Adresse gefunden;
+   ist ein gewachsener Bereich danach leer, gehen seine Seiten zurueck.
+   SYSINFO(11) meldet die Groesse des Heaps.
+
+2. kernel/src/process.rs: KSTACK_COST = 32 KiB. charge_kstack() belastet
+   das Untyped-Budget des Aufrufers (Gruppenfuehrer), bevor SPAWN,
+   SPAWN_ENV oder THREAD_CREATE einen Stack anlegen; der Zahler steht im
+   Prozesseintrag (kstack_payer). Wird der Stack freigegeben (reap_stacks)
+   oder scheitert die Erzeugung (discard, ELF-Fehler), fliesst das Budget
+   ueber refund_to zurueck — die Kette aus 0.40, also auch an den Ursprung,
+   wenn der Zahler schon tot ist.
+
+3. Der Stack wird mit try_reserve_exact angelegt statt mit vec![..]: ist der
+   Speicher voll, liefert SPAWN u64::MAX.
+
+4. Budgets: Root 4 MiB statt 768 KiB. libctest bekommt 512 KiB (Threads und
+   Kinder), der Demo-Client 128 KiB (drei Kinder), crashd 64 KiB, fremde
+   Apps 256 KiB. Die init-Pruefung "1 MiB DMA wird verweigert" haengt nicht
+   mehr am Gesamtbudget, sondern an der Grenze pro Puffer (1 MiB + 4 KiB).
+   Die Pruefung "ohne Budget keine Kernel-Objekte" sitzt jetzt im Grant-Kind
+   (das wirklich keins hat) und prueft auch SPAWN.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+[Grant-Kind] endpoint_new ohne Untyped-Budget: [cap] DENY endpoint_new (no Untyped budget)
+[Grant-Kind] spawn ohne Untyped-Budget: [cap] DENY spawn/thread_create (Untyped budget: a kernel stack costs 32768 bytes)
+ Kernel-Heap-Check: 40 Prozesse gleichzeitig (je 32 KiB Kernel-Stack)
+[cap] DENY spawn/thread_create (Untyped budget: a kernel stack costs 32768 bytes)
+   Heap-Groesse: 1024 KiB -> Spitze 1536 KiB -> 1024 KiB
+   mit 100 KiB Budget: 3 Prozesse, dann verweigert
+   Kernel-Heap — ok (gewachsen, zurueckgegeben, Budget-begrenzt)
+   [libctest] 184/184 Pruefungen bestanden
+xtask: boot-test PASSED
+
+Der Check: ein Kind startet 40 angehaltene Prozesse gleichzeitig (1,25 MiB
+Kernel-Stacks — mehr als der ganze alte Heap), meldet die Heap-Groesse auf
+der Spitze, beendet sie alle. Danach muessen Heap-Groesse, RAM, Objekte,
+Budget und belegter Heap exakt wie vorher sein. Ein zweites Kind mit
+100 KiB Budget darf nur 3 Prozesse starten.
+
+Eine erste Fassung war rot mit 448 Bytes mehr belegtem Heap: die
+Prozesstabelle (ein Vec) hatte ihre Kapazitaet fuer 40 Eintraege einmalig
+vergroessert — kein Leck. Darum laeuft jetzt eine Aufwaerm-Runde vor der
+Basismessung; die zweite Runde muss alles exakt zuruecklassen.
+
+Gegenproben (je rot):
+  A. Heap waechst nicht (grow liefert None): zuerst
+     "PANIC: memory allocation of 32768 bytes failed" — darum wurde der
+     Kernel-Stack fallibel. Danach: 26 Prozesse, dann sauber verweigert,
+     "Kernel-Heap — FEHLER", boot-test FAILED.
+  B. Stack kostet nichts: "spawn ohne Untyped-Budget: erlaubt (FEHLER)",
+     "mit 100 KiB Budget: NICHT verweigert", boot-test FAILED.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Wachstum nur in physisch zusammenhaengenden Laeufen; zerstueckelter
+  Speicher kann Wachstum verhindern, obwohl genug frei ist (kein Mapping
+  einzelner Seiten in ein Kernel-Fenster).
+- Hoechstens 64 Bereiche; Allokationen suchen linear durch alle.
+- Nur Kernel-Stacks kosten Budget. Kleinere Kernel-Objekte pro Prozess
+  (Eintrag, CNode, Log bis 4 KiB) sind nicht einzeln verrechnet.
+- Andere Kernel-Allokationen (Nachrichten-Warteschlangen, Prozesstabelle)
+  koennen bei vollem Speicher weiterhin eine Panik ausloesen; fallibel ist
+  bisher nur der Stack.
+- Ein einmal gewachsener Bereich wird nur zurueckgegeben, wenn er ganz leer
+  ist; ein einziges langlebiges Objekt haelt ihn fest.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/mm.rs             -> KernelHeap: Bereiche, grow, Rueckgabe
+Xernel/kernel/src/process.rs        -> KSTACK_COST, charge_kstack, kstack_payer,
+                                       new_kstack (fallibel), Root-Budget 4 MiB
+Xernel/kernel/src/syscall.rs        -> SYSINFO(11), 0.43.0
+Xernel/libs/xabi/src/nr.rs          -> info::KERNEL_HEAP_SIZE
+Xernel/userland/init/src/main.rs    -> heap_growth_check, spawner_child,
+                                       Budgets fuer Client/libctest/Apps,
+                                       Pruefung ohne Budget im Grant-Kind
+docs/book/src/{status,syscalls}.md, AGENTS.md

@@ -42,7 +42,7 @@ const PCI_MMIO_LEN: u64 = arch::PCI_MMIO_WINDOW.1;
 /// DMA-allocation budget granted to the root driver task as an `Untyped`
 /// capability. Generous enough for real virtqueue/request buffers (tens of KiB),
 /// but bounded — a driver cannot pin unbounded physical memory for DMA.
-const DMA_BUDGET: u64 = 768 * 1024;
+const DMA_BUDGET: u64 = 4 * 1024 * 1024;
 /// CNode slots holding the two `Endpoint` capabilities every process is seeded
 /// with: endpoint 0 (slot 3) carries requests from a client to a service, and
 /// endpoint 1 (slot 4) carries the service's replies back. A request/reply pair
@@ -59,6 +59,10 @@ const USER_STACK_PAGES: u64 = 16;
 const HEAP_START: u64 = 0x1000_0000;
 const HEAP_MAX: u64 = 0x2000_0000;
 const KSTACK_WORDS: usize = 4096; // 32 KiB kernel stack per process
+/// What creating a process or thread costs its creator's `Untyped` budget
+/// (since 0.43): the kernel stack. Kernel memory is authority — with a heap
+/// that grows (0.43) an unbudgeted SPAWN loop could otherwise eat all RAM.
+pub const KSTACK_COST: u64 = (KSTACK_WORDS * 8) as u64;
 /// How many processes the kernel starts at boot. Like a real system, the kernel
 /// boots exactly ONE init (the root, pid 0); the root then `spawn`s every other
 /// process itself (see [`spawn`] / `SYS_SPAWN`). The same init binary takes a
@@ -169,6 +173,8 @@ struct Process {
     budget_parent: Option<u64>,
     /// A finished thread whose exit code was collected by `THREAD_JOIN`.
     joined: bool,
+    /// Who paid for the kernel stack (refunded when it is freed).
+    kstack_payer: Option<u64>,
     /// Next free address in this space's DMA and shared-frame windows.
     next_dma_va: u64,
     next_shared_va: u64,
@@ -244,6 +250,7 @@ extern "C" fn trampoline() -> ! {
 }
 
 fn create(pid: u64, module: &[u8]) -> Option<Process> {
+    let mut kstack = new_kstack()?;
     let space = arch::vspace_new()?;
     let loaded = elf::load(module, space).ok().filter(|_| {
         (0..USER_STACK_PAGES).all(|i| arch::vspace_alloc_map(space, USER_STACK_VA + i * PAGE, true, false))
@@ -254,7 +261,6 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         return None;
     };
     let user_stack_top = (USER_STACK_VA + USER_STACK_PAGES * PAGE) - 16 + xabi::ENTRY_SP_MOD16;
-    let mut kstack = vec![0u64; KSTACK_WORDS];
     let ksp = arch::init_thread_stack(&mut kstack, trampoline);
     let kstack_top = kstack.as_ptr_range().end as u64 & !0xf;
     // Grows on demand up to LOG_BUF_CAP; most processes log little, and an
@@ -288,6 +294,7 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         shared: Vec::new(),
         budget_parent: None,
         joined: false,
+        kstack_payer: None,
         next_dma_va: 0x6000_0000,
         next_shared_va: 0x7000_0000,
     })
@@ -585,11 +592,37 @@ pub fn run() -> ! {
 /// fault) stays for `WAIT_PID`/`LOG_READ`/`FAULT_INFO`.
 fn reap_stacks(s: &mut Scheduler) {
     let cur = s.current;
+    let mut refunds = Vec::new();
     for (i, p) in s.procs.iter_mut().enumerate() {
         if i != cur && p.state == State::Done && !p._kstack.is_empty() {
             p._kstack = Vec::new();
+            if let Some(payer) = p.kstack_payer.take() {
+                refunds.push(payer);
+            }
         }
     }
+    for payer in refunds {
+        refund_to(s, payer, KSTACK_COST);
+    }
+}
+
+/// A zeroed kernel stack, or `None` if the heap cannot grow (RAM full):
+/// creation fails instead of the kernel panicking.
+fn new_kstack() -> Option<Vec<u64>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(KSTACK_WORDS).ok()?;
+    v.resize(KSTACK_WORDS, 0);
+    Some(v)
+}
+
+/// Charge the current process for a new kernel stack; `Some(payer)`.
+fn charge_kstack(s: &mut Scheduler) -> Option<u64> {
+    let lead = s.lead();
+    if !s.procs[lead].caps.charge_untyped(KSTACK_COST) {
+        crate::println!("[cap] DENY spawn/thread_create (Untyped budget: a kernel stack costs {KSTACK_COST} bytes)");
+        return None;
+    }
+    Some(s.procs[lead].pid)
 }
 
 /// Tear down the address spaces of process groups that have fully ended
@@ -769,12 +802,17 @@ pub fn spawn(module_index: u64, cap_slot: u64) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     let pid = s.next_pid;
-    let mut p = create(pid, module)?;
+    let payer = charge_kstack(s)?;
+    let Some(mut p) = create(pid, module) else {
+        refund_to(s, payer, KSTACK_COST);
+        return None;
+    };
+    p.kstack_payer = Some(payer);
     if suspended {
         p.state = State::Suspended;
     }
     if install_process_cap(s, pid, cap_slot).is_none() {
-        discard(p);
+        discard(s, p);
         return None;
     }
     s.procs.push(Box::new(p));
@@ -813,12 +851,17 @@ pub fn spawn_env(module_index: u64, envp_ptr: u64, envp_len: u64, cap_slot: u64)
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     let pid = s.next_pid;
-    let mut p = create(pid, module)?;
+    let payer = charge_kstack(s)?;
+    let Some(mut p) = create(pid, module) else {
+        refund_to(s, payer, KSTACK_COST);
+        return None;
+    };
+    p.kstack_payer = Some(payer);
     if suspended {
         p.state = State::Suspended;
     }
     if fill_env(&mut p, envp_ptr, envp_len).is_none() || install_process_cap(s, pid, cap_slot).is_none() {
-        discard(p);
+        discard(s, p);
         return None;
     }
     s.procs.push(Box::new(p));
@@ -827,9 +870,12 @@ pub fn spawn_env(module_index: u64, envp_ptr: u64, envp_len: u64, cap_slot: u64)
 }
 
 /// A process that was created but will never run: give its space back.
-fn discard(p: Process) {
+fn discard(s: &mut Scheduler, p: Process) {
     // SAFETY: never active, never published.
     unsafe { arch::vspace_destroy(p.space) };
+    if let Some(payer) = p.kstack_payer {
+        refund_to(s, payer, KSTACK_COST);
+    }
 }
 
 /// Copy the parent's environment block into the not-yet-running child `p`.
@@ -1157,7 +1203,11 @@ pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<u64> {
         return None;
     }
     let tid = s.next_pid;
-    let mut kstack = vec![0u64; KSTACK_WORDS];
+    let payer = charge_kstack(s)?;
+    let Some(mut kstack) = new_kstack() else {
+        refund_to(s, payer, KSTACK_COST);
+        return None;
+    };
     let ksp = arch::init_thread_stack(&mut kstack, trampoline);
     let kstack_top = kstack.as_ptr_range().end as u64 & !0xf;
     s.procs.push(Box::new(Process {
@@ -1187,6 +1237,7 @@ pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<u64> {
         shared: Vec::new(),
         budget_parent: None,
         joined: false,
+        kstack_payer: Some(payer),
         next_dma_va: 0,
         next_shared_va: 0,
     }));

@@ -344,7 +344,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.42.0";
+const KERNEL_VERSION: &str = "0.43.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -929,6 +929,7 @@ fn sysinfo(which: u64) -> u64 {
         xabi::nr::info::FRAME_OBJECTS => crate::frame_ref::count() as u64,
         xabi::nr::info::LIVE_PROCESSES => crate::process::live_count(),
         xabi::nr::info::KERNEL_HEAP_USED => crate::mm::heap_used() as u64,
+        xabi::nr::info::KERNEL_HEAP_SIZE => crate::mm::heap_size() as u64,
         _ => u64::MAX,
     }
 }

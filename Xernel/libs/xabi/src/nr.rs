@@ -119,6 +119,8 @@ pub mod info {
     pub const LIVE_PROCESSES: u64 = 9;
     /// Bytes of kernel heap in use.
     pub const KERNEL_HEAP_USED: u64 = 10;
+    /// Bytes the kernel heap spans (grows on demand since 0.43).
+    pub const KERNEL_HEAP_SIZE: u64 = 11;
 }
 
 /// Keys for `SYSINFO_STR(which, buf, len)`.

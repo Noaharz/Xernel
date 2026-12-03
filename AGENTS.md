@@ -176,7 +176,7 @@ Hinweise:
   |---|---|---|
   | 0 | `IoPort` (PCI-I/O-Fenster) | nur pid 0 |
   | 1 | `IoMem` (PCI-MMIO-Fenster) | nur pid 0 |
-  | 2 | `Untyped` (DMA-/Frame-Budget, 768 KiB seit 0.42) | nur pid 0 |
+  | 2 | `Untyped` (DMA-/Frame-/Stack-Budget, 4 MiB seit 0.43) | nur pid 0 |
   | 3 | `Endpoint 0` (Anfragen Client→Service) | alle |
   | 4 | `Endpoint 1` (Antworten Service→Client) | alle |
   | 5 | `Notification 0` (Readiness) | alle |
@@ -342,11 +342,11 @@ nicht pushen, melden.
   Datei-Service dieselbe Frame-Cap an viele Clients granten. `RECV`/`current_cap_
   install` schlägt fehl, wenn der Ziel-Slot belegt ist — Caps werden nie still
   überschrieben.
-- **Untyped-Budget** (pid 0: 768 KiB seit 0.42) deckt DMA *und* `FRAME_ALLOC`
-  zusammen ab. Wer zu viel allokiert, bekommt `[cap] DENY … budget exhausted`.
+- **Untyped-Budget** (pid 0: 4 MiB seit 0.43) deckt DMA, `FRAME_ALLOC` und
+  Kernel-Stacks (SPAWN/THREAD_CREATE) zusammen ab. Wer zu viel allokiert, bekommt `[cap] DENY … budget exhausted`.
   Die Dienste bekommen ihren Teil per `UNTYPED_SPLIT` (vfs 96 KiB, blk 56 KiB,
-  net 128 KiB). Eine Prüfung in init verlangt, dass 1 MiB DMA verweigert wird —
-  das Budget muss darunter bleiben.
+  net 128 KiB). Ein einzelner DMA-Puffer über 1 MiB wird unabhängig vom
+  Budget verweigert (Prüfung in `cap_demo`).
 - **Blockieren ist echt (seit 0.23.0).** `RECV`/`WAIT` parken den Prozess
   (`State::Blocked`) und kehren erst zurück, wenn ein `wake` ihn weckt — `SEND`
   ruft `wake(Endpoint(id))`, `SIGNAL` ruft `wake(Notification(id))`. **Folge:**
@@ -359,9 +359,13 @@ nicht pushen, melden.
   *verschiebt* es. Budget weitergeben = `UNTYPED_SPLIT` in einen freien Slot,
   dann diesen Slot granten. Konvention für Kinder: Slot 6 = Namensdienst-Cap,
   Slot 7 = Budget.
-- **Kernel-Heap ist fest 1 MiB.** Jeder lebende Prozess kostet 32 KiB
-  Kernel-Stack (tote werden beim nächsten Spawn zurückgegeben). Wer viele
-  Prozesse gleichzeitig startet, prüft den Heap (in 0.34 einmal übergelaufen).
+- **Kernel-Heap wächst (seit 0.43)**, bis 0.42 war er fest 1 MiB. Jeder
+  lebende Prozess/Thread kostet 32 KiB Kernel-Stack — und seit 0.43 seinen
+  Erzeuger 32 KiB **Untyped-Budget** (`KSTACK_COST`). Wer ein Kind startet,
+  das selbst Kinder oder Threads startet, muss ihm Budget mitgeben (libctest
+  512 KiB, der Demo-Client 128 KiB). Kernel-Allokationen, die ein Nutzer
+  auslösen kann, fallibel machen (`try_reserve`) statt `vec![..]` — ein voller
+  Speicher darf nur den Aufruf scheitern lassen, nie den Kernel.
 - **Ein gestarteter Server muss im Test wieder enden** (KILL + WAIT_PID im
   Root), sonst hängt der Boot-Test statt rot zu werden.
 - **Threads teilen den Zustand des Führers (seit 0.36).** Caps, Heap,
@@ -394,7 +398,7 @@ nicht pushen, melden.
   - Wer Budget verbraucht, registriert den Zahler (Vorbild: `frame_ref::
     register(.., getpid())`), damit die Kosten beim Freigeben zurückfließen.
   - Abgebaut wird erst, wenn der Adressraum nicht aktiv ist: `process::reap()`
-    läuft in spawn, wait_pid und kill. Der Boot-Test vergleicht SYSINFO 1, 6–10
+    läuft in spawn, wait_pid und kill. Der Boot-Test vergleicht SYSINFO 1, 6–10 (der Heap-Check seit 0.43 auch 11)
     vor und nach 300 Kindern; ein Leck macht ihn rot.
 - **Treiber bekommen nur ihre Ports (seit 0.41):** nie Slot 0 (das ganze
   I/O-Fenster) weitergeben, sondern per `IOPORT_DERIVE` die Register des

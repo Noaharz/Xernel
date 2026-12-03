@@ -916,15 +916,17 @@ fn cap_demo() -> bool {
         print_hex(m, 8);
         print("  (FEHLER: haette gesperrt sein muessen)\n");
     }
-    // Untyped: a 1 MiB DMA request exceeds our whole memory budget — a driver
-    // must not be able to pin unbounded physical memory.
+    // A single DMA buffer is capped at 1 MiB (beyond that the budget does
+    // not even get asked): a driver must not pin unbounded physical memory
+    // in one call. Budget exhaustion itself is checked by the clients that
+    // have none (see the cleanup check and the combined client).
     let mut out = [0u64; 2];
-    let d = syscall3(SYS_DMA_ALLOC, 1 << 20, out.as_mut_ptr() as u64, 0);
+    let d = syscall3(SYS_DMA_ALLOC, (1 << 20) + 4096, out.as_mut_ptr() as u64, 0);
     if d == u64::MAX {
-        print("   dma(1 MiB)       -> VERWEIGERT (Untyped-Budget) — korrekt\n");
+        print("   dma(1 MiB + 4 KiB) -> VERWEIGERT (Grenze pro Puffer) — korrekt\n");
     } else {
         ok = false;
-        print("   dma(1 MiB)       -> 0x");
+        print("   dma(1 MiB + 4 KiB) -> 0x");
         print_hex(out[0], 8);
         print("  (FEHLER: haette gesperrt sein muessen)\n");
     }
@@ -1080,6 +1082,22 @@ fn env_has(needle: &[u8]) -> bool {
 /// resume pair would remove the race; until then, waiting is the honest form.
 /// Never returns.
 fn granted_child() -> ! {
+    // Kernel objects cost Untyped; this child got none, so it cannot mint
+    // them (and, since 0.43, cannot spawn: a kernel stack costs budget too).
+    print("[Grant-Kind] endpoint_new ohne Untyped-Budget: ");
+    if syscall3(SYS_ENDPOINT_NEW, 20, 0, 0) == u64::MAX {
+        print("VERWEIGERT (korrekt)\n");
+    } else {
+        print("erlaubt (FEHLER)\n");
+        exit(2);
+    }
+    print("[Grant-Kind] spawn ohne Untyped-Budget: ");
+    if spawn(0, 21) == u64::MAX {
+        print("VERWEIGERT (korrekt)\n");
+    } else {
+        print("erlaubt (FEHLER)\n");
+        exit(3);
+    }
     print("[Grant-Kind] warte auf delegierte Frame-Cap in Slot ");
     print_u64(GRANTED_FRAME_SLOT);
     print("\n");
@@ -1154,13 +1172,8 @@ fn combined_client() -> ! {
     if env_has(b"XERNEL_ROLE=holder") {
         holder_child();
     }
-
-    // Kernel objects cost Untyped; a client without budget cannot mint them.
-    print("[Client] endpoint_new ohne Untyped-Budget: ");
-    if syscall3(SYS_ENDPOINT_NEW, 20, 0, 0) == u64::MAX {
-        print("VERWEIGERT (korrekt)\n");
-    } else {
-        print("erlaubt (?!)\n");
+    if env_has(b"XERNEL_ROLE=spawner") {
+        spawner_child();
     }
 
     // Prove we have no device authority.
@@ -1677,8 +1690,12 @@ const NET_BUDGET: u64 = 128 * 1024;
 const NET_NAMES_BADGE: u64 = 6;
 const SYS_IOPORT_DERIVE: u64 = 60;
 /// Budget for the crash service (one endpoint) and for each app.
-const CRASHD_BUDGET: u64 = 4096;
-const APP_BUDGET: u64 = 4096;
+const CRASHD_BUDGET: u64 = 64 * 1024;
+const APP_BUDGET: u64 = 256 * 1024;
+/// libctest runs threads and children: each costs a kernel stack (32 KiB).
+const LIBC_BUDGET: u64 = 512 * 1024;
+/// The combined client: three children of its own plus a spare.
+const CLIENT_BUDGET: u64 = 4 * 32 * 1024;
 /// Name-service badges for later children: 4 = crashd, 16+ = apps.
 const CRASHD_NAMES_BADGE: u64 = 4;
 const APP_NAMES_BADGE: u64 = 16;
@@ -1939,7 +1956,7 @@ fn libc_demo() -> bool {
     // A little budget of its own (moved, not copied): enough for endpoints.
     if pid == u64::MAX
         || cap_grant(LIBC_PROC_SLOT, NAMES_LIBC_SLOT, CHILD_NAMES_SLOT) != 0
-        || syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, 4096) != 0
+        || syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, LIBC_BUDGET) != 0
         || cap_grant(LIBC_PROC_SLOT, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) != 0
         || syscall3(SYS_RESUME, LIBC_PROC_SLOT, 0, 0) != 0
     {
@@ -2013,8 +2030,14 @@ pub extern "C" fn _start() -> ! {
     // Become the combined service host.
     if let Some(mut blk) = service_blk {
         if fs_setup(&mut blk) {
-            let client = spawn(0, PROC_SLOT_BASE);
-            if client == u64::MAX {
+            // The client spawns three children of its own: their kernel
+            // stacks come out of the budget we hand it (since 0.43).
+            let client = spawn(SPAWN_SUSPENDED, PROC_SLOT_BASE);
+            let funded = client != u64::MAX
+                && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, CLIENT_BUDGET) == 0
+                && cap_grant(PROC_SLOT_BASE, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
+                && syscall3(SYS_RESUME, PROC_SLOT_BASE, 0, 0) == 0;
+            if client == u64::MAX || !funded {
                 root_status = 1;
                 print(" spawn: FEHLER\n");
             } else {
@@ -2076,6 +2099,9 @@ pub extern "C" fn _start() -> ! {
                 root_status = 1;
             }
             if !cleanup_check() {
+                root_status = 1;
+            }
+            if !heap_growth_check() {
                 root_status = 1;
             }
             // Always stop a started server, even if the test failed — a
@@ -2237,6 +2263,76 @@ fn run_child(env: &[u8], budget: u64, grants: &[(u64, u64)]) -> u64 {
     let code = wait_pid(CLEAN_PROC_SLOT);
     syscall3(SYS_CAP_DELETE, CLEAN_PROC_SLOT, 0, 0);
     if ok { code } else { u64::MAX }
+}
+
+/// Processes the spawner holds at once: 40 kernel stacks of 32 KiB = 1.25
+/// MiB, more than the whole fixed heap had until 0.42.
+const GROW_PROCS: u64 = 40;
+const SPAWNER_SLOT0: u64 = 10;
+/// A kernel stack, what each SPAWN costs the spawner (KSTACK_COST).
+const KSTACK_COST: u64 = 32 * 1024;
+
+/// Spawn up to GROW_PROCS suspended children at once, then kill and reap
+/// them all. Exit code: the peak kernel-heap size in KiB if all could be
+/// created, else 10000 + how many could (the budget ran out).
+fn spawner_child() -> ! {
+    let mut made = 0;
+    while made < GROW_PROCS && spawn(SPAWN_SUSPENDED, SPAWNER_SLOT0 + made) != u64::MAX {
+        made += 1;
+    }
+    let peak = sysinfo(11);
+    for i in 0..made {
+        kill(SPAWNER_SLOT0 + i, 9);
+        wait_pid(SPAWNER_SLOT0 + i);
+        syscall3(SYS_CAP_DELETE, SPAWNER_SLOT0 + i, 0, 0);
+    }
+    exit(if made == GROW_PROCS { peak / 1024 } else { 10_000 + made });
+}
+
+/// The kernel heap grows on demand and shrinks back (0.43); creating
+/// processes costs budget, so the growth is bounded by authority.
+fn heap_growth_check() -> bool {
+    print(" Kernel-Heap-Check: ");
+    print_u64(GROW_PROCS);
+    print(" Prozesse gleichzeitig (je 32 KiB Kernel-Stack)\n");
+    let size0 = sysinfo(11);
+    let budget = GROW_PROCS * KSTACK_COST + 64 * 1024;
+    // Warm-up round: the first one grows the kernel's process table for good
+    // (a Vec's capacity); then, as in the cleanup check, a leaker, because
+    // the newest child's record lives until the next spawn. A second round
+    // must leave everything exactly as the baseline.
+    let warm_kib = run_child(b"XERNEL_ROLE=spawner\0\0", budget, &[]);
+    let _ = run_child(b"XERNEL_ROLE=leaker\0\0", CLEAN_BUDGET, &[]);
+    let before = snapshot();
+    let peak_kib = run_child(b"XERNEL_ROLE=spawner\0\0", budget, &[]);
+    // Too little budget: the 4th spawn must be refused (3 x 32 KiB fit).
+    let poor = run_child(b"XERNEL_ROLE=spawner\0\0", 3 * KSTACK_COST + 4096, &[]);
+    // Reap the spawners' own records and stacks.
+    let _ = run_child(b"XERNEL_ROLE=leaker\0\0", CLEAN_BUDGET, &[]);
+    let size1 = sysinfo(11);
+    let after = snapshot();
+    print("   Heap-Groesse: ");
+    print_u64(size0 / 1024);
+    print(" KiB -> Spitze ");
+    print_u64(peak_kib);
+    print(" KiB -> ");
+    print_u64(size1 / 1024);
+    print(" KiB\n   mit 100 KiB Budget: ");
+    if poor > 10_000 {
+        print_u64(poor - 10_000);
+        print(" Prozesse, dann verweigert\n");
+    } else {
+        print("NICHT verweigert\n");
+    }
+    let labels = ["RAM belegt (Bytes)", "Endpoints", "Notifications", "Frame-Objekte", "lebende Prozesse", "Budget (Bytes)", "Kernel-Heap (Bytes)"];
+    for (i, l) in labels.iter().enumerate() {
+        if after[i] != before[i] {
+            print_row(l, before[i], after[i]);
+        }
+    }
+    let ok = warm_kib > 1024 && warm_kib < 10_000 && peak_kib > 1024 && peak_kib < 10_000 && size1 == size0 && poor == 10_003 && after == before;
+    print(if ok { "   Kernel-Heap — ok (gewachsen, zurueckgegeben, Budget-begrenzt)\n" } else { "   Kernel-Heap — FEHLER\n" });
+    ok
 }
 
 fn print_row(label: &str, before: u64, after: u64) {
