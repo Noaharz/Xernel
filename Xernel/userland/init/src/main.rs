@@ -937,6 +937,20 @@ fn cap_demo() -> bool {
     ok
 }
 
+/// SMP stage 1 (0.47): every CPU the machine has must have reached
+/// Xernel's code (and be parked there).
+fn smp_check() -> bool {
+    let present = sysinfo(3);
+    let online = sysinfo(12);
+    print(" CPUs: ");
+    print_u64(online);
+    print(" von ");
+    print_u64(present);
+    let ok = online == present && present >= 1;
+    print(if ok { " laufen Xernel-Code (Zweitkerne geparkt) — ok\n" } else { " — FEHLER (Zweitkern nicht angekommen)\n" });
+    ok
+}
+
 /// The wall clock (0.45): the firmware's date at boot is there; only the
 /// holder of the `Clock` cap may set it, and it keeps running from there.
 fn wallclock_check() -> bool {
@@ -2072,7 +2086,7 @@ pub extern "C" fn _start() -> ! {
 
     dma_demo();
     cap_list();
-    let caps_ok = cap_demo() && wallclock_check();
+    let caps_ok = cap_demo() && wallclock_check() && smp_check();
 
     // Exit status of the root = verdict of the boot test (see kernel exit path).
     let mut root_status = if caps_ok { 0 } else { 1 };

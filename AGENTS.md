@@ -64,6 +64,7 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
     arch/aarch64/  AArch64-HAL (seit 0.39): mmu, trap (Vektoren, svc,
                    Kontextwechsel), gic (GICv3 + Timer), uart (PL011)
     arch/riscv64   nur Stub (unimplemented)
+    smp.rs         Zweitkerne starten (seit 0.47, Stufe 1: sie parken)
   libs/
     xabi/          die ABI-KONSTANTEN, von Kernel UND Userland geteilt
                    (z. B. CapType lebt in xabi/src/cap.rs)
@@ -436,6 +437,11 @@ nicht pushen, melden.
   den Kontext wechselt, muss das auch tun.
 - **Code-Seiten auf Arm:** wer Code in User-Seiten schreibt, muss danach den
   I-Cache synchronisieren (`vspace_map` mit `executable` tut das).
+- **SMP ist erst Stufe 1 (seit 0.47).** Die Zweitkerne laufen auf Limines
+  Seitentabellen und Stack, melden sich und parken mit gesperrten
+  Interrupts. Sie dürfen nie Kernel-Zustand (SCHED, Heap, Endpoints)
+  anfassen, solange es kein Locking und keine Daten pro CPU gibt — der ganze
+  Kernel nimmt noch an, dass genau eine CPU ihn ausführt.
 - **Arbeitsverzeichnis driftet** nach `git`-Befehlen zur Repo-Wurzel → Cargo
   findet `Cargo.toml` nicht. Immer mit `cd <repo>/Xernel &&` absichern.
 - **Versionsnummern divergieren:** GitHub-Release-Versionen ≠ interne Phasen-

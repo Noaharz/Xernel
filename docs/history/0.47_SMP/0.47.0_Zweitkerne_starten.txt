@@ -1,0 +1,103 @@
+================================================================================
+0.47.0 — SMP STUFE 1: DIE ZWEITKERNE STARTEN
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Alle CPUs der Maschine fuehren Xernel-Code aus, auf x86_64 und
+               AArch64. Jeder Zweitkern bekommt ueber Limine einen
+               Einsprungpunkt, meldet sich beim Kernel und parkt dann mit
+               gesperrten Interrupts. SYSINFO(12) meldet, wie viele CPUs
+               angekommen sind. Geplant wird weiter auf einer CPU — das ist
+               ausdruecklich nur die erste Stufe.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV (UND WARUM NUR STUFE 1)
+--------------------------------------------------------------------------------
+
+Jede Maschine, auf der Xernel laufen soll, hat mehrere Kerne; bis 0.46
+lag alles ausser dem ersten brach. Echtes SMP-Scheduling ist aber kein
+Schalter: der ganze Kernel beruht heute auf der Annahme "eine CPU, ein
+Syscall laeuft mit gesperrten Interrupts bis zum Ende". Darauf verlassen
+sich SCHED, die Endpoint- und Notification-Tabellen, der Heap, das Blockieren
+ohne verlorenes Wecken, das Abbauen von Adressraeumen.
+
+Darum in Stufen. Stufe 1 ist der Teil, den jede spaetere braucht und der
+fuer sich pruefbar ist: kommen die Zweitkerne auf beiden Architekturen
+ueberhaupt im Kernel an? Ohne das ist jede weitere Arbeit Blindflug.
+Gleichzeitig darf diese Stufe keine der bestehenden Annahmen brechen — die
+Kerne fassen nach ihrer Meldung nichts mehr an.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. kernel/src/smp.rs (neu): ONLINE-Zaehler (Startwert 1, der Startkern),
+   arrived() fuer die Zweitkerne, start(): arch::start_secondary_cpus()
+   aufrufen und hoechstens eine Sekunde (kalibrierte Uhr) warten, bis alle
+   gemeldet sind; Ausgabe "[xernel] smp: n/m CPUs ...".
+
+2. HAL: start_secondary_cpus() geht durch Limines MP-Antwort und ruft fuer
+   jeden Kern ausser dem Startkern MpInfo::bootstrap(secondary_entry, 0)
+   (x86_64: lapic_id != bsp_lapic_id; AArch64: mpidr != bsp_mpidr).
+   secondary_entry laeuft auf Limines Seitentabellen (die den Kernel und
+   seine .bss abbilden; ihr Speicher ist "bootloader reclaimable" und wird
+   vom Frame-Allocator nicht vergeben) und Limines Stack, zaehlt ONLINE hoch
+   und parkt: x86 "cli; hlt", Arm "msr daifset, #0xf; wfi" in einer Schleife.
+   riscv64: 0 Kerne gestartet.
+
+3. SYSINFO(12) = CPUS_ONLINE (xabi::nr::info). init prueft beim Boot:
+   angekommen == vorhanden.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+x86_64 (QEMU -smp 2):
+[xernel] smp: 2/2 CPUs laufen Xernel-Code (Zweitkerne geparkt)
+ CPUs: 2 von 2 laufen Xernel-Code (Zweitkerne geparkt) — ok
+   [libctest] 206/206 Pruefungen bestanden
+xtask: boot-test PASSED
+
+AArch64 (QEMU virt, cortex-a72, -smp 2): dieselben Zeilen, PASSED.
+
+Gegenprobe: der Zweitkern bekommt keinen Einsprungpunkt ->
+[xernel] smp: 1/2 CPUs laufen Xernel-Code (Zweitkerne geparkt)
+ CPUs: 1 von 2 — FEHLER (Zweitkern nicht angekommen)
+boot-test FAILED
+
+
+--------------------------------------------------------------------------------
+GRENZEN (was fuer echtes SMP fehlt)
+--------------------------------------------------------------------------------
+
+- Kein Scheduling auf den Zweitkernen; sysconf(_SC_NPROCESSORS_ONLN)
+  bleibt 1, weil nur so viele Kerne Programme ausfuehren.
+- Daten pro CPU: der aktuelle Prozess (s.current), der Kernel-Stack fuer
+  Syscalls (KSTACK_TOP auf Arm, TSS.rsp0 auf x86), GDT/TSS pro Kern.
+- Timer pro Kern (LAPIC bzw. Arm-Generic-Timer am GIC-Redistributor des
+  Kerns) und Interrupts zwischen Kernen (IPIs).
+- Locking: die heutige Korrektheit stammt aus "ein Syscall laeuft mit
+  gesperrten Interrupts"; mit mehreren Kernen braucht es echte Sperren
+  (mindestens eine grosse Kernel-Sperre als Zwischenstufe).
+- TLB-Abgleich: wird eine Abbildung entfernt oder ein Adressraum abgebaut,
+  muessen andere Kerne, die ihn aktiv haben, ihre TLBs leeren.
+- Die Zweitkerne laufen auf Limines Seitentabellen; fuer Stufe 2 brauchen
+  sie die des Kernels.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/smp.rs            -> neu: ONLINE, arrived, start
+Xernel/kernel/src/main.rs           -> mod smp, smp::start() nach dem Timer
+Xernel/kernel/src/arch/{x86_64,aarch64}/mod.rs -> start_secondary_cpus,
+                                       secondary_entry
+Xernel/kernel/src/arch/riscv64/mod.rs, arch/mod.rs -> Stub, Export
+Xernel/kernel/src/syscall.rs        -> SYSINFO(12), 0.47.0
+Xernel/libs/xabi/src/nr.rs          -> info::CPUS_ONLINE
+Xernel/userland/init/src/main.rs    -> smp_check
+docs/book/src/{status,syscalls}.md, AGENTS.md

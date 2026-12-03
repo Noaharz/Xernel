@@ -149,6 +149,9 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   `sleep`/`usleep`; `errno` pro Thread; Heap, Datei-Sitzung und Slot-Vergabe
   sind threadsicher. Ein hängender Boot-Test bricht nach 300 s mit `FAILED`
   ab (`XERNEL_TEST_TIMEOUT`).
+- **Mehrere Kerne, Stufe 1 (seit 0.47):** alle CPUs der Maschine starten
+  und führen Xernel-Code aus (x86_64 und AArch64, je 2 von 2 im Test);
+  danach parken die Zweitkerne. Geplant wird weiter auf einer CPU.
 - **Rückstau beim Senden (seit 0.46):** eine Endpoint-Warteschlange hält
   höchstens 64 gesendete Nachrichten. Ein Sender, den niemand liest, wartet,
   statt den Kernel-Speicher zu füllen; `SEND_TIMEOUT` begrenzt das Warten
@@ -289,6 +292,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.47.0 SMP Stufe 1 | **Zweitkerne starten:** über Limines MP-Antwort bekommt jeder Zweitkern einen Einsprungpunkt, meldet sich (`smp::arrived`) und parkt mit gesperrten Interrupts; der Kernel wartet höchstens 1 s; `SYSINFO(12)` = CPUs, die Xernel-Code erreicht haben; init prüft online == vorhanden. Noch kein Scheduling auf mehreren Kernen |
 | 0.46.0 Rückstau | **Send-Backpressure:** ein Endpoint hält höchstens 64 gesendete Nachrichten; `SEND` auf einen vollen wartet echt (`BlockReason::Space`), geweckt vom Empfänger, der eine nimmt, oder vom Tod des Endpoints (dann Fehler); `SEND_TIMEOUT` (63, 0 = nur versuchen); xlibc `xernel_send_timeout`, `XERNEL_QUEUE_MAX`. Vorher wuchs die Warteschlange ohne Grenze im Kernel-Heap |
 | 0.45.0 Wanduhr | **Datum und Uhrzeit:** `REALTIME` (61) liest, `REALTIME_SET` (62) stellt — gated durch den neuen Cap-Typ `Clock` (14, Root in Slot 63); Startwert aus Limines Datum beim Boot (BIOS-CMOS bzw. UEFI `GetTime`); xlibc `CLOCK_REALTIME`, `clock_settime`, `time`, `gettimeofday`, `gmtime(_r)`, `localtime(_r)` (= UTC), `timegm`, `mktime`, `difftime` |
 | 0.44.0 argv | **Argumente beim Start:** der Startblock (`SPAWN_ENV`) trägt nach dem Environment und seinem leeren Abschluss-Eintrag die Argumente — abwärtskompatibel, kein neuer Syscall, der Kernel bleibt inhaltsblind; `xstd::env::args`/`build`; xlibc `_start` baut `argc/argv`, `xernel_spawnv`; init gibt libctest und Apps ihren Image-Namen als `argv[0]` |
@@ -320,7 +324,8 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   zuerst einen DTB-/ACPI-Leser.
 - QEMU muss mit `highmem=off` laufen (ECAM unter 1 GiB); xtask tut das.
 - Kein Framebuffer, keine Tastatur: Eingabe kommt über den PL011.
-- Wie auf x86 läuft der Kernel auf **einer** CPU, auch wenn mehrere da sind.
+- Wie auf x86 plant der Kernel nur auf **einer** CPU; die anderen werden seit
+  0.47 gestartet und erreichen Xernel-Code, bleiben aber geparkt.
 - RISC-V ist weiterhin nur ein Stub.
 
 ## Noch offen
@@ -340,6 +345,12 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   16); der Server pollt die Netzwerkkarte im Millisekundentakt
 - **Blocktreiber pollt** (kein Interrupt-Cap bis jetzt), nur das alte
   virtio-Interface (I/O-Port), eine Anfrage zur Zeit
+- **SMP nur Stufe 1 (0.47):** die Zweitkerne starten und melden sich, dann
+  parken sie. Für echtes Mehrkern-Scheduling fehlen: Daten pro CPU (aktueller
+  Prozess, Kernel-Stack, TSS/GDT auf x86), Timer pro Kern (LAPIC bzw.
+  GIC-Redistributor), Locking statt "Syscalls laufen mit gesperrten
+  Interrupts", TLB-Abgleich zwischen Kernen (Shootdown bei Unmap/Abbau),
+  eigene Seitentabellen für die Zweitkerne statt Limines
 - **Kein Revoke und kein Unmap:** eine Cap lässt sich nur in den eigenen Slots
   löschen, nicht in fremden zurücknehmen; geteilte Abbildungen bleiben, bis
   der Adressraum endet (die Fenster-Adressen werden nicht wiederverwendet)

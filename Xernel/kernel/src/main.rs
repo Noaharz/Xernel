@@ -37,6 +37,7 @@ mod panic;
 mod process;
 mod sched;
 mod serial;
+mod smp;
 mod syscall;
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +57,7 @@ extern "C" fn kmain() -> ! {
     mm::init_early_heap();
     mm::init_frames();
     arch::enable_interrupts();
+    smp::start();
 
     println!(
         "[xernel] hello, xernel — arch={}, build={}",

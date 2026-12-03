@@ -152,6 +152,32 @@ pub fn boot_unix_time() -> Option<i64> {
     DATE_AT_BOOT.response().map(|r| r.timestamp).filter(|&t| t > 0)
 }
 
+/// Hand every secondary CPU Limine parked an entry point (SMP stage 1,
+/// 0.47); the number started.
+pub fn start_secondary_cpus() -> u64 {
+    let Some(r) = MP.response() else {
+        return 0;
+    };
+    let mut n = 0;
+    for cpu in r.cpus() {
+        if cpu.mpidr != r.bsp_mpidr {
+            cpu.bootstrap(secondary_entry, 0);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Where a secondary CPU starts (on Limine's page tables and stack, which
+/// map the kernel): report in, then park with interrupts off for good.
+unsafe extern "C" fn secondary_entry(_info: &limine::mp::MpInfo) -> ! {
+    crate::smp::arrived();
+    loop {
+        // SAFETY: masking interrupts and halting touches no memory.
+        unsafe { core::arch::asm!("msr daifset, #0xf", "wfi", options(nomem, nostack)) };
+    }
+}
+
 pub fn cpu_count() -> u64 {
     MP.response().map_or(1, |r| r.cpus().len() as u64)
 }

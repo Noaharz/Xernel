@@ -124,6 +124,9 @@ pub mod info {
     pub const KERNEL_HEAP_USED: u64 = 10;
     /// Bytes the kernel heap spans (grows on demand since 0.43).
     pub const KERNEL_HEAP_SIZE: u64 = 11;
+    /// CPUs that reached Xernel's code (since 0.47; the secondaries are
+    /// parked, nothing is scheduled on them yet).
+    pub const CPUS_ONLINE: u64 = 12;
 }
 
 /// Keys for `SYSINFO_STR(which, buf, len)`.

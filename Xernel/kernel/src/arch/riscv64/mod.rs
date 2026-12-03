@@ -104,6 +104,10 @@ pub fn timer_ticks() -> u64 {
     0
 }
 
+pub fn start_secondary_cpus() -> u64 {
+    0
+}
+
 pub fn boot_unix_time() -> Option<i64> {
     None
 }
