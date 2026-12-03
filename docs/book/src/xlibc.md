@@ -65,9 +65,12 @@ wörtlich ausgegeben.
   pro Prozess. Kein Arbeitsverzeichnis (`getcwd` = "/", relative Pfade ab "/"),
   keine Rechte (`mode` wird ignoriert), keine Zeitstempel, kein `rename`.
 - **Streams** sind ungepuffert; `fflush` ist ein No-op.
-- **argv:** Xernel transportiert noch keine Argumente. `argc == 1`,
-  `argv[0] == ""`. Das Environment kommt aus `SPAWN_ENV` (`getenv`, `environ`,
-  drittes `main`-Argument).
+- **argv (seit 0.44):** `main` bekommt die Argumente, die der Elternprozess
+  mit `xernel_spawnv` geschickt hat (auch leere Strings). Ohne Argumente
+  (`xernel_spawn`, alte Aufrufer) gilt `argc == 1`, `argv[0] == ""`. init
+  gibt libctest und `--app`-Programmen ihren Image-Namen als `argv[0]`. Das
+  Environment kommt aus `SPAWN_ENV` (`getenv`, `environ`, drittes
+  `main`-Argument).
 - **Exit-Status:** nur die unteren 8 Bit erreichen den Elternprozess
   (`WAIT_PID`). Ein Absturz bleibt davon unterscheidbar (`256`).
 - **errno:** präzise, wo xlibc den Grund selbst kennt; `EIO`, wenn der Kernel
@@ -89,7 +92,7 @@ Damit C-Code keine rohen Syscalls absetzt und nicht am Register-ABI hängt:
 | Header | Inhalt |
 |---|---|
 | `xernel/ipc.h` | `xernel_slot_alloc/free`, `xernel_endpoint_new`, `xernel_send`, `xernel_call`, `xernel_recv`, `xernel_reply`, `xernel_cap_mint`, `struct xernel_msg` (Wort + 104 Bytes); seit 0.37 `xernel_recv_timeout` (`ETIMEDOUT`, `XERNEL_FOREVER`), `xernel_notification_new`, `xernel_notify_signal`, `xernel_notify_wait`, `xernel_bind` (poll über viele Endpunkte); seit 0.38 `xernel_call_timeout` und `EPIPE`, wenn niemand antworten wird (Server tot), `xernel_endpoint_alive`; Namensdienst: `xernel_name_register/lookup/unregister` |
-| `xernel/proc.h` | `xernel_spawn(image, envp, XERNEL_SPAWN_SUSPENDED, &proc)`, `xernel_resume`, `xernel_wait`, `xernel_kill`, `xernel_cap_grant`; seit 0.38 `xernel_budget_split` + `XERNEL_BUDGET_SLOT` (Budget an Kinder weitergeben) |
+| `xernel/proc.h` | `xernel_spawn(image, envp, XERNEL_SPAWN_SUSPENDED, &proc)`, seit 0.44 `xernel_spawnv(image, argv, envp, flags, &proc)`, `xernel_resume`, `xernel_wait`, `xernel_kill`, `xernel_cap_grant`; seit 0.38 `xernel_budget_split` + `XERNEL_BUDGET_SLOT` (Budget an Kinder weitergeben) |
 | `xernel/crashd.h` | `xernel_crashd_install(name, version)`: beim Absturzdienst anmelden — ein Absturz wird zu `/var/crash/<name>-<pid>.txt` |
 | `xernel/fault.h` | `xernel_fault_set` (Supervisor), `xernel_fault_watch_self` (Selbstanmeldung), `xernel_fault_parse`, `xernel_fault_info`, `struct xernel_fault` |
 
@@ -139,5 +142,5 @@ per `SPAWN`/`SPAWN_ENV` mit diesem Index.
 `setjmp`/`longjmp`, `math.h`, Locale/`wchar`. Sockets: nur TCP-Clients —
 kein `bind`/`listen`/`accept`, kein UDP, kein `poll` auf Sockets, kein DNS
 (`getaddrinfo`); ein Prozess hat eine Netz-Sitzung, ein blockierendes `recv`
-hält andere Threads beim Senden auf. Die nächsten Hebel sind ein
-argv-Transport in `SPAWN` und eine Wanduhr (RTC).
+hält andere Threads beim Senden auf. Der nächste Hebel ist eine
+Wanduhr (RTC).

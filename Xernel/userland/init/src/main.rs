@@ -1929,7 +1929,13 @@ fn run_apps() -> bool {
         print(" (Image ");
         print_u64(img);
         print(") starten\n");
-        if !start_child(img, b"XERNEL_NAMES=6\0\0", APP_PROC_SLOT, APP_NAMES_BADGE + u64::from(i), APP_BUDGET) {
+        // argv[0] = the image name (startup block: env, empty entry, args).
+        let mut block = [0u8; 32];
+        let head = b"XERNEL_NAMES=6\0\0";
+        block[..head.len()].copy_from_slice(head);
+        block[head.len()..head.len() + n].copy_from_slice(&name[..n]);
+        let blen = head.len() + n + 1;
+        if !start_child(img, &block[..blen], APP_PROC_SLOT, APP_NAMES_BADGE + u64::from(i), APP_BUDGET) {
             print("   app-Start: FEHLER\n");
             all_ok = false;
             break;
@@ -1951,7 +1957,8 @@ fn libc_demo() -> bool {
     print(" xlibc-Demo: libctest.elf (Image ");
     print_u64(img);
     print(") mit Namensdienst-Cap + 4 KiB Budget starten\n");
-    let env = b"XLIBC_GREETING=hallo aus init\0XERNEL_NAMES=6\0\0";
+    // Environment, the empty entry, then argv[0] (startup block, 0.44).
+    let env = b"XLIBC_GREETING=hallo aus init\0XERNEL_NAMES=6\0\0libctest.elf\0";
     let pid = spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, LIBC_PROC_SLOT);
     // A little budget of its own (moved, not copied): enough for endpoints.
     if pid == u64::MAX

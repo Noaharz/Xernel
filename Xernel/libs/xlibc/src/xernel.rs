@@ -394,6 +394,51 @@ pub unsafe extern "C" fn xernel_spawn(
     flags: c_int,
     proc_out: *mut xernel_slot_t,
 ) -> c_long {
+    // SAFETY: forwarded C contract.
+    unsafe { xernel_spawnv(image, core::ptr::null(), envp, flags, proc_out) }
+}
+
+/// Length of a NULL-terminated string array and the bytes its strings need
+/// (each with its NUL).
+unsafe fn strv_size(v: *const *const c_char) -> (usize, usize) {
+    let (mut n, mut bytes) = (0, 0);
+    // SAFETY: C contract — NULL or a NULL-terminated array of strings.
+    unsafe {
+        while !v.is_null() && !(*v.add(n)).is_null() {
+            bytes += cstr_len(*v.add(n)) + 1;
+            n += 1;
+        }
+    }
+    (n, bytes)
+}
+
+/// Copy the strings of `v` (each with its NUL) to `dst`; bytes written.
+unsafe fn strv_copy(v: *const *const c_char, n: usize, dst: *mut u8) -> usize {
+    let mut at = 0;
+    for i in 0..n {
+        // SAFETY: C contract as in strv_size; `dst` was sized by it.
+        unsafe {
+            let s = *v.add(i);
+            let l = cstr_len(s);
+            core::ptr::copy_nonoverlapping(s.cast::<u8>(), dst.add(at), l);
+            *dst.add(at + l) = 0;
+            at += l + 1;
+        }
+    }
+    at
+}
+
+/// Like `xernel_spawn`, with an argument vector (since 0.44): the child's
+/// `main` sees `argc`/`argv` as given here. `argv` NULL = none (the child
+/// gets `argc == 1`, `argv[0] == ""`).
+#[no_mangle]
+pub unsafe extern "C" fn xernel_spawnv(
+    image: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    flags: c_int,
+    proc_out: *mut xernel_slot_t,
+) -> c_long {
     if proc_out.is_null() {
         return fail(errno::EFAULT, -1);
     }
@@ -406,31 +451,19 @@ pub unsafe extern "C" fn xernel_spawn(
         return fail(errno::ENOENT, -1);
     };
     let idx = if flags & XERNEL_SPAWN_SUSPENDED != 0 { idx | nr::SPAWN_SUSPENDED } else { idx };
-    // Join envp into "A=1\0B=2\0\0".
-    let mut total = 1usize;
-    let mut n = 0usize;
-    // SAFETY: C contract — envp is NULL or a NULL-terminated array of strings.
-    unsafe {
-        while !envp.is_null() && !(*envp.add(n)).is_null() {
-            total += cstr_len(*envp.add(n)) + 1;
-            n += 1;
-        }
-    }
+    // The startup block: "A=1\0B=2\0" "\0" "arg0\0arg1\0" (xstd::env).
+    // SAFETY: forwarded C contract.
+    let ((ne, eb), (na, ab)) = unsafe { (strv_size(envp), strv_size(argv)) };
+    let total = eb + 1 + ab;
     let block = crate::malloc::malloc(total).cast::<u8>();
     if block.is_null() {
         return -1;
     }
-    let mut at = 0usize;
     // SAFETY: `block` holds `total` bytes, exactly what the strings need.
     unsafe {
-        for i in 0..n {
-            let s = *envp.add(i);
-            let l = cstr_len(s);
-            core::ptr::copy_nonoverlapping(s.cast::<u8>(), block.add(at), l);
-            *block.add(at + l) = 0;
-            at += l + 1;
-        }
+        let at = strv_copy(envp, ne, block);
         *block.add(at) = 0;
+        strv_copy(argv, na, block.add(at + 1));
     }
     let slot = xernel_slot_alloc();
     if slot == NO_CAP {

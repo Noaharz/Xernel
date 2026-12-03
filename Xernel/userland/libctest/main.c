@@ -230,7 +230,8 @@ static void test_malloc(void) {
 }
 
 static void test_env_and_io(int argc, char **argv, char **envp) {
-    check(argc == 1 && argv[0] != 0 && argv[0][0] == 0 && argv[1] == 0, "argc/argv");
+    check(argc == 1 && argv[0] != 0 && strcmp(argv[0], "libctest.elf") == 0 && argv[1] == 0,
+          "argc/argv (argv[0] von init)");
     const char *g = getenv("XLIBC_GREETING");
     check(g != 0 && strcmp(g, "hallo aus init") == 0, "getenv");
     check(getenv("GIBT_ES_NICHT") == 0, "getenv (fehlt) -> NULL");
@@ -368,7 +369,16 @@ static void test_files(void) {
 #define CHILD_EP_SLOT 40
 
 /* Child roles: run instead of the test suite when LIBCTEST_ROLE is set. */
-static int child_role(const char *role) {
+static int child_role(const char *role, int argc, char **argv) {
+    if (strcmp(role, "args") == 0) {
+        /* Exactly what the parent passed, empty strings and spaces included. */
+        static const char *want[] = {"kind", "eins", "", "drei mit leerzeichen"};
+        if (argc != 4 || argv[4] != 0) return 10 + argc;
+        for (int i = 0; i < 4; i++)
+            if (strcmp(argv[i], want[i]) != 0) return 20 + i;
+        return getenv("LIBCTEST_ROLE") ? 0 : 30; /* env still readable */
+    }
+    if (strcmp(role, "noargs") == 0) return argc == 1 && argv[0][0] == 0 && argv[1] == 0 ? 0 : 1;
     if (strcmp(role, "echo") == 0) {
         /* Answer one call: the payload, upper-cased. */
         struct xernel_msg m;
@@ -432,6 +442,19 @@ static void test_native_api(void) {
           "xernel_call: Antwort vom Echo-Kind");
     check(xernel_wait(child) == 0, "Echo-Kind beendet, Exit 0");
     xernel_slot_free(child);
+
+    /* Argument vector (0.44): what xernel_spawnv sends arrives as argv. */
+    char *args_env[] = {"LIBCTEST_ROLE=args", 0};
+    char *args_argv[] = {"kind", "eins", "", "drei mit leerzeichen", 0};
+    pid = xernel_spawnv("libctest.elf", args_argv, args_env, 0, &child);
+    long args_ec = pid > 0 ? xernel_wait(child) : -1;
+    check(args_ec == 0, "xernel_spawnv: argc 4, argv inkl. leerem Argument");
+    if (pid > 0) xernel_slot_free(child);
+    char *noargs_env[] = {"LIBCTEST_ROLE=noargs", 0};
+    pid = xernel_spawn("libctest.elf", noargs_env, 0, &child);
+    check(pid > 0 && xernel_wait(child) == 0, "xernel_spawn ohne argv: argc 1, argv[0] leer");
+    if (pid > 0) xernel_slot_free(child);
+    printf("   [libctest] argv: Kind mit 4 Argumenten (eins leer) -> Exit %ld (0 = alle angekommen), ohne argv argc 1\n", args_ec);
 
     /* Self-registered crash report: the child routes its OWN faults to us. */
     char *crash_env[] = {"LIBCTEST_ROLE=crash_self", 0};
@@ -912,7 +935,7 @@ static void test_network(void) {
 
 int main(int argc, char **argv, char **envp) {
     const char *role = getenv("LIBCTEST_ROLE");
-    if (role) return child_role(role);
+    if (role) return child_role(role, argc, argv);
     printf("   [libctest] C-Programm laeuft auf Xernel (pid %d)\n", getpid());
     atexit(first_registered);
     atexit(second_registered);

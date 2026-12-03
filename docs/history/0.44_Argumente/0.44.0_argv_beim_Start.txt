@@ -1,0 +1,97 @@
+================================================================================
+0.44.0 — ARGV BEIM START: ARGUMENTE IM STARTBLOCK
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Ein Programm bekommt die Argumente, die sein Elternprozess ihm
+               mitgibt: main(argc, argv, envp) mit echten Werten, auch leeren
+               Strings. Bis 0.43 sah jedes C-Programm argc == 1, argv[0] == "".
+               Kein neuer Syscall: die Argumente reisen im Startblock von
+               SPAWN_ENV hinter dem Environment.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Fast jedes portierte Programm liest argv: Werkzeuge ihre Optionen, Server
+ihre Konfiguration, Shells die Befehle. Ohne argv ist eine Shell, die
+Programme mit Parametern startet, nicht zu bauen.
+
+Die allgemeine Form: der Kernel transportiert seit 0.18 einen Startblock
+beliebiger Bytes (SPAWN_ENV, GETENVP) und deutet ihn nicht. Die Bedeutung
+ist Userland-Konvention. Also braucht argv keinen Kernel-Mechanismus,
+sondern nur eine Erweiterung der Konvention — und die ist abwaertskompatibel
+moeglich, weil jeder bisherige Leser beim leeren Eintrag aufhoert.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+Format (xstd::env):
+
+    K=V\0 K2=V2\0 \0 arg0\0 arg1\0 ... argN\0
+    |-- Environment --| |-- Argumente bis Blockende --|
+
+Der erste leere Eintrag (NUL am Anfang oder direkt nach einem NUL) beendet
+das Environment. Was danach bis zum Blockende steht, sind die Argumente,
+jedes mit seinem NUL. Weil die Blocklaenge bekannt ist, sind auch leere
+Argumente eindeutig. Ein Block, der nach dem Abschluss endet, hat keine
+Argumente (alle alten Aufrufer).
+
+- xstd::env::args() liest die Argumente (None ohne), xstd::env::build()
+  legt einen Block an.
+- xlibc crt0: _start baut argv aus args(); die Strings bleiben, wo der
+  Kernel sie hingelegt hat, nur das Zeiger-Array ist neu. Ohne Argumente
+  wie bisher argc 1, argv[0] "".
+- xlibc <xernel/proc.h>: xernel_spawnv(image, argv, envp, flags, &proc);
+  xernel_spawn ist jetzt xernel_spawnv mit argv NULL.
+- init gibt libctest und den --app-Programmen ihren Image-Namen als argv[0].
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+   [libctest] argv: Kind mit 4 Argumenten (eins leer) -> Exit 0 (0 = alle angekommen), ohne argv argc 1
+   [libctest] 186/186 Pruefungen bestanden
+xtask: boot-test PASSED
+
+Drei neue Pruefungen: libctest selbst sieht argc 1 und argv[0] ==
+"libctest.elf" (von init); ein per xernel_spawnv gestartetes Kind sieht
+genau {"kind", "eins", "", "drei mit leerzeichen"} und argv[4] == NULL,
+und getenv funktioniert daneben weiter; ein per xernel_spawn (ohne argv)
+gestartetes Kind sieht argc 1 und argv[0] "".
+
+Gegenprobe: args() liefert immer None ->
+   [libctest] FEHLER: argc/argv (argv[0] von init)
+   [libctest] FEHLER: xernel_spawnv: argc 4, argv inkl. leerem Argument
+   boot-test FAILED
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Keine eigene Obergrenze fuer Argumente (kein ARG_MAX, kein
+  sysconf(_SC_ARG_MAX)): es gilt, was SPAWN_ENV fuer den ganzen Block
+  zulaesst.
+- Rust-Programme ueber xstd lesen args() selbst; es gibt (noch) kein
+  std::env::args-Gegenstueck mit Strings.
+- Die Dienste (vfs, names, netstack, crashd) bekommen weiter nur ein
+  Environment.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/libs/xstd/src/lib.rs         -> env::args, env::build
+Xernel/libs/xlibc/src/crt0.rs       -> argv aus dem Startblock
+Xernel/libs/xlibc/src/xernel.rs     -> xernel_spawnv
+Xernel/libs/xlibc/include/xernel/proc.h -> Deklaration
+Xernel/userland/init/src/main.rs    -> argv[0] fuer libctest und Apps
+Xernel/userland/libctest/main.c     -> Rollen args/noargs, drei Pruefungen
+Xernel/kernel/src/syscall.rs        -> 0.44.0
+docs/book/src/{status,syscalls,xlibc}.md, AGENTS.md

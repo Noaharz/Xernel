@@ -10,6 +10,8 @@
  * Process cap lands in *proc. Returns the pid, or -1 + errno (ENOENT: no such
  * image). */
 long xernel_spawn(const char *image, char *const envp[], int flags, xernel_slot_t *proc);
+/* The same with an argument vector (argv NULL = none: argc 1, argv[0] ""). */
+long xernel_spawnv(const char *image, char *const argv[], char *const envp[], int flags, xernel_slot_t *proc);
 int  xernel_resume(xernel_slot_t proc);
 long xernel_wait(xernel_slot_t proc);            /* exit code; 256 = killed by a fault */
 int  xernel_kill(xernel_slot_t proc, int sig);   /* 15 / 9, becomes the exit code */

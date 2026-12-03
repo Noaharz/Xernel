@@ -139,6 +139,42 @@ pub mod env {
         block().split(|&b| b == 0).take_while(|s| !s.is_empty())
     }
 
+    /// The argument vector (since 0.44), or `None` if the parent sent none.
+    ///
+    /// The startup block is `K=V\0 … \0` (the environment, ended by an empty
+    /// entry) optionally followed by `arg0\0 arg1\0 …` up to the block's end.
+    /// Readers that know only the environment stop at the empty entry, so the
+    /// argument section is invisible to them. Arguments may be empty strings;
+    /// their count is fixed by the block length the kernel reports.
+    pub fn args() -> Option<impl Iterator<Item = &'static [u8]>> {
+        let b = block();
+        // The empty entry: a NUL at the start or right after another NUL.
+        let end = (0..b.len()).find(|&i| b[i] == 0 && (i == 0 || b[i - 1] == 0))?;
+        let rest = &b[end + 1..];
+        let body = rest.strip_suffix(&[0])?;
+        Some(body.split(|&c| c == 0))
+    }
+
+    /// Lay out a startup block: environment entries, the empty entry, then
+    /// (if any) the arguments. Bytes written to `out`, `None` if too small.
+    pub fn build(env: &[&[u8]], args: &[&[u8]], out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        let mut put = |s: &[u8]| -> Option<()> {
+            out.get_mut(at..at + s.len())?.copy_from_slice(s);
+            *out.get_mut(at + s.len())? = 0;
+            at += s.len() + 1;
+            Some(())
+        };
+        for e in env {
+            put(e)?;
+        }
+        put(b"")?;
+        for a in args {
+            put(a)?;
+        }
+        Some(at)
+    }
+
     /// Value of `key`, if set.
     pub fn get(key: &[u8]) -> Option<&'static [u8]> {
         vars().find_map(|kv| {
