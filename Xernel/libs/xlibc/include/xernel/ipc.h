@@ -27,7 +27,13 @@ xernel_slot_t xernel_slot_alloc(void);           /* XERNEL_NO_CAP + EMFILE if fu
 void          xernel_slot_free(xernel_slot_t s);  /* drops the cap, frees the slot */
 
 int xernel_endpoint_new(xernel_slot_t *out);      /* needs Untyped budget */
+/* An endpoint queues at most XERNEL_QUEUE_MAX sends (0.46); when full,
+ * xernel_send waits for a receiver to take one (or fails if it dies). */
+#define XERNEL_QUEUE_MAX 64
 int xernel_send(xernel_slot_t ep, uint64_t word, xernel_slot_t cap);
+/* The same, waiting at most timeout_ns for room (0: just try):
+ * -1 + ETIMEDOUT = still full, nothing sent. */
+int xernel_send_timeout(xernel_slot_t ep, uint64_t word, xernel_slot_t cap, uint64_t timeout_ns);
 /* Calls fail with EPIPE when nobody will answer: the endpoint is dead (the
  * process that created it ended) or the receiver died holding the call. */
 int xernel_call(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t cap,

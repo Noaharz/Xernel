@@ -293,6 +293,10 @@ pub const SYS_REALTIME: u64 = 61;
 /// `REALTIME_SET(clock_slot, ns) -> 0` — set the wall clock. Gated by a
 /// `Clock` capability in `clock_slot` (the root has one in slot 63).
 pub const SYS_REALTIME_SET: u64 = 62;
+/// `SEND_TIMEOUT(ep_slot, word, cap_slot, timeout_ns) -> 0 | 1` — `SEND`
+/// with a limit on how long to wait for room (since 0.46): 1 = the queue
+/// stayed full (nothing sent). `0` = just try, `u64::MAX` = forever.
+pub const SYS_SEND_TIMEOUT: u64 = 63;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -328,6 +332,7 @@ const _: () = {
     assert!(SYS_CALL_TIMEOUT == nr::CALL_TIMEOUT && SYS_EP_STATUS == nr::EP_STATUS);
     assert!(SYS_IOPORT_DERIVE == nr::IOPORT_DERIVE);
     assert!(SYS_REALTIME == nr::REALTIME && SYS_REALTIME_SET == nr::REALTIME_SET);
+    assert!(SYS_SEND_TIMEOUT == nr::SEND_TIMEOUT);
 };
 
 // The DMA window [0x6000_0000, 0x7000_0000) and the shared-frame window
@@ -352,7 +357,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.45.0";
+const KERNEL_VERSION: &str = "0.46.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -392,7 +397,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_PORT_IN => sys_port_in(args[0] as u16, args[1] as u8),
         SYS_PORT_OUT => sys_port_out(args[0] as u16, args[1] as u8, args[2] as u32),
         SYS_CAP_IDENTIFY => sys_cap_identify(args[0], args[1]),
-        SYS_SEND => sys_send(args[0], args[1], args[2]),
+        SYS_SEND => sys_send(args[0], args[1], args[2], u64::MAX),
+        SYS_SEND_TIMEOUT => sys_send(args[0], args[1], args[2], args[3]),
         SYS_RECV => sys_recv(args[0], args[1], args[2]),
         SYS_SPAWN => crate::process::spawn(args[0], args[1]).unwrap_or(u64::MAX),
         SYS_SIGNAL => sys_signal(args[0], args[1]),
@@ -714,7 +720,10 @@ fn sys_cap_identify(slot: u64, out_ptr: u64) -> u64 {
 /// Send `word` (and optionally the capability in `cap_slot`) over the endpoint
 /// named by the `Endpoint` cap in `ep_slot`. Non-blocking — the message waits in
 /// the endpoint queue for a receiver.
-fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
+/// Since 0.46 an endpoint holds at most `QUEUE_MAX` plain messages; on a
+/// full one the sender blocks (`Space`) until a receiver takes one, the
+/// endpoint dies (-> `u64::MAX`) or `timeout_ns` passes (-> 1, nothing sent).
+fn sys_send(ep_slot: u64, word: u64, cap_slot: u64, timeout_ns: u64) -> u64 {
     let Some((id, badge)) = crate::process::current_endpoint(ep_slot as usize) else {
         println!("[cap] DENY send (no Endpoint capability in slot {ep_slot})");
         return u64::MAX;
@@ -731,14 +740,26 @@ fn sys_send(ep_slot: u64, word: u64, cap_slot: u64) -> u64 {
             None => return u64::MAX, // nothing to grant from that slot
         }
     };
-    if crate::endpoint::send(id, word, cap, badge) {
-        // Wake any process parked in RECV on this endpoint — the message is now
-        // waiting for it.
-        crate::endpoint::arrived(id);
-        0
-    } else {
-        u64::MAX
-    }
+    let deadline = deadline_after(timeout_ns);
+    crate::process::set_deadline(deadline);
+    let r = loop {
+        match crate::endpoint::try_send(id, word, cap, badge) {
+            Ok(()) => {
+                // Wake any process parked in RECV on this endpoint — the
+                // message is now waiting for it.
+                crate::endpoint::arrived(id);
+                break 0;
+            }
+            Err(crate::endpoint::SendError::Dead) => break u64::MAX,
+            Err(crate::endpoint::SendError::Full) => {}
+        }
+        if deadline.is_some() && crate::process::deadline_passed() {
+            break 1;
+        }
+        crate::process::block_on(crate::process::BlockReason::Space(id));
+    };
+    crate::process::set_deadline(None);
+    r
 }
 
 /// Receive one message from the endpoint named by the `Endpoint` cap in

@@ -23,6 +23,12 @@ pub const NUM_SEEDED: usize = 4;
 pub const MAX_ENDPOINTS: usize = 256;
 /// Kernel memory one endpoint costs against `Untyped` (queue head + slack).
 pub const COST: u64 = 256;
+/// Plain messages (`SEND`) one endpoint holds at most (since 0.46). A full
+/// queue makes `SEND` wait — backpressure — instead of letting a sender
+/// nobody reads fill kernel memory. Calls are not counted: each thread has at
+/// most one outstanding, and kernel reports (faults) are bounded by the
+/// number of processes.
+pub const QUEUE_MAX: usize = 64;
 /// Bytes of inline payload a message may carry (`xabi::ipc::MSG_DATA`).
 pub const MSG_DATA: usize = xabi::ipc::MSG_DATA;
 
@@ -174,9 +180,31 @@ pub fn cancel(h: u64, pid: u64, seq: u64) -> bool {
     })
 }
 
-/// Enqueue a one-word message (`SEND`, kernel fault reports).
+/// Enqueue a one-word message from the kernel (fault reports): never
+/// refused for space.
 pub fn send(h: u64, word: u64, cap: Option<CapEntry>, badge: u64) -> bool {
     enqueue(h, Message::word(word, cap, badge))
+}
+
+/// Why a user `SEND` could not be queued.
+pub enum SendError {
+    /// [`QUEUE_MAX`] plain messages wait already: try again when one is taken.
+    Full,
+    /// The endpoint is gone (or never existed).
+    Dead,
+}
+
+/// Enqueue a user `SEND`, respecting [`QUEUE_MAX`]. On success the caller
+/// calls [`arrived`].
+pub fn try_send(h: u64, word: u64, cap: Option<CapEntry>, badge: u64) -> Result<(), SendError> {
+    with(|t| {
+        let e = slot(t, h).ok_or(SendError::Dead)?;
+        if e.q.iter().filter(|m| m.caller.is_none()).count() >= QUEUE_MAX {
+            return Err(SendError::Full);
+        }
+        e.q.push_back(Message::word(word, cap, badge));
+        Ok(())
+    })
 }
 
 /// Enqueue any message. Returns false if `h` is invalid or dead. The caller then
@@ -222,7 +250,10 @@ pub fn bind(h: u64, to: Option<(u64, u64)>) -> bool {
     }
 }
 
-/// Try to dequeue one message from endpoint `h`.
+/// Try to dequeue one message from endpoint `h`. Taking one makes room:
+/// senders waiting for space are woken.
 pub fn try_recv(h: u64) -> Option<Message> {
-    with(|t| slot(t, h)?.q.pop_front())
+    let m = with(|t| slot(t, h)?.q.pop_front())?;
+    crate::process::wake(crate::process::BlockReason::Space(h));
+    Some(m)
 }

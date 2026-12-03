@@ -123,6 +123,18 @@ pub extern "C" fn xernel_send(ep: xernel_slot_t, word: u64, cap: xernel_slot_t) 
     kernel(ipc::send(ep, word, cap))
 }
 
+/// `xernel_send` that waits at most `timeout_ns` for room when the
+/// endpoint's queue is full (0: just try). -1 + `ETIMEDOUT`: still full,
+/// nothing sent; -1 + `EPERM`: no endpoint, or it died.
+#[no_mangle]
+pub extern "C" fn xernel_send_timeout(ep: xernel_slot_t, word: u64, cap: xernel_slot_t, timeout_ns: u64) -> c_int {
+    match ipc::send_timeout(ep, word, cap, (timeout_ns != XERNEL_FOREVER).then_some(timeout_ns)) {
+        Ok(true) => 0,
+        Ok(false) => fail(errno::ETIMEDOUT, -1),
+        Err(_) => fail(errno::EPERM, -1),
+    }
+}
+
 /// `CALL`: send `*m` (+ `cap`), wait for the reply (written to `*m`). A cap in
 /// the reply is stored in a fresh slot reported via `recv` (or NO_CAP).
 /// `EPIPE` if nobody will answer (the endpoint or the receiver died).

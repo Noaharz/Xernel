@@ -414,6 +414,15 @@ static int child_role(const char *role, int argc, char **argv) {
             if (strcmp(argv[i], want[i]) != 0) return 20 + i;
         return getenv("LIBCTEST_ROLE") ? 0 : 30; /* env still readable */
     }
+    if (strcmp(role, "epowner") == 0) {
+        /* Hand the parent an endpoint of ours, then end: it dies with us. */
+        xernel_slot_t own;
+        if (xernel_endpoint_new(&own) != 0) return 1;
+        if (xernel_send(CHILD_EP_SLOT, 7, own) != 0) return 2;
+        struct timespec d = {0, 150000000};
+        nanosleep(&d, 0);
+        return 0;
+    }
     if (strcmp(role, "noargs") == 0) return argc == 1 && argv[0][0] == 0 && argv[1] == 0 ? 0 : 1;
     if (strcmp(role, "echo") == 0) {
         /* Answer one call: the payload, upper-cased. */
@@ -707,6 +716,71 @@ static void *send_late(void *arg) {
     return 0;
 }
 
+/* Backpressure (0.46): an endpoint queues at most XERNEL_QUEUE_MAX sends. */
+static xernel_slot_t bp_ep;
+static volatile int bp_sent;
+
+static void *blocked_sender(void *arg) {
+    (void)arg;
+    bp_sent = xernel_send(bp_ep, 1000, XERNEL_NO_CAP) == 0 ? 1 : -1;
+    return 0;
+}
+
+static void test_backpressure(void) {
+    xernel_slot_t ep, child, budget, got = XERNEL_NO_CAP;
+    struct xernel_msg m;
+    check(xernel_endpoint_new(&ep) == 0, "Endpunkt fuer den Rueckstau");
+    bp_ep = ep;
+    int n = 0;
+    errno = 0;
+    while (n < 1000 && xernel_send_timeout(ep, (uint64_t)n, XERNEL_NO_CAP, 0) == 0) n++;
+    check(n == XERNEL_QUEUE_MAX && errno == ETIMEDOUT, "Warteschlange voll nach 64 SENDs");
+    uint64_t t0 = now_ns();
+    errno = 0;
+    int r = xernel_send_timeout(ep, 999, XERNEL_NO_CAP, 30 * 1000000ull);
+    uint64_t waited = now_ns() - t0;
+    check(r == -1 && errno == ETIMEDOUT && waited >= 30 * 1000000ull, "send_timeout wartet 30 ms, sendet nichts");
+
+    pthread_t t;
+    bp_sent = 0;
+    pthread_create(&t, 0, blocked_sender, 0);
+    struct timespec d = {0, 30000000};
+    nanosleep(&d, 0);
+    check(bp_sent == 0, "SEND wartet bei voller Warteschlange");
+    check(xernel_recv(ep, &m, 0, 0) == 0 && m.word == 0, "Empfaenger nimmt eine Nachricht");
+    pthread_join(t, 0);
+    check(bp_sent == 1, "dann kommt der wartende SEND durch");
+    int order = 1;
+    for (uint64_t i = 1; i < XERNEL_QUEUE_MAX; i++)
+        if (xernel_recv(ep, &m, 0, 0) != 0 || m.word != i) order = 0;
+    check(order && xernel_recv(ep, &m, 0, 0) == 0 && m.word == 1000, "Reihenfolge bleibt, der Wartende zuletzt");
+    errno = 0;
+    check(xernel_recv_timeout(ep, &m, 0, 0, 0) == -1 && errno == ETIMEDOUT, "danach leer");
+
+    /* Waiting for room on an endpoint whose owner ends: the send fails. */
+    char *env[] = {"LIBCTEST_ROLE=epowner", 0};
+    long pid = xernel_spawn("libctest.elf", env, XERNEL_SPAWN_SUSPENDED, &child);
+    int up = pid > 0 && xernel_cap_grant(child, ep, CHILD_EP_SLOT) == 0 &&
+             xernel_budget_split(XERNEL_BUDGET_SLOT, 1024, &budget) == 0 &&
+             xernel_cap_grant(child, budget, XERNEL_BUDGET_SLOT) == 0 && xernel_resume(child) == 0;
+    check(up && xernel_recv(ep, &m, &got, 0) == 0 && m.word == 7 && got != XERNEL_NO_CAP,
+          "Kind schickt seinen Endpunkt");
+    n = 0;
+    while (n < 1000 && xernel_send_timeout(got, (uint64_t)n, XERNEL_NO_CAP, 0) == 0) n++;
+    t0 = now_ns();
+    errno = 0;
+    r = xernel_send(got, 1, XERNEL_NO_CAP);
+    waited = now_ns() - t0;
+    check(n == XERNEL_QUEUE_MAX && r == -1 && errno == EPERM && waited > 50 * 1000000ull,
+          "wartender SEND scheitert, wenn der Endpunkt stirbt");
+    check(pid > 0 && xernel_wait(child) == 0, "Endpunkt-Kind beendet");
+    if (pid > 0) xernel_slot_free(child);
+    xernel_slot_free(got);
+    xernel_slot_free(ep);
+    printf("   [libctest] Rueckstau: %d Nachrichten pro Endpunkt, dann wartet SEND (%llu ms, bis der Besitzer starb)\n",
+           XERNEL_QUEUE_MAX, (unsigned long long)(waited / 1000000));
+}
+
 static void test_poll(void) {
     xernel_slot_t a = XERNEL_NO_CAP, b = XERNEL_NO_CAP, n, cap, rep;
     struct xernel_msg m;
@@ -987,6 +1061,7 @@ int main(int argc, char **argv, char **envp) {
     test_native_api();
     test_threads();
     test_poll();
+    test_backpressure();
     test_call_lifetime();
     test_network();
 

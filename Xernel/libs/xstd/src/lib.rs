@@ -245,6 +245,14 @@ pub mod ipc {
         check(unsafe { syscall3(nr::SEND, ep, word, cap_slot) }).map(|_| ())
     }
 
+    /// `send` that waits at most `timeout_ns` for room in a full queue
+    /// (0: just try; since 0.46). `Ok(false)`: still full, nothing sent.
+    pub fn send_timeout(ep: u64, word: u64, cap_slot: u64, timeout_ns: Option<u64>) -> Result<bool> {
+        let t = timeout_ns.unwrap_or(u64::MAX);
+        // SAFETY: no pointers.
+        check(unsafe { super::syscall6(nr::SEND_TIMEOUT, ep, word, cap_slot, t, 0, 0) }).map(|r| r == 0)
+    }
+
     /// Block for one message; a granted cap lands in `dst_slot` (or is dropped
     /// with `NO_CAP`). Returns the word.
     pub fn recv(ep: u64, dst_slot: u64) -> Result<u64> {

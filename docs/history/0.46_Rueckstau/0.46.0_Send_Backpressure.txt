@@ -1,0 +1,105 @@
+================================================================================
+0.46.0 — RUECKSTAU BEIM SENDEN: BEGRENZTE ENDPOINT-WARTESCHLANGEN
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Eine Endpoint-Warteschlange haelt hoechstens 64 gesendete
+               Nachrichten. SEND auf einen vollen Endpoint wartet echt, bis
+               ein Empfaenger eine Nachricht nimmt — oder scheitert, wenn der
+               Endpoint stirbt. SEND_TIMEOUT (63) begrenzt das Warten (0 =
+               nur versuchen). Vorher wuchs die Warteschlange ohne Grenze.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+SEND war "fire and forget": jede Nachricht landete in einer VecDeque im
+Kernel-Heap. Ein Prozess, der an einen Endpoint sendet, den niemand (mehr)
+liest, konnte damit Kernel-Speicher ohne Budget und ohne Grenze verbrauchen.
+Seit 0.43 waechst der Heap — dann frisst so ein Sender den RAM statt "nur"
+1 MiB. Und ein schneller Erzeuger ueberrollt einen langsamen Verbraucher,
+ohne es je zu merken.
+
+Die allgemeine Form ist Rueckstau: der Puffer ist endlich, und wer
+nachschiebt, wartet auf den Verbraucher. Das ist dieselbe Semantik wie
+eine volle Pipe oder ein volles TCP-Fenster — Programme kennen sie.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. kernel/src/endpoint.rs: QUEUE_MAX = 64. try_send() zaehlt die
+   wartenden einfachen Nachrichten (caller == None) und meldet Full oder
+   Dead. CALLs zaehlen nicht (jeder Thread hat hoechstens einen offen),
+   Fehlerberichte des Kernels gehen weiter ueber send() ohne Grenze (es gibt
+   hoechstens einen pro Prozess). try_recv() weckt nach dem Entnehmen die
+   Sender, die auf Platz warten.
+
+2. process.rs: neuer BlockReason::Space(h). Stirbt ein Endpoint
+   (on_group_death -> owner_died), werden auch seine Platz-Warter geweckt;
+   ihr erneuter Versuch sieht Dead und gibt u64::MAX zurueck.
+
+3. syscall.rs: sys_send(ep, word, cap, timeout_ns) — Schleife aus
+   try_send, Fristpruefung und block_on(Space). SEND ruft es ohne Frist,
+   SEND_TIMEOUT (63) mit. Frist nach dem Muster aus 0.37: set_deadline
+   davor, auf jedem Rueckweg set_deadline(None).
+
+4. xstd::ipc::send_timeout, xlibc xernel_send_timeout (ETIMEDOUT = blieb
+   voll) und XERNEL_QUEUE_MAX in <xernel/ipc.h>.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+   [libctest] Rueckstau: 64 Nachrichten pro Endpunkt, dann wartet SEND (157 ms, bis der Besitzer starb)
+   [libctest] 206/206 Pruefungen bestanden
+xtask: boot-test PASSED
+
+Neue Pruefungen (11): genau 64 SENDs passen, der 65. meldet ETIMEDOUT;
+send_timeout(30 ms) wartet wirklich 30 ms und sendet nichts; ein Thread,
+der auf den vollen Endpoint sendet, steht noch nach 30 ms; nimmt der
+Empfaenger eine Nachricht, kommt er durch; die Reihenfolge bleibt (0..63,
+dann die Nachricht des Wartenden); danach ist der Endpoint leer. Ein Kind
+schickt seinen eigenen Endpoint, der Elternprozess fuellt ihn und wartet;
+das Kind endet nach 150 ms -> der wartende SEND scheitert (EPERM) statt
+fuer immer zu haengen.
+
+Gegenproben (je rot):
+  A. Keine Grenze: "FEHLER: Warteschlange voll nach 64 SENDs" und vier
+     Folgefehler.
+  B. try_recv weckt die Sender nicht: der wartende Thread schlaeft fuer
+     immer, "boot-test FAILED (timeout ... guest hung)".
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Die Grenze ist fest (64) und gilt fuer jeden Endpoint gleich; kein
+  Einstellen pro Endpoint.
+- Kein Vorrang: wartende Sender werden alle geweckt, wer zuerst laeuft,
+  bekommt den Platz (kein FIFO unter den Wartenden).
+- Ein Dienst, der an seine Clients SENDet, kann jetzt von einem Client, der
+  nicht liest, aufgehalten werden — Dienste sollten SEND_TIMEOUT(0) oder
+  Reply benutzen.
+- Nachrichten kosten weiter kein Budget; die Grenze ist pro Endpoint, nicht
+  pro Sender (64 x Zahl der Endpoints insgesamt).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/endpoint.rs       -> QUEUE_MAX, try_send, SendError,
+                                       Wecken in try_recv
+Xernel/kernel/src/process.rs        -> BlockReason::Space, Wecken beim Tod
+Xernel/kernel/src/syscall.rs        -> sys_send mit Frist, SEND_TIMEOUT 63,
+                                       0.46.0
+Xernel/libs/xabi/src/nr.rs          -> SEND_TIMEOUT
+Xernel/libs/xstd/src/lib.rs         -> ipc::send_timeout
+Xernel/libs/xlibc/src/xernel.rs, include/xernel/ipc.h -> xernel_send_timeout
+Xernel/userland/libctest/main.c     -> test_backpressure, Rolle epowner
+docs/book/src/{status,syscalls,xlibc}.md, AGENTS.md

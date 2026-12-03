@@ -207,7 +207,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 62).
+     Nimm die nächste freie Nummer (heute zuletzt 63).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -413,6 +413,12 @@ nicht pushen, melden.
   sonst jedes Mal dasselbe Loch).
 - **Format der Daten-Platte** steht zweimal: `servers/vfs/src/store.rs` und
   `simulate_torn_commit` in xtask. Wer das eine ändert, ändert das andere.
+- **`SEND` kann blockieren (seit 0.46).** Ein Endpoint hält höchstens 64
+  gesendete Nachrichten; danach wartet `SEND`, bis jemand empfängt. Wer an
+  sich selbst oder in einer Schleife ohne Empfänger sendet, hängt — dafür
+  gibt es `SEND_TIMEOUT` (0 = nur versuchen). Wer Nachrichten aus einer
+  Warteschlange nimmt, geht über `endpoint::try_recv` (weckt die Sender);
+  Kernel-Meldungen über `endpoint::send` (ohne Grenze).
 - **Nachricht eingereiht → `endpoint::arrived(id)`** statt nur
   `wake(Endpoint)`: nur so wird eine per `EP_BIND` gebundene Notification
   signalisiert.

@@ -80,6 +80,9 @@ pub enum BlockReason {
     Endpoint(u64),
     /// Waiting for bits on notification handle `h` (a blocked `WAIT`).
     Notification(u64),
+    /// `SEND` on a full endpoint `h`: waiting for a receiver to take one
+    /// (or for the endpoint to die). Since 0.46.
+    Space(u64),
     /// Waiting in `CALL` for the reply addressed to process `pid`.
     Reply(u64),
     /// `THREAD_JOIN`: waiting for thread `tid` to finish.
@@ -1152,6 +1155,7 @@ fn on_group_death(tgid: u64) {
     }
     for &id in &dead {
         crate::endpoint::arrived(id);
+        wake(BlockReason::Space(id)); // senders waiting for room: it never comes
     }
     let (notes, notes_cost) = crate::notification::owner_died(tgid);
     for n in notes {

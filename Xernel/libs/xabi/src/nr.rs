@@ -68,6 +68,7 @@ pub const EP_STATUS: u64 = 59;
 pub const IOPORT_DERIVE: u64 = 60;
 pub const REALTIME: u64 = 61;
 pub const REALTIME_SET: u64 = 62;
+pub const SEND_TIMEOUT: u64 = 63;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and
