@@ -88,8 +88,11 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
   servers/names/       der Namensdienst (seit 0.34), Protokoll in
                        libs/xstd/src/names.rs. Images per Name starten
                        (IMAGE_FIND), nie per fester Nummer.
-  servers/  drivers/   sonst noch STUBS (rootserver, netstack, disp, pm,
-                       virtio) — die geplante Mikrokernel-Zerlegung.
+  drivers/virtio/      der virtio-blk-Treiber (seit 0.41): eigener Prozess,
+                       bedient die Daten-Platte als "blk" (Protokoll in
+                       libs/xstd/src/blk.rs); vfs legt /data darauf
+  servers/  drivers/   sonst noch STUBS (rootserver, netstack, disp, pm)
+                       — die geplante Mikrokernel-Zerlegung.
 docs/
   book/src/        mdBook: status.md (Stand), syscalls.md (die ABI) …
   history/0.X_Name/0.X.Y_Name.txt   das chronologische Protokoll
@@ -137,6 +140,11 @@ Hinweise:
   `… run --arch aarch64 --test` (QEMU `virt`, UEFI-Firmware aus der
   QEMU-Installation oder `XERNEL_AARCH64_FW`). Eine Änderung ist erst fertig,
   wenn beide `PASSED` melden.
+- **Zwei Starts pro Test (seit 0.41):** `--test` bootet zweimal auf derselben,
+  vorher genullten Daten-Platte (`target/data.img`). libctest zählt in
+  `/data/boots`; xtask verlangt in der Ausgabe `Startzaehler /data/boots: 1`,
+  dann `: 2`, und schiebt dazwischen einen abgebrochenen Commit unter. Der Test
+  dauert dadurch doppelt so lange. Ohne `--test` bleibt `data.img` erhalten.
 - Der Build braucht **clang** (für `userland/libctest` und `servers/crashd`).
 - **Fremde Programme testen:** `cargo run --package xtask --release -- run --test
   --app <elf>` (mehrfach möglich). init startet sie nach libctest unter dem vollen
@@ -194,7 +202,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 59).
+     Nimm die nächste freie Nummer (heute zuletzt 60).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -383,6 +391,12 @@ nicht pushen, melden.
   - Abgebaut wird erst, wenn der Adressraum nicht aktiv ist: `process::reap()`
     läuft in spawn, wait_pid und kill. Der Boot-Test vergleicht SYSINFO 1, 6–10
     vor und nach 300 Kindern; ein Leck macht ihn rot.
+- **Treiber bekommen nur ihre Ports (seit 0.41):** nie Slot 0 (das ganze
+  I/O-Fenster) weitergeben, sondern per `IOPORT_DERIVE` die Register des
+  Geräts ableiten. Auf Arm vergibt die Firmware I/O-Adressen ab **0x0000** —
+  Port 0 ist dort ein gültiges Gerät, kein „nicht belegt“.
+- **Format der Daten-Platte** steht zweimal: `servers/vfs/src/store.rs` und
+  `simulate_torn_commit` in xtask. Wer das eine ändert, ändert das andere.
 - **Nachricht eingereiht → `endpoint::arrived(id)`** statt nur
   `wake(Endpoint)`: nur so wird eine per `EP_BIND` gebundene Notification
   signalisiert.

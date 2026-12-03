@@ -90,6 +90,7 @@ Register unterscheiden sich.
 | 57 | `EP_BIND` | ep_slot, notif_slot, bits | 0 / `u64::MAX` | Bindet einen Endpunkt an eine Notification: jede dort ankommende Nachricht signalisiert zusätzlich `bits` (≠ 0). Ein `WAIT` deckt so viele Endpunkte ab (`poll`). Schon wartende Nachrichten signalisieren sofort. `notif_slot = u64::MAX` löst die Bindung; eine neue Bindung ersetzt die alte. Braucht beide Caps. |
 | 58 | `CALL_TIMEOUT` | ep_slot, msg_ptr, cap_slot, recv_slot, timeout_ns | 0 / 1 / 2 / `u64::MAX` | `CALL` mit Zeitlimit (`u64::MAX` = keins). 1 = keine Antwort in der Zeit: eine Anfrage, die noch kein Empfänger genommen hat, wird zurückgezogen; eine schon genommene kann noch ausgeführt werden, ihre späte Antwort wird verworfen. 2 = niemand wird antworten (s. `CALL`). |
 | 59 | `EP_STATUS` | ep_slot | 0 / 1 / `u64::MAX` | 1 = der Endpoint ist tot (sein Erzeuger hat geendet), 0 = lebt. Für Register wie den Namensdienst, die veraltete Einträge abräumen. |
+| 60 | `IOPORT_DERIVE` | src_slot, dst_slot, base, count | 0 / `u64::MAX` | Legt in `dst_slot` eine `IoPort`-Cap für die Ports `[base, base+count)` an, abgeleitet aus der `IoPort`-Cap in `src_slot`. Der Bereich muss ganz in der Quelle liegen — Ableiten macht nur **enger**. So gibt ein Elternprozess einem Treiber genau die Register seines Geräts statt des ganzen I/O-Fensters (seit 0.41). |
 
 Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–38, 42–45, 54, 57) prüfen
 eine Capability des aufrufenden Prozesses und liefern `u64::MAX` ohne Wirkung,

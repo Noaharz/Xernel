@@ -202,7 +202,7 @@ fn build_user(workspace: &Path, arch: Arch, release: bool) -> Result<PathBuf> {
     cmd.current_dir(workspace)
         .env("RUSTFLAGS", format!("-C link-arg=-T{}", linker.display()))
         .arg("build")
-        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names"])
+        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names", "--package", "virtio"])
         .arg("--target")
         .arg(&target_json)
         .arg("-Z")
@@ -352,6 +352,8 @@ fn build_iso(
     // The name service (since 0.34): how programs find each other.
     fs_err::copy(user_dir.join("names"), iso_root.join("boot").join("names.elf"))?;
     fs_err::copy(&crashd_elf, iso_root.join("boot").join("crashd.elf"))?;
+    // The virtio-blk driver (since 0.41): its own process, serves "blk".
+    fs_err::copy(user_dir.join("virtio"), iso_root.join("boot").join("virtio.elf"))?;
     // Applications: appN.elf, found by init through IMAGE_FIND.
     let mut cfg = fs_err::read_to_string(workspace.join("boot").join("limine.cfg"))?;
     for (i, app) in apps.iter().enumerate() {
@@ -421,6 +423,86 @@ fn run_qemu(
     apps: &[PathBuf],
 ) -> Result<()> {
     let iso = build_iso(workspace, arch, release, test, init_override, apps)?;
+    if !test {
+        let data = data_disk(workspace, false)?;
+        let status = qemu_command(workspace, arch, &iso, &data, gdb, kvm, false)?.status().context("invoke qemu")?;
+        if !status.success() {
+            bail!("qemu exited with {status}");
+        }
+        return Ok(());
+    }
+    // The boot test runs TWICE on the same data disk, freshly zeroed before
+    // the first: what the first boot stored under /data must be there in the
+    // second. libctest counts its starts in /data/boots.
+    let data = data_disk(workspace, true)?;
+    for boot in 1..=2u32 {
+        eprintln!("xtask: boot-test, Start {boot} von 2 (dieselbe Daten-Platte)");
+        let cmd = qemu_command(workspace, arch, &iso, &data, gdb, kvm, true)?;
+        let (code, output) = run_captured(cmd)?;
+        let success = match arch {
+            Arch::X86_64 => QEMU_TEST_SUCCESS,
+            _ => 0, // semihosting SYS_EXIT passes the code through as is
+        };
+        if code != Some(success) {
+            bail!("boot-test FAILED (qemu exit code {code:?}, Start {boot})");
+        }
+        let want = format!("Startzaehler /data/boots: {boot} ");
+        if !output.contains(&want) {
+            bail!("boot-test FAILED (Start {boot}: \"{}\" fehlt — /data hat den Neustart nicht ueberlebt)", want.trim_end());
+        }
+        eprintln!("xtask: Start {boot}: /data/boots = {boot} — wie erwartet");
+        if boot == 1 {
+            let g = simulate_torn_commit(&data)?;
+            eprintln!(
+                "xtask: abgebrochener Commit simuliert: Generation {} mit falscher Pruefsumme (Inhalt: boots = 99)",
+                g + 1
+            );
+        }
+    }
+    eprintln!("xtask: boot-test PASSED");
+    Ok(())
+}
+
+/// Run QEMU with stdout passed through AND captured, bounded by the test
+/// timeout. Returns the exit code and everything the guest printed.
+fn run_captured(mut cmd: Command) -> Result<(Option<i32>, String)> {
+    use std::io::{Read, Write};
+    cmd.stdout(Stdio::piped());
+    let mut child = cmd.spawn().context("invoke qemu")?;
+    let mut pipe = child.stdout.take().context("qemu stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut out = std::io::stdout();
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let _ = out.write_all(&buf[..n]);
+            let _ = out.flush();
+            all.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    // A hung guest must fail the test, not hang it: bounded wait.
+    let limit = std::time::Duration::from_secs(test_timeout_secs());
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().context("wait for qemu")? {
+            break st;
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("boot-test FAILED (timeout after {} s — guest hung)", limit.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let output = reader.join().unwrap_or_default();
+    Ok((status.code(), output))
+}
+
+fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool, kvm: bool, test: bool) -> Result<Command> {
     let qemu = match arch {
         Arch::X86_64 => "qemu-system-x86_64",
         Arch::Aarch64 => "qemu-system-aarch64",
@@ -428,13 +510,17 @@ fn run_qemu(
     };
     let qemu = which::which(qemu).with_context(|| format!("{qemu} not in PATH"))?;
     let mut cmd = Command::new(qemu);
+    // The data disk: a second virtio-blk device, served by the block driver
+    // process (since 0.41). It comes after disk0, so it is the second
+    // virtio-blk function on the bus.
+    let data_drive = format!("file={},if=none,id=disk1,format=raw", data.display());
     match arch {
         Arch::X86_64 => {
             let disk = ensure_disk(workspace)?;
             // Two CPUs: Xernel schedules on one, but must report both
             // (SYSINFO CPU_COUNT is checked by init's self-test).
             cmd.args(["-M", "q35", "-m", "512M", "-smp", "2", "-cdrom"])
-                .arg(&iso)
+                .arg(iso)
                 .args(["-serial", "stdio", "-no-reboot"])
                 // A virtio-blk disk for the user-space block driver to discover.
                 .arg("-drive")
@@ -443,6 +529,9 @@ fn run_qemu(
                     disk.display()
                 ))
                 .args(["-device", "virtio-blk-pci,drive=disk0"])
+                .arg("-drive")
+                .arg(&data_drive)
+                .args(["-device", "virtio-blk-pci,drive=disk1"])
                 // A virtio-net NIC on QEMU's user-mode (SLIRP) network, for the
                 // user-space network driver. SLIRP answers ARP/ICMP/DHCP for the
                 // gateway offline; `guestfwd` runs `cat` as a TCP echo server at
@@ -481,6 +570,9 @@ fn run_qemu(
                 .arg("-drive")
                 .arg(format!("file={},if=none,id=disk0,format=raw", disk.display()))
                 .args(["-device", "virtio-blk-pci,drive=disk0"])
+                .arg("-drive")
+                .arg(&data_drive)
+                .args(["-device", "virtio-blk-pci,drive=disk1"])
                 .args(["-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:9-cmd:cat"])
                 .args(["-device", "virtio-net-pci,netdev=net0"])
                 .args(["-serial", "stdio", "-no-reboot", "-display", "none"])
@@ -499,42 +591,52 @@ fn run_qemu(
     if gdb {
         cmd.args(["-s", "-S"]);
     }
-    let status = if test {
-        // A hung guest must fail the test, not hang it: bounded wait.
-        let mut child = cmd.spawn().context("invoke qemu")?;
-        let limit = std::time::Duration::from_secs(test_timeout_secs());
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(st) = child.try_wait().context("wait for qemu")? {
-                break st;
-            }
-            if start.elapsed() >= limit {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("boot-test FAILED (timeout after {} s — guest hung)", limit.as_secs());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-    } else {
-        cmd.status().context("invoke qemu")?
+    Ok(cmd)
+}
+
+/// Simulate a commit that crashed before it was complete: into the region
+/// that does NOT hold the newest snapshot, write a header one generation
+/// newer whose checksum does not match, over a payload that parses fine and
+/// says `/data/boots` = 99. A file server that trusted it would count 100.
+/// Format: `servers/vfs/src/store.rs`. Returns the newest valid generation.
+fn simulate_torn_commit(path: &Path) -> Result<u64> {
+    const SECTOR: usize = 512;
+    let mut disk = fs_err::read(path)?;
+    let region = disk.len() / SECTOR / 2 * SECTOR;
+    let header = |r: usize| -> Option<u64> {
+        let h = &disk[r * region..r * region + 32];
+        (&h[..8] == b"XERNFS02").then(|| u64::from_le_bytes(h[8..16].try_into().unwrap()))
     };
-    if test {
-        let success = match arch {
-            Arch::X86_64 => QEMU_TEST_SUCCESS,
-            _ => 0, // semihosting SYS_EXIT passes the code through as is
-        };
-        return match status.code() {
-            Some(code) if code == success => {
-                eprintln!("xtask: boot-test PASSED");
-                Ok(())
-            }
-            other => bail!("boot-test FAILED (qemu exit code {other:?})"),
-        };
+    let (active, gen) = match (header(0), header(1)) {
+        (Some(a), Some(b)) if b > a => (1, b),
+        (Some(a), _) => (0, a),
+        (None, Some(b)) => (1, b),
+        (None, None) => bail!("Daten-Platte ohne Schnappschuss nach Start 1"),
+    };
+    let mut payload = vec![1u8]; // a file
+    payload.extend_from_slice(&5u16.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes()); // parent: /data
+    payload.extend_from_slice(&3u32.to_le_bytes());
+    payload.extend_from_slice(b"boots99\n");
+    let base = (1 - active) * region;
+    disk[base..base + 8].copy_from_slice(b"XERNFS02");
+    disk[base + 8..base + 16].copy_from_slice(&(gen + 1).to_le_bytes());
+    disk[base + 16..base + 24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    disk[base + 24..base + 32].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+    disk[base + SECTOR..base + SECTOR + payload.len()].copy_from_slice(&payload);
+    fs_err::write(path, &disk)?;
+    Ok(gen)
+}
+
+/// The data disk (4 MiB, zeroed when created). `fresh`: recreate it, so a
+/// test starts from an empty disk.
+fn data_disk(workspace: &Path, fresh: bool) -> Result<PathBuf> {
+    let path = workspace.join("target").join("data.img");
+    if fresh || !path.exists() {
+        fs_err::create_dir_all(path.parent().unwrap())?;
+        fs_err::write(&path, vec![0u8; 4 * 1024 * 1024])?;
     }
-    if !status.success() {
-        bail!("qemu exited with {status}");
-    }
-    Ok(())
+    Ok(path)
 }
 
 /// UEFI firmware for QEMU `virt`: `XERNEL_AARCH64_FW` if set, else the edk2

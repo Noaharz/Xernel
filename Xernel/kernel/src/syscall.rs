@@ -282,6 +282,10 @@ pub const SYS_CALL_TIMEOUT: u64 = 58;
 /// that created it (`ENDPOINT_NEW`) has ended. Lets a registry drop stale
 /// entries. `u64::MAX` = no endpoint cap in the slot.
 pub const SYS_EP_STATUS: u64 = 59;
+/// `IOPORT_DERIVE(src_slot, dst_slot, base, count)`: a new `IoPort` cap for a
+/// sub-range of the one in `src_slot` — so a parent hands a driver exactly its
+/// device's registers, not the whole I/O window. Least privilege for ports.
+pub const SYS_IOPORT_DERIVE: u64 = 60;
 
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
@@ -315,6 +319,7 @@ const _: () = {
     assert!(SYS_NOTIFICATION_NEW == nr::NOTIFICATION_NEW && SYS_WAIT_TIMEOUT == nr::WAIT_TIMEOUT);
     assert!(SYS_RECV_TIMEOUT == nr::RECV_TIMEOUT && SYS_EP_BIND == nr::EP_BIND);
     assert!(SYS_CALL_TIMEOUT == nr::CALL_TIMEOUT && SYS_EP_STATUS == nr::EP_STATUS);
+    assert!(SYS_IOPORT_DERIVE == nr::IOPORT_DERIVE);
 };
 
 // The DMA window [0x6000_0000, 0x7000_0000) and the shared-frame window
@@ -339,7 +344,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.40.0";
+const KERNEL_VERSION: &str = "0.41.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -450,6 +455,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_EP_BIND => sys_ep_bind(args[0], args[1], args[2]),
         SYS_CALL_TIMEOUT => sys_call_timeout(args[0], args[1], args[2], args[3], args[4]),
         SYS_EP_STATUS => sys_ep_status(args[0]),
+        SYS_IOPORT_DERIVE => sys_ioport_derive(args[0], args[1], args[2], args[3]),
         SYS_CAP_DELETE => match crate::process::current_cap_delete(args[0] as usize) {
             Some(c) => {
                 crate::process::cap_dropped(Some(c));
@@ -1180,6 +1186,31 @@ fn sys_call_timeout(ep_slot: u64, msg_ptr: u64, cap_slot: u64, recv_slot: u64, t
         }
     }
     if write_msg(msg_ptr, &reply) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_ioport_derive(src_slot: u64, dst_slot: u64, base: u64, count: u64) -> u64 {
+    let Some(src) = crate::process::current_cap_get(src_slot as usize) else {
+        return u64::MAX;
+    };
+    let (Ok(b), Ok(c)) = (u16::try_from(base), u16::try_from(count)) else {
+        return u64::MAX;
+    };
+    // The whole new range must be inside the source cap: a derived cap can
+    // only ever be narrower.
+    let inside = c > 0
+        && src.cap_type == xabi::cap::CapType::IoPort
+        && u32::from(b) + u32::from(c) <= u32::from(u16::MAX) + 1
+        && (src.object >> 16) as u16 <= b
+        && u32::from(b) + u32::from(c) <= u32::from((src.object >> 16) as u16) + u32::from(src.object as u16);
+    if !inside {
+        println!("[cap] DENY ioport_derive {base:#x}+{count:#x} (not inside the source IoPort cap)");
+        return u64::MAX;
+    }
+    if crate::process::current_cap_install(dst_slot as usize, CapEntry::io_port(b, c)) {
         0
     } else {
         u64::MAX

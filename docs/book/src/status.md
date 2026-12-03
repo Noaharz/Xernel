@@ -43,7 +43,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   gespawntes Programm sonst nur das geteilte Endpoint-Paar besitzt und weder
   Datei noch Socket öffnen könnte.
 - **User-Space:** Ring-3-Übergang via `syscall`/`sysret`, ELF-Loader (lädt ein
-  Programm als Limine-Modul), 59 Syscalls (siehe [Syscall-ABI](syscalls.md)).
+  Programm als Limine-Modul), 60 Syscalls (siehe [Syscall-ABI](syscalls.md)).
 - **Mehrere Prozesse** mit isolierten Adressräumen (eigene Page-Tables),
   **preemptiv** verzahnt (timer-getrieben) — plus kooperatives `YIELD`.
 - **Echtes Blockieren (Wait-Queues):** ein Prozess, der auf eine Nachricht
@@ -149,6 +149,14 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   `sleep`/`usleep`; `errno` pro Thread; Heap, Datei-Sitzung und Slot-Vergabe
   sind threadsicher. Ein hängender Boot-Test bricht nach 300 s mit `FAILED`
   ab (`XERNEL_TEST_TIMEOUT`).
+- **Dauerhafte Dateien (seit 0.41):** der virtio-blk-Treiber ist ein eigener
+  Prozess (`drivers/virtio`, veröffentlicht als `"blk"`) und bekommt per
+  `IOPORT_DERIVE` nur die Ports seines Geräts. Der Datei-Server legt `/data`
+  auf diese Platte: jede Änderung ist auf der Platte (mit Flush), bevor die
+  Antwort kommt. Zwei Schnappschuss-Regionen, Kopf zuletzt geschrieben — ein
+  Absturz mitten im Schreiben lässt immer einen vollständigen Stand. Der
+  Boot-Test startet zweimal auf derselben Platte (`/data/boots` muss 1, dann
+  2 sein) und schiebt dazwischen einen abgebrochenen Commit unter.
 - **Aufräumen beim Prozesstod (seit 0.40):** was ein Prozess hatte, kommt
   zurück — sein Adressraum (Programm, Stack, Heap, Umgebung, Seitentabellen),
   seine Capabilities, seine Endpoints und Notifications (deren Plätze unter
@@ -193,7 +201,8 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   Seite pro Client. xlibc bietet darauf `open/read/write/pread/pwrite/lseek/
   close/stat/fstat/mkdir/unlink/rmdir/opendir/readdir` und `fopen/fread/
   fwrite/fseek/fclose` mit POSIX-errno. Ein C-Programm prüft 30 Datei-Zusagen.
-  Inhalt ist flüchtig (Ramdisk); XernelFS auf der Disk liegt weiter in init.
+  Seit 0.41 liegt `/data` dauerhaft auf einer Platte (siehe unten), der Rest
+  ist Ramdisk; das alte XernelFS auf der Demo-Disk liegt weiter in init.
 - **Fehlerkanal und angehaltener Start (seit 0.32):** ein Elternprozess
   erzeugt ein Kind mit `SPAWN_SUSPENDED`, setzt per `FAULT_SET` einen
   Fault-Endpoint (neu: `ENDPOINT_NEW` legt Endpoints zur Laufzeit an, gegen
@@ -256,6 +265,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.41.0 Dauerhafte Dateien | **`/data` überlebt einen Neustart:** virtio-blk-Treiber als eigener Prozess (`"blk"`, Protokoll `xstd::blk`: Sitzung, geteilte Seite, READ/WRITE/FLUSH, Flush-Feature ausgehandelt); `IOPORT_DERIVE` (60) gibt ihm nur seine Ports; Datei-Server speichert `/data` als Schnappschuss in einer von zwei Regionen (Prüfsumme, Generation, Kopf zuletzt), `ENOSPC` statt Überlauf, Mountpunkt nicht löschbar; xtask: Daten-Platte, zwei Starts pro Test, simulierter abgebrochener Commit dazwischen; `xstd::hw` für Treiber |
 | 0.40.0 Aufräumen | **Was ein Prozess hatte, kommt nach seinem Tod zurück:** Adressräume werden abgebaut (eigene Seiten per Software-Bit markiert, `vspace_destroy` auf beiden Architekturen), Frame-Objekte leben, solange eine Cap, eine Nachricht oder eine Abbildung sie nennt, Endpoints und Notifications sterben mit ihrem Erzeuger und ihre Plätze werden mit Generationszähler wiederverwendet, Budget fließt über die Ursprungskette zurück, Prozesseinträge werden vergessen, wenn niemand mehr fragen kann; Frame-Allocator als Bitmap im physischen Speicher (zusammenhängende Läufe auch aus Freigegebenem); DMA- und Frame-Fenster pro Adressraum; `SYSINFO` 6–10 für Leck-Prüfungen |
 | 0.39.0 Arm | **AArch64 als zweite Zielarchitektur, vollständig:** eigener HAL (`arch/aarch64`: TTBR0/TTBR1-Seitentabellen, Geräte-Fenster, Vektortabelle, `svc`-Syscalls, EL0-Eintritt, Kontextwechsel mit FP/SIMD-Sicherung, GICv3, Generic Timer auf festem Raster, PCIe über ECAM und I/O-Fenster, PL011, Semihosting-Exit); User-Target mit Hardware-FP; xtask `--arch aarch64`; ABI-Unterschiede benannt (`ENTRY_SP_MOD16`, `char` vorzeichenlos, Fehlervektor); Boot-Test meldet fehlende Hardware und fehlgeschlagene Cap-Prüfungen jetzt als FAILED |
 | 0.38.0 Lebensdauer | **Calls hängen nicht mehr an toten Servern:** Endpunkte sterben mit ihrem Erzeuger, eingereihte und angenommene Calls scheitern beim Tod des Servers (`CALL` → 2, C: `EPIPE`); `CALL_TIMEOUT` (58), `EP_STATUS` (59); Namensdienst räumt Namen toter Server ab; xlibc `xernel_call_timeout`, `xernel_endpoint_alive`, `xernel_budget_split`, `EPIPE`; Kernel-Fixes: `block_on` lässt die Zeit laufen, wenn irgendein Thread mit Frist wartet (ein ungetakteter Call blockierte sonst ein `nanosleep`), Boot-Test meldet Deadlocks als FAILED |
@@ -292,6 +302,12 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
 - XMM-Save im Context-Switch (Adressraum-Trennung selbst läuft seit 0.11)
 - **Kein argv-Transport** in `SPAWN` (nur Environment) — C-Programme sehen
   `argc == 1`
+- **Dateisystem auf Platte ist schlicht:** jede Änderung unter `/data`
+  schreibt den ganzen Teilbaum neu (gut bis wenige MiB, Regionen je 2 MiB
+  auf der 4-MiB-Testplatte); nur `/data` ist dauerhaft; kein `rename`, keine
+  Rechte, keine Zeitstempel
+- **Blocktreiber pollt** (kein Interrupt-Cap bis jetzt), nur das alte
+  virtio-Interface (I/O-Port), eine Anfrage zur Zeit
 - **Kein Revoke und kein Unmap:** eine Cap lässt sich nur in den eigenen Slots
   löschen, nicht in fremden zurücknehmen; geteilte Abbildungen bleiben, bis
   der Adressraum endet (die Fenster-Adressen werden nicht wiederverwendet)

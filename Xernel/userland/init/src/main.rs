@@ -250,6 +250,21 @@ fn pci_find_virtio(devid: u16) -> u64 {
     0xFF
 }
 
+/// The `nth` (0-based) virtio device with device-id `devid` on bus 0, or 0xFF.
+fn pci_find_virtio_nth(devid: u16, nth: usize) -> u64 {
+    let mut seen = 0;
+    for dev in 0..32u64 {
+        let id = pci_read(0, dev, 0, 0);
+        if (id & 0xFFFF) as u16 == 0x1af4 && (id >> 16) as u16 == devid {
+            if seen == nth {
+                return dev;
+            }
+            seen += 1;
+        }
+    }
+    0xFF
+}
+
 fn iomap(phys: u64, len: u64) -> u64 {
     syscall3(SYS_IOMAP, phys, len, 0)
 }
@@ -2724,6 +2739,16 @@ const LOOKUP_SLOT: u64 = 30;
 const MINT_TMP_SLOT: u64 = 31;
 const CRASHD_PROC_SLOT: u64 = 32;
 const APP_PROC_SLOT: u64 = 33;
+const BLK_PROC_SLOT: u64 = 39;
+const BLK_PORT_SLOT: u64 = 40;
+/// The block driver's slot for its derived IoPort cap.
+const CHILD_PORT_SLOT: u64 = 8;
+/// Registers of one legacy virtio device (what the driver may touch).
+const VIRTIO_REG_SPAN: u64 = 0x40;
+/// Queues, a DMA buffer and session frames for the block driver.
+const BLK_BUDGET: u64 = 56 * 1024;
+const BLK_NAMES_BADGE: u64 = 5;
+const SYS_IOPORT_DERIVE: u64 = 60;
 /// Budget for the crash service (one endpoint) and for each app.
 const CRASHD_BUDGET: u64 = 4096;
 const APP_BUDGET: u64 = 4096;
@@ -2821,6 +2846,9 @@ fn services_start() -> bool {
         print("   Namensdienst-Start: FEHLER\n");
         return false;
     }
+    if !blk_start() {
+        return false;
+    }
     let vfs_up = spawn(vfs_img | SPAWN_SUSPENDED, VFS_PROC_SLOT) != u64::MAX
         && cap_grant(VFS_PROC_SLOT, NAMES_VFS_SLOT, CHILD_NAMES_SLOT) == 0
         && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, VFS_BUDGET) == 0
@@ -2868,6 +2896,50 @@ fn services_start() -> bool {
         && await_name(b"crashd");
     print(if crashd_ok { "   crashd — gestartet\n" } else { "   crashd — FEHLER\n" });
     ok && crashd_ok
+}
+
+/// Start the virtio-blk driver for the DATA disk (the second virtio-blk
+/// device; the first is the root's own demo disk). It gets the ports of its
+/// device and nothing else — derived from the root's IoPort cap.
+fn blk_start() -> bool {
+    let img = image(b"virtio.elf");
+    let dev = pci_find_virtio_nth(0x1001, 1);
+    print(" Blocktreiber: virtio.elf = Image ");
+    print_u64(img);
+    print(", Daten-Platte an PCI-Platz ");
+    print_u64(dev);
+    print("\n");
+    if img == u64::MAX || dev == 0xFF {
+        print("   Blocktreiber: Image oder Daten-Platte FEHLT\n");
+        return false;
+    }
+    let io = u64::from(pci_read(0, dev, 0, 0x10) & 0xFFFC);
+    let mut env = *b"XERNEL_PCI_DEV=00\0\0";
+    env[15] = b'0' + (dev / 10) as u8;
+    env[16] = b'0' + (dev % 10) as u8;
+    let narrow = syscall4(SYS_IOPORT_DERIVE, 0, BLK_PORT_SLOT, io, VIRTIO_REG_SPAN) == 0;
+    // Deriving only ever narrows: one port more than the narrow cap holds
+    // must be refused (the negative case).
+    let widened = syscall4(SYS_IOPORT_DERIVE, BLK_PORT_SLOT, MINT_TMP_SLOT, io, VIRTIO_REG_SPAN + 1) != u64::MAX;
+    let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
+    let ok = narrow
+        && !widened
+        && spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, BLK_PROC_SLOT) != u64::MAX
+        && cap_grant(BLK_PROC_SLOT, BLK_PORT_SLOT, CHILD_PORT_SLOT) == 0
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, MINT_TMP_SLOT, BLK_NAMES_BADGE) == 0
+        && cap_grant(BLK_PROC_SLOT, MINT_TMP_SLOT, CHILD_NAMES_SLOT) == 0
+        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, BLK_BUDGET) == 0
+        && cap_grant(BLK_PROC_SLOT, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
+        && syscall3(SYS_RESUME, BLK_PROC_SLOT, 0, 0) == 0;
+    let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
+    let _ = syscall3(SYS_CAP_DELETE, BLK_PORT_SLOT, 0, 0);
+    let up = ok && await_name(b"blk");
+    print(if up {
+        "   Blocktreiber — gestartet (nur die Ports seines Geraets; breitere Ableitung verweigert)\n"
+    } else {
+        "   Blocktreiber — FEHLER\n"
+    });
+    up
 }
 
 /// Run every `appN.elf` (put on the ISO by `xtask run --app`) under the full
@@ -2948,7 +3020,7 @@ fn libc_demo() -> bool {
 /// unsaved state yet (ramdisk, in-memory table), so termination is the stop.
 fn services_stop() -> bool {
     let mut ok = true;
-    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, NAMES_PROC_SLOT] {
+    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, BLK_PROC_SLOT, NAMES_PROC_SLOT] {
         if syscall3(SYS_GET_STATUS, slot, 0, 0) == 0 {
             ok &= syscall3(SYS_KILL, slot, 15, 0) == 0;
         }

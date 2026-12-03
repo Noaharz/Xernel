@@ -9,6 +9,8 @@ description = "virtio-blk / virtio-net / virtio-gpu drivers (phase 4) — first 
 [[bin]]
 name = "virtio"
 path = "src/main.rs"
+test = false
+bench = false
 
 [dependencies]
 xabi    = { path = "../../libs/xabi" }

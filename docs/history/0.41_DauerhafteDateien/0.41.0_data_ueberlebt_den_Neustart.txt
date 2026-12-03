@@ -1,0 +1,168 @@
+================================================================================
+0.41.0 — DAUERHAFTE DATEIEN: /data UEBERLEBT DEN NEUSTART
+================================================================================
+
+Zeitraum:      2026-12-03
+Ergebnis:      Was ein Programm unter /data schreibt, steht nach einem
+               Neustart wieder da. Der virtio-blk-Treiber ist ein eigener
+               Prozess, der nur die Ports seines Geraets bekommt (neuer
+               Syscall IOPORT_DERIVE, Nr. 60). Der Datei-Server legt /data
+               absturzsicher auf dessen Platte: zwei Schnappschuss-Regionen,
+               Pruefsumme, Kopf zuletzt. Der Boot-Test startet zweimal auf
+               derselben Platte und schiebt dazwischen einen abgebrochenen
+               Schreibvorgang unter. x86_64 und AArch64.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Bis 0.40 war der Datei-Server (0.33) eine Ramdisk: alles weg beim Neustart.
+Das alte XernelFS (0.16) lag auf einer Platte, aber im Root-Prozess, flach,
+ohne Verzeichnisse, nie mit xlibc verbunden. Ein System, auf dem Programme
+Konfiguration, Daten oder Logs ablegen, braucht Speicher, der bleibt — und
+zwar so, dass ein Absturz mitten im Schreiben nicht alles verdirbt.
+
+Die universelle Form davon sind drei Teile, die jeder spaetere Treiber und
+jedes spaetere Dateisystem wiederverwendet:
+  1. ein Blockgeraete-Protokoll (xstd::blk) — der Datei-Server weiss nicht,
+     ob dahinter virtio, NVMe oder eine SD-Karte steckt;
+  2. ein Treiber als eigener Prozess mit minimaler Autoritaet
+     (IOPORT_DERIVE: nur seine Register, nicht das ganze I/O-Fenster);
+  3. ein atomarer Commit, der auch bei Stromausfall einen gueltigen Stand
+     hinterlaesst.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+1. IOPORT_DERIVE (Kernel, syscall.rs)
+   IOPORT_DERIVE(src, dst, base, count) legt eine IoPort-Cap fuer einen
+   Teilbereich der Cap in src an. Liegt der Bereich nicht ganz darin:
+   [cap] DENY. Ableiten macht nur enger. Der Root gibt dem Treiber 0x40 Ports
+   (die Register eines legacy-virtio-Geraets) statt des ganzen Fensters.
+
+2. Der Treiber (drivers/virtio, bisher ein Stub)
+   Slot 6 Namensdienst, 7 Budget, 8 die abgeleitete Port-Cap, Umgebung
+   XERNEL_PCI_DEV=<n>. Er prueft beim Start selbst, dass ein Port direkt
+   hinter seinen Registern verweigert wird, und endet sonst mit Fehler.
+   Er handelt VIRTIO_BLK_F_FLUSH aus (die Platte hat einen Schreib-Cache) und
+   veroeffentlicht sich als "blk". Protokoll wie beim Datei-Server: Sitzung
+   -> badged Cap, ATTACH_FRAME -> geteilte Seite (16 KiB = 32 Sektoren),
+   dann READ/WRITE(sector, count) und FLUSH. Daten laufen ueber die geteilte
+   Seite; der Treiber kopiert sie in seinen DMA-Puffer. Fertigmeldung durch
+   Abfragen des used-Rings mit yield dazwischen.
+
+3. Der Datei-Server (servers/vfs/src/store.rs)
+   Beim Start sucht er "blk". Gibt es ihn, legt er /data als Mountpunkt an.
+   Die Platte ist in zwei gleich grosse Regionen geteilt:
+     Kopf (1 Sektor): "XERNFS02" | Generation | Laenge | FNV-1a der Nutzlast
+     Nutzlast: Eintraege in Pre-Order (Art, Name, Eltern-Index, Inhalt)
+   Jede aendernde Operation unter /data (anlegen, schreiben, kuerzen,
+   loeschen, O_TRUNC) setzt "dirty"; vor der Antwort wird committet:
+     Nutzlast in die NICHT aktive Region -> FLUSH -> Kopf (Generation+1)
+     -> FLUSH.
+   Bis der Kopf liegt, ist der alte Stand der neueste gueltige; danach der
+   neue. Beim Mounten gewinnt der gueltige Kopf mit der hoechsten
+   Generation; eine Region mit falscher Pruefsumme wird ignoriert.
+   Wuerde /data nicht mehr passen, kommt ENOSPC, bevor sich etwas aendert.
+   /data selbst laesst sich nicht loeschen (EBUSY).
+
+4. Der Root (init) startet den Treiber vor dem Datei-Server: die zweite
+   virtio-blk-Funktion am Bus ist die Daten-Platte, die erste bleibt die
+   Demo-Platte des alten XernelFS.
+
+5. xtask: eine zweite Platte target/data.img (4 MiB). --test bootet ZWEIMAL:
+   vor Start 1 wird die Platte genullt; zwischen Start 1 und 2 schreibt
+   simulate_torn_commit in die freie Region einen Kopf mit Generation+1 und
+   falscher Pruefsumme ueber eine gut lesbare Nutzlast "boots = 99". xtask
+   faengt die Ausgabe mit und verlangt "Startzaehler /data/boots: 1", dann
+   ": 2". libctest zaehlt seine Starts in /data/boots und schreibt pro
+   Start eine Zeile nach /data/log/starts (Zeilen == Starts).
+
+6. xstd::hw (pci_read, port_in/out, dma_alloc, ioport_derive) — die
+   Treiber-Primitive, damit ein Treiber nicht wie init rohe Syscalls braucht.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test, ebenso --arch aarch64 --test)
+--------------------------------------------------------------------------------
+
+x86_64:
+xtask: boot-test, Start 1 von 2 (dieselbe Daten-Platte)
+[cap] DENY ioport_derive 0xc080+0x41 (not inside the source IoPort cap)
+[blk] bereit als "blk": PCI-Platz 3, 8192 Sektoren, Flush ja, fremde Ports verweigert
+   Blocktreiber — gestartet (nur die Ports seines Geraets; breitere Ableitung verweigert)
+[vfs] /data: leere Platte, frisch angelegt
+   [libctest] Xernel 0.41.0 x86_64, 2 CPU(s), "QEMU Virtual CPU version 2.5+", Uhr-Aufloesung 17 ns
+   [libctest] Startzaehler /data/boots: 1 (Zeilen in /data/log/starts: 1)
+   [libctest] 164/164 Pruefungen bestanden
+xtask: Start 1: /data/boots = 1 — wie erwartet
+xtask: abgebrochener Commit simuliert: Generation 7 mit falscher Pruefsumme (Inhalt: boots = 99)
+xtask: boot-test, Start 2 von 2 (dieselbe Daten-Platte)
+[vfs] /data von Platte: 3 Eintraege, Generation 6
+   [libctest] Startzaehler /data/boots: 2 (Zeilen in /data/log/starts: 2)
+   [libctest] 165/165 Pruefungen bestanden
+xtask: Start 2: /data/boots = 2 — wie erwartet
+xtask: boot-test PASSED
+
+AArch64: dieselben Zeilen; die Daten-Platte hat dort die I/O-Adresse
+0x0000 ("DENY ioport_derive 0x0+0x41"), PASSED.
+
+Gegenproben (jeweils absichtlich gebrochen, Test muss rot werden):
+  a) Pruefsumme beim Mounten ignoriert:
+     [vfs] /data von Platte: 1 Eintraege, Generation 7
+     [libctest] Startzaehler /data/boots: 100 (Zeilen in /data/log/starts: 1)
+     boot-test FAILED (Start 2)
+  b) Commit schreibt nach dem Formatieren nichts mehr:
+     [vfs] /data von Platte: 0 Eintraege, Generation 1
+     boot-test FAILED (Start 2: "Startzaehler /data/boots: 2" fehlt — ...)
+  c) Treiber bekommt das ganze I/O-Fenster statt seiner Ports:
+     [blk] FEHLER: Port ausserhalb meines Geraets ist erreichbar
+     boot-test FAILED (Start 1)
+
+Auf dem Weg: die erste Gegenprobe fuer IOPORT_DERIVE (Basis + 0xFFFF muss
+scheitern) machte den Test auf Arm faelschlich rot — dort beginnt die Daten-Platte bei
+Port 0, und 0..0xFFFF ist das ganze, legitime Fenster. Jetzt wird geprueft,
+was allgemein gilt: aus der schmalen Cap laesst sich keine breitere ableiten.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Jede Aenderung unter /data schreibt den ganzen Teilbaum neu. Richtig und
+  einfach, aber O(Groesse von /data) pro Schreiben — gut fuer Konfiguration
+  und kleine Daten, nicht fuer grosse Dateien. Ein echtes Dateisystem mit
+  Bloecken, Journal oder Copy-on-Write-Baum ist der naechste Schritt.
+- Nur /data ist dauerhaft; kein rename, keine Rechte, keine Zeitstempel.
+  Die Regionen sind je 2 MiB (Testplatte 4 MiB), eine Datei hoechstens 1 MiB.
+- Ein Schreibfehler der Platte nach einer Aenderung im Speicher meldet EIO,
+  nimmt die Aenderung im Speicher aber nicht zurueck.
+- Der Treiber pollt (noch keine Interrupt-Caps), nur das alte virtio-
+  Interface ueber I/O-Ports, eine Anfrage zur Zeit, hoechstens 3 Sitzungen.
+- PCI_READ ist weiterhin ungated: jeder Prozess darf den Konfigurationsraum
+  lesen. Schreiben kann niemand (BARs werden von der Firmware gesetzt).
+- Das Plattenformat steht an zwei Stellen (store.rs, xtask) — bewusst, damit
+  der Test unabhaengig vom Server pruefen kann; beide muessen mitwandern.
+- Der Test dauert doppelt so lange (zwei Starts pro Architektur).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/syscall.rs        -> SYS_IOPORT_DERIVE (60), 0.41.0
+Xernel/libs/xabi/src/nr.rs          -> IOPORT_DERIVE
+Xernel/libs/xstd/src/lib.rs         -> Modul hw (Treiber-Primitive)
+Xernel/libs/xstd/src/blk.rs         -> neu: Blockgeraete-Protokoll + Client
+Xernel/drivers/virtio/              -> neu: virtio-blk-Treiber als Prozess
+Xernel/servers/vfs/src/store.rs     -> neu: Schnappschuesse, Mount, Commit
+Xernel/servers/vfs/src/main.rs      -> /data, dirty/commit, ENOSPC, EBUSY
+Xernel/userland/init/src/main.rs    -> blk_start, pci_find_virtio_nth
+Xernel/userland/libctest/main.c     -> test_persistence (Startzaehler)
+Xernel/xtask/src/main.rs            -> Daten-Platte, zwei Starts, Ausgabe
+                                       mitlesen, simulate_torn_commit
+Xernel/boot/limine.cfg              -> virtio.elf als Modul
+docs/book/src/{status,syscalls}.md, AGENTS.md

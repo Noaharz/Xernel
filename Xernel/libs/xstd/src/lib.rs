@@ -11,6 +11,7 @@
 //! it says *that* the kernel refused, not *why*. When the ABI grows reason
 //! codes, `Error` grows with it.
 
+pub mod blk;
 pub mod heap;
 pub mod names;
 pub mod vfs;
@@ -339,6 +340,48 @@ pub mod notify {
     pub fn wait_timeout(slot: u64, timeout_ns: Option<u64>) -> Result<u64> {
         // SAFETY: no pointers.
         check(unsafe { syscall3(nr::WAIT_TIMEOUT, slot, timeout_ns.unwrap_or(u64::MAX), 0) })
+    }
+}
+
+/// Hardware access for user-space drivers. Every call here is gated by a
+/// capability (`IoPort`, `Untyped`) except reading PCI configuration space.
+pub mod hw {
+    use super::{check, nr, syscall3, syscall6, Result};
+
+    /// Read a 32-bit word of PCI configuration space (bus, device, function,
+    /// register offset). Absent devices read as all ones.
+    pub fn pci_read(bus: u64, dev: u64, func: u64, offset: u64) -> u32 {
+        // SAFETY: no pointers.
+        unsafe { syscall6(nr::PCI_READ, bus, dev, func, offset, 0, 0) as u32 }
+    }
+
+    /// Read an I/O port of width `size` (1, 2 or 4 bytes). Needs an `IoPort`
+    /// cap covering it.
+    pub fn port_in(port: u16, size: u64) -> Result<u32> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::PORT_IN, u64::from(port), size, 0) }).map(|v| v as u32)
+    }
+
+    /// Write an I/O port (same rules as [`port_in`]).
+    pub fn port_out(port: u16, size: u64, value: u32) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::PORT_OUT, u64::from(port), size, u64::from(value)) }).map(|_| ())
+    }
+
+    /// Physically contiguous, zeroed memory for a device to DMA into, charged
+    /// to the caller's `Untyped`. Returns `(virtual, physical)` address.
+    pub fn dma_alloc(len: u64) -> Result<(u64, u64)> {
+        let mut out = [0u64; 2];
+        // SAFETY: `out` is 16 writable bytes (virtual, physical).
+        check(unsafe { syscall3(nr::DMA_ALLOC, len, out.as_mut_ptr() as u64, 0) })?;
+        Ok((out[0], out[1]))
+    }
+
+    /// Put a cap for ports `[base, base + count)` into `dst`, derived from the
+    /// `IoPort` cap in `src` (the range must lie inside it).
+    pub fn ioport_derive(src: u64, dst: u64, base: u16, count: u16) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall6(nr::IOPORT_DERIVE, src, dst, u64::from(base), u64::from(count), 0, 0) }).map(|_| ())
     }
 }
 

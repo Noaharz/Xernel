@@ -10,18 +10,22 @@
 //! client cannot pose as another — and a shared frame, paid from this server's
 //! own Untyped budget. Requests are `CALL`s; the answer comes with `REPLY`.
 //!
-//! Contents are volatile: the ramdisk lives as long as this process. The
-//! persistent XernelFS on virtio-blk still lives in `init` (it needs the block
-//! driver there); mounting it here is a later step.
+//! Everything is a ramdisk except **`/data`** (since 0.41): if a block driver
+//! is published as `"blk"`, that subtree lives on its disk (see `store.rs`) —
+//! every change under `/data` is durable before the reply goes out.
 
 extern crate alloc;
+
+mod store;
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use xstd::ipc::{self, Msg};
 use xstd::vfs::{self, err, flags::*, DirEntry, Request, Stat};
-use xstd::{io, names, process, shm};
+use xstd::{blk, io, names, process, shm};
+
+use store::Store;
 
 #[global_allocator]
 static HEAP: xstd::heap::Heap = xstd::heap::Heap;
@@ -34,6 +38,10 @@ const SERVICE_EP: u64 = 8;
 /// A cap arriving with a message, and the reply cap of the current call.
 const SCRATCH: u64 = 9;
 const REPLY: u64 = 10;
+/// The block driver: published cap (temporary), session cap, shared frame.
+const BLK_TMP: u64 = 11;
+const BLK_EP: u64 = 12;
+const BLK_FRAME: u64 = 13;
 /// Per-client slots: frame at `CLIENT_SLOTS + 2b`, the client's badged cap at
 /// `+ 2b + 1` (kept so the server can hand it out again on a repeated SESSION).
 const CLIENT_SLOTS: u64 = 16;
@@ -67,6 +75,10 @@ struct Node {
 
 struct Fs {
     nodes: Vec<Option<Node>>,
+    /// The `/data` directory, when a disk backs it.
+    data: Option<usize>,
+    /// Something under `/data` changed since the last commit.
+    dirty: bool,
 }
 
 const ROOT: usize = 0;
@@ -82,7 +94,81 @@ impl Fs {
             linked: true,
             open: 0,
         };
-        Self { nodes: vec![Some(root)] }
+        Self { nodes: vec![Some(root)], data: None, dirty: false }
+    }
+
+    /// Is `id` `/data` or inside it?
+    fn persistent(&self, mut id: usize) -> bool {
+        let Some(d) = self.data else {
+            return false;
+        };
+        loop {
+            if id == d {
+                return true;
+            }
+            if id == ROOT {
+                return false;
+            }
+            id = self.node(id).parent;
+        }
+    }
+
+    fn touch(&mut self, id: usize) {
+        if self.persistent(id) {
+            self.dirty = true;
+        }
+    }
+
+    /// `/data` as snapshot records (pre-order; index 0 = `/data` itself).
+    fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let Some(d) = self.data else {
+            return out;
+        };
+        let mut stack: Vec<(usize, usize)> = self.node(d).children.iter().rev().map(|&c| (c, 0)).collect();
+        let mut next = 1;
+        while let Some((id, parent)) = stack.pop() {
+            let n = self.node(id);
+            let kind = if n.kind == Kind::Dir { store::KIND_DIR } else { store::KIND_FILE };
+            store::put_record(&mut out, kind, parent, &n.name, &n.data);
+            let me = next;
+            next += 1;
+            stack.extend(n.children.iter().rev().map(|&c| (c, me)));
+        }
+        out
+    }
+
+    /// Bytes `serialize` would produce.
+    fn serialized_len(&self) -> usize {
+        let Some(d) = self.data else {
+            return 0;
+        };
+        let mut stack = self.node(d).children.clone();
+        let mut total = 0;
+        while let Some(id) = stack.pop() {
+            let n = self.node(id);
+            total += store::RECORD_HEAD + n.name.len() + n.data.len();
+            stack.extend_from_slice(&n.children);
+        }
+        total
+    }
+
+    /// Rebuild `/data` from records read off the disk.
+    fn load(&mut self, recs: &[store::Record]) {
+        let Some(d) = self.data else {
+            return;
+        };
+        let mut ids = vec![d];
+        for r in recs {
+            let parent = ids[r.parent];
+            let kind = if r.kind == store::KIND_DIR { Kind::Dir } else { Kind::File };
+            let ok = self.node(parent).kind == Kind::Dir && self.child(parent, &r.name).is_none();
+            let id = if ok { self.insert(parent, &r.name, kind) } else { parent };
+            if ok && kind == Kind::File {
+                self.node_mut(id).data = r.data.clone();
+            }
+            ids.push(id);
+        }
     }
 
     fn node(&self, i: usize) -> &Node {
@@ -150,6 +236,11 @@ impl Fs {
         if self.child(dir, name).is_some() {
             return Err(err::EEXIST);
         }
+        self.touch(dir);
+        Ok(self.insert(dir, name, kind))
+    }
+
+    fn insert(&mut self, dir: usize, name: &[u8], kind: Kind) -> usize {
         let n = Node {
             kind,
             name: name.to_vec(),
@@ -170,13 +261,13 @@ impl Fs {
             }
         };
         self.node_mut(dir).children.push(id);
-        Ok(id)
+        id
     }
 
     fn unlink(&mut self, path: &[u8], want_dir: bool) -> Result<(), i64> {
         let id = self.lookup(path)?;
-        if id == ROOT {
-            return Err(err::EBUSY);
+        if id == ROOT || Some(id) == self.data {
+            return Err(err::EBUSY); // the root and the mount point stay
         }
         let n = self.node(id);
         match (n.kind, want_dir) {
@@ -186,6 +277,7 @@ impl Fs {
             _ => {}
         }
         let parent = n.parent;
+        self.touch(parent);
         self.node_mut(parent).children.retain(|&c| c != id);
         self.node_mut(id).linked = false;
         self.collect(id);
@@ -241,6 +333,7 @@ const fn badge_slot(b: usize) -> u64 {
 struct Server {
     fs: Fs,
     clients: Vec<Client>,
+    store: Option<Store>,
 }
 
 impl Server {
@@ -260,6 +353,7 @@ impl Server {
         let path_len = (req.path_len as usize).min(vfs::PATH_MAX);
         let path: Vec<u8> = frame[vfs::PATH_OFF..vfs::PATH_OFF + path_len].to_vec();
         let res = match op {
+            vfs::OP_MKDIR | vfs::OP_OPEN if !self.room(store::RECORD_HEAD + vfs::NAME_MAX) => Err(err::ENOSPC),
             vfs::OP_OPEN => self.open(b, &path, req.flags),
             vfs::OP_CLOSE => self.close(b, req.fd),
             vfs::OP_PREAD => self.pread(b, req.fd, req.offset, req.len, &mut frame[vfs::DATA_OFF..]),
@@ -272,7 +366,22 @@ impl Server {
             vfs::OP_TRUNCATE => self.truncate(b, req.fd, req.len),
             _ => Err(err::ENOSYS),
         };
+        let res = if self.fs.dirty { self.commit().and(res) } else { res };
         res.unwrap_or_else(|e| -e)
+    }
+
+    /// Would `/data` still fit on the disk with `extra` more bytes?
+    fn room(&self, extra: usize) -> bool {
+        self.store.as_ref().is_none_or(|st| self.fs.serialized_len() + extra <= st.capacity())
+    }
+
+    /// Write `/data` through to the disk before the reply goes out.
+    fn commit(&mut self) -> Result<i64, i64> {
+        self.fs.dirty = false;
+        match self.store.as_mut() {
+            Some(st) => st.commit(self.fs.serialize()).map(|()| 0),
+            None => Ok(0),
+        }
     }
 
     fn open(&mut self, b: usize, path: &[u8], fl: u64) -> Result<i64, i64> {
@@ -287,7 +396,10 @@ impl Server {
         match self.fs.node(id).kind {
             Kind::Dir if writes => return Err(err::EISDIR),
             Kind::File if fl & O_DIRECTORY != 0 => return Err(err::ENOTDIR),
-            Kind::File if fl & O_TRUNC != 0 && writes => self.fs.node_mut(id).data.clear(),
+            Kind::File if fl & O_TRUNC != 0 && writes => {
+                self.fs.touch(id);
+                self.fs.node_mut(id).data.clear();
+            }
             _ => {}
         }
         self.fs.node_mut(id).open += 1;
@@ -324,12 +436,17 @@ impl Server {
             return Err(err::EBADF);
         }
         let len = (len as usize).min(vfs::DATA_MAX);
-        let node = self.fs.node_mut(f.node);
-        let start = if f.flags & O_APPEND != 0 { node.data.len() } else { usize::try_from(off).map_err(|_| err::EFBIG)? };
+        let cur = self.fs.node(f.node).data.len();
+        let start = if f.flags & O_APPEND != 0 { cur } else { usize::try_from(off).map_err(|_| err::EFBIG)? };
         let end = start.checked_add(len).ok_or(err::EFBIG)?;
         if end > FILE_MAX {
             return Err(err::EFBIG);
         }
+        if self.fs.persistent(f.node) && !self.room(end.saturating_sub(cur)) {
+            return Err(err::ENOSPC);
+        }
+        self.fs.touch(f.node);
+        let node = self.fs.node_mut(f.node);
         if node.data.len() < end {
             node.data.resize(end, 0); // a hole reads back as zeros
         }
@@ -346,6 +463,10 @@ impl Server {
         if len > FILE_MAX {
             return Err(err::EFBIG);
         }
+        if self.fs.persistent(f.node) && !self.room(len.saturating_sub(self.fs.node(f.node).data.len())) {
+            return Err(err::ENOSPC);
+        }
+        self.fs.touch(f.node);
         self.fs.node_mut(f.node).data.resize(len, 0);
         Ok(0)
     }
@@ -386,6 +507,58 @@ fn seed(fs: &mut Fs) {
     }
 }
 
+/// Put `/data` on the block driver, if there is one.
+fn mount_data(srv: &mut Server) {
+    let dev = match blk::Device::open(NAMES, b"blk", BLK_TMP, BLK_EP, BLK_FRAME) {
+        Ok(d) => d,
+        Err(_) => {
+            log("[vfs] kein Blockgeraet \"blk\" — /data fehlt\n");
+            return;
+        }
+    };
+    let (st, recs) = match Store::mount(dev) {
+        Ok(m) => m,
+        Err(_) => {
+            log("[vfs] /data: Platte nicht lesbar — /data fehlt\n");
+            return;
+        }
+    };
+    let Ok(d) = srv.fs.create(b"/data", Kind::Dir) else {
+        return;
+    };
+    srv.fs.data = Some(d);
+    srv.store = Some(st);
+    match recs {
+        Some(r) => {
+            srv.fs.load(&r);
+            srv.fs.dirty = false;
+            log("[vfs] /data von Platte: ");
+            log_u64(r.len() as u64);
+            log(" Eintraege, Generation ");
+            log_u64(srv.store.as_ref().map_or(0, |s| s.generation));
+            log("\n");
+        }
+        None => {
+            let ok = srv.commit().is_ok();
+            log(if ok { "[vfs] /data: leere Platte, frisch angelegt\n" } else { "[vfs] /data: Formatieren FEHLGESCHLAGEN\n" });
+        }
+    }
+}
+
+fn log_u64(mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let _ = io::write(io::STDOUT, &buf[i..]);
+}
+
 fn answer(word: i64, cap: u64) {
     let _ = ipc::reply(REPLY, &Msg::new(word as u64), cap);
 }
@@ -406,13 +579,18 @@ fn open_session(srv: &mut Server) -> Result<usize, i64> {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let mut srv = Server { fs: Fs::new(), clients: (0..MAX_CLIENTS).map(|_| Client::new()).collect() };
+    let mut srv = Server { fs: Fs::new(), clients: (0..MAX_CLIENTS).map(|_| Client::new()).collect(), store: None };
     seed(&mut srv.fs);
+    mount_data(&mut srv);
     if ipc::endpoint_new(SERVICE_EP).is_err() || names::register(NAMES, b"vfs", SERVICE_EP).is_err() {
         log("[vfs] konnte mich nicht beim Namensdienst anmelden — Ende\n");
         process::exit(1);
     }
-    log("[vfs] bereit als \"vfs\": Ramdisk mit /bin /home /tmp /etc\n");
+    log(if srv.store.is_some() {
+        "[vfs] bereit als \"vfs\": Ramdisk mit /bin /home /tmp /etc, /data auf Platte\n"
+    } else {
+        "[vfs] bereit als \"vfs\": Ramdisk mit /bin /home /tmp /etc\n"
+    });
     let mut m = Msg::new(0);
     loop {
         let _ = ipc::cap_delete(SCRATCH);

@@ -782,6 +782,43 @@ static void first_registered(void) {
 }
 static void second_registered(void) { second_ran = 1; }
 
+/* /data lives on the data disk (since 0.41): a counter that survives a
+ * reboot. xtask boots twice on the same disk and expects 1, then 2. */
+static void test_persistence(void) {
+    struct stat st;
+    check(stat("/data", &st) == 0 && S_ISDIR(st.st_mode), "/data vorhanden (Daten-Platte gemountet)");
+    errno = 0;
+    check(fails_with(rmdir("/data"), EBUSY), "rmdir /data -> EBUSY (Mountpunkt)");
+
+    int boots = 0;
+    char line[64];
+    FILE *f = fopen("/data/boots", "r");
+    if (f) {
+        check(fgets(line, sizeof line, f) != NULL, "/data/boots lesbar");
+        boots = atoi(line);
+        fclose(f);
+    }
+    boots++;
+    f = fopen("/data/boots", "w");
+    check(f && fprintf(f, "%d\n", boots) > 0 && fclose(f) == 0, "/data/boots schreiben");
+
+    int r = mkdir("/data/log", 0755);
+    check(r == 0 || errno == EEXIST, "mkdir /data/log");
+    f = fopen("/data/log/starts", "a");
+    check(f && fprintf(f, "start %d\n", boots) > 0 && fclose(f) == 0, "/data/log/starts anhaengen");
+
+    /* Read back: the counter, and one log line per boot so far. */
+    int lines = 0;
+    f = fopen("/data/boots", "r");
+    check(f && fgets(line, sizeof line, f) && atoi(line) == boots, "/data/boots zurueckgelesen");
+    if (f) fclose(f);
+    f = fopen("/data/log/starts", "r");
+    while (f && fgets(line, sizeof line, f)) lines++;
+    if (f) fclose(f);
+    check(lines == boots, "eine Log-Zeile pro Start");
+    printf("   [libctest] Startzaehler /data/boots: %d (Zeilen in /data/log/starts: %d)\n", boots, lines);
+}
+
 int main(int argc, char **argv, char **envp) {
     const char *role = getenv("LIBCTEST_ROLE");
     if (role) return child_role(role);
@@ -796,6 +833,7 @@ int main(int argc, char **argv, char **envp) {
     test_env_and_io(argc, argv, envp);
     test_time_and_sysinfo();
     test_files();
+    test_persistence();
     test_native_api();
     test_threads();
     test_poll();
