@@ -409,9 +409,14 @@ nicht pushen, melden.
   I/O-Fenster) weitergeben, sondern per `IOPORT_DERIVE` die Register des
   Geräts ableiten. Auf Arm vergibt die Firmware I/O-Adressen ab **0x0000** —
   Port 0 ist dort ein gültiges Gerät, kein „nicht belegt“.
-- **Netz-Test mit Paketverlust (seit 0.42):** init startet den Netz-Server
-  mit `XERNEL_NET_DROP=7` — jedes 7. TCP-Datensegment geht in beide
-  Richtungen verloren. Ein TCP-Test, der nur ohne Verlust grün ist, beweist
+- **Netz-Test mit Paketverlust (seit 0.42, nur im Test seit 0.50.1):**
+  `xtask --test` setzt die Kernel-Kommandozeile `net_drop=7`; init liest sie
+  (`SYSINFO_STR(2)`) und startet den Netz-Server dann mit
+  `XERNEL_NET_DROP=7` — jedes 7. TCP-Datensegment geht in beide
+  Richtungen verloren. xtask verlangt die Zeile „Fehlerinjektion: jedes 7.“
+  in der Ausgabe. Bis 0.50.0 lief die Injektion bei JEDEM Boot — echte
+  Verbindungen stockten. Test-Schalter gehören auf die Kommandozeile, nie
+  fest in init. Ein TCP-Test, der nur ohne Verlust grün ist, beweist
   nichts über Neuübertragung. Fehlerinjektion so bauen, dass sie nicht
   periodisch mit dem Protokoll schwingt (Go-Back-N mit 7 Segmenten traf
   sonst jedes Mal dasselbe Loch).

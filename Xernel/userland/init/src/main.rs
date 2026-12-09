@@ -1957,9 +1957,35 @@ fn driver_start(label: &str, img_name: &[u8], extra_env: &[u8], devid: u16, nth:
 /// first is the root's own demo disk), then the network server for the NIC.
 fn drivers_start() -> bool {
     driver_start("Blocktreiber (virtio.elf)", b"virtio.elf", b"", 0x1001, 1, BLK_PROC_SLOT, BLK_NAMES_BADGE, BLK_BUDGET, b"blk")
-        // Every 7th data segment lost: the TCP test then only passes if
-        // retransmission and reassembly really work.
-        && driver_start("Netz-Server (netstack.elf)", b"netstack.elf", b"XERNEL_NET_DROP=7\0", 0x1000, 0, NET_PROC_SLOT, NET_NAMES_BADGE, NET_BUDGET, b"net")
+        && driver_start("Netz-Server (netstack.elf)", b"netstack.elf", net_env(&mut [0u8; 32]), 0x1000, 0, NET_PROC_SLOT, NET_NAMES_BADGE, NET_BUDGET, b"net")
+}
+
+/// `SYSINFO_STR(which, buf, len)`.
+const SYS_SYSINFO_STR: u64 = 33;
+/// The kernel command line (`xabi::nr::info_str::CMDLINE`).
+const INFO_STR_CMDLINE: u64 = 2;
+
+/// Environment for the network server. Packet loss is injected only when
+/// the boot parameters ask for it (`net_drop=N` on the kernel command
+/// line; `xtask run --test` sets 7): then the TCP test passes only if
+/// retransmission and reassembly really work. Up to 0.50.0 it was always on
+/// — every 7th data segment of every connection was lost, test or not.
+fn net_env(buf: &mut [u8; 32]) -> &[u8] {
+    let mut line = [0u8; 256];
+    let n = syscall3(SYS_SYSINFO_STR, INFO_STR_CMDLINE, line.as_mut_ptr() as u64, line.len() as u64);
+    let line = if n == u64::MAX { &line[..0] } else { &line[..(n as usize).min(line.len())] };
+    for word in line.split(|&c| c == b' ') {
+        if let Some(v) = word.strip_prefix(b"net_drop=") {
+            if !v.is_empty() && v.len() <= 9 && v.iter().all(u8::is_ascii_digit) {
+                let head = b"XERNEL_NET_DROP=";
+                buf[..head.len()].copy_from_slice(head);
+                buf[head.len()..head.len() + v.len()].copy_from_slice(v);
+                // The closing NUL of the variable (buf is zeroed).
+                return &buf[..head.len() + v.len() + 1];
+            }
+        }
+    }
+    b""
 }
 
 /// Run every `appN.elf` (put on the ISO by `xtask run --app`) under the full

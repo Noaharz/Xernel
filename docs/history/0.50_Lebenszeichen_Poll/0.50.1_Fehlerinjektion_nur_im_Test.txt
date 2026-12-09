@@ -1,0 +1,168 @@
+================================================================================
+0.50.1 — FEHLERINJEKTION NUR IM TEST (KERNEL-KOMMANDOZEILE)
+================================================================================
+
+Zeitraum:      2026-12-09
+Ergebnis:      Ein TCP-Echo ueber die Leitung stockte mit Pausen von mehr
+               als 2 s; die Daten kamen vollstaendig an. Ursache: init
+               startete den Netz-Server bei JEDEM Boot mit
+               XERNEL_NET_DROP=7, der Testschalter fuer Paketverlust.
+               Jetzt gibt es Boot-Parameter ueber die Kernel-Kommandozeile
+               (SYSINFO_STR(2)). Nur xtask --test setzt net_drop=7, und
+               xtask prueft, dass die Injektion dann auch wirkt.
+
+
+--------------------------------------------------------------------------------
+DER BEFUND
+--------------------------------------------------------------------------------
+
+Gemeldet: mit der xlibc aus 0.50 hat ein TCP-Echo ueber die Leitung Pausen
+von mehr als 2 s, aehnlich wie Neuuebertragungen.
+
+Die Pausen sind nicht neu in 0.50. Das Protokoll 0.42.0 nennt schon "11 +
+20000 Bytes hin und zurueck in 3049 ms". In den Testlaeufen dieser
+Sitzung dauerte das Echo meist 420-440 ms, aber in etwa jedem dritten Lauf
+3,0-3,5 s oder 9,6 s. Ohne Injektion (Gegenversuch, XERNEL_NET_DROP=0)
+brauchte es 20 ms.
+
+Ein vorlaeufiges Ablaufprotokoll im Netz-Server, Paket fuer Paket,
+Zeit in ms:
+
+  2103 rxdrop seq 12797 len 356     Injektion verwirft das Original
+  2104 tx ... ack 12797 (6 mal)     wir melden die Luecke (doppelte ACKs)
+  2106 rxdrop seq 12797 len 1440    Injektion verwirft auch SLIRPs
+                                    schnelle Neuuebertragung
+  4719 rx  seq 12797 len 1440       SLIRP wartete 2,6 s auf seinen Timer
+
+In der Gegenrichtung lief es ebenso: unsere Neuuebertragung von seq 98015
+ging um 1703 wieder verloren, dann wartete unser eigener Timer.
+
+Die Injektion "jedes 7. Datensegment" schwingt mit dem Protokoll. Bei
+einem Fenster von 8 Segmenten ist nach einem Verlust die
+Neuuebertragung meist genau das naechste 7. Segment. Sie geht also ein
+zweites Mal verloren, und dann greift der Zeitgeber der Gegenseite mit
+Backoff (1 s, 2 s, 4 s ...).
+
+Im Test ist das gewollt, weil Neuuebertragung bewiesen werden soll. Aber
+die Injektion stand fest in init (drivers_start) und lief darum auch im
+Normalbetrieb. Jede echte Verbindung verlor jedes 7. Datensegment.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+Ein Testschalter darf nicht im Programm stehen, sondern gehoert in die
+Boot-Parameter. Limine reicht eine Kommandozeile an den Kernel durch
+(CMDLINE= in limine.cfg); der Kernel gibt sie unveraendert weiter:
+
+  kernel/src/arch/{x86_64,aarch64}/mod.rs
+      ExecutableFileRequest, arch::cmdline() -> &'static str
+      (riscv64: leer)
+  kernel/src/syscall.rs
+      SYSINFO_STR(2) = Kommandozeile (xabi::nr::info_str::CMDLINE)
+  userland/init/src/main.rs
+      net_env(): sucht das Wort "net_drop=N" (nur Ziffern) und macht
+      daraus XERNEL_NET_DROP=N fuer den Netz-Server; sonst nichts
+  xtask/src/main.rs
+      nur bei --test: "CMDLINE=net_drop=7" unter KERNEL_PATH, und die
+      Ausgabe muss "Fehlerinjektion: jedes 7. Datensegment geht
+      verloren" enthalten, sonst FAILED. Ein Test, der still ohne Verlust
+      laeuft, beweist nichts ueber Neuuebertragung.
+
+libctest druckt nicht mehr fest "trotz Paketverlust", denn ohne
+Injektion stimmte das nicht.
+
+Es gibt keinen neuen Syscall, nur einen neuen Schluessel fuer
+SYSINFO_STR. Die Kommandozeile ist fuer jeden Prozess lesbar; sie ist
+Konfiguration, keine Autoritaet.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+Test (mit Kommandozeile):
+  [net] bereit als "net": ... nur eigene Ports, Fehlerinjektion: jedes 7.
+        Datensegment geht verloren
+  xtask: boot-test PASSED
+
+Gegenprobe: TEST_CMDLINE auf "nichts=1" gesetzt, also so, wie ein
+normaler Boot aussieht:
+  [net] bereit als "net": ... DNS 10.0.2.3, nur eigene Ports
+  [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in
+             137 ms) ...
+  Error: boot-test FAILED (Start 1: "Fehlerinjektion: jedes 7.
+         Datensegment geht verloren" fehlt — Netz lief ohne
+         Fehlerinjektion)
+
+Ohne Parameter laeuft das Netz also ohne Verlust, und der Test merkt es,
+wenn der Parameter nicht ankommt.
+
+
+--------------------------------------------------------------------------------
+NEBENBEI: EINE WACKELNDE UHR-PRUEFUNG
+--------------------------------------------------------------------------------
+
+Im Abschlusslauf (x86, 2 Kerne, Start 2) wurde eine Pruefung aus 0.45
+rot, die mit dieser Aenderung nichts zu tun hat:
+
+  [libctest] FEHLER: Wanduhr laeuft mit der monotonen Uhr
+
+Die Pruefung las Wanduhr und monotone Uhr in zwei Syscalls
+nacheinander. Sie verlangte, dass beide Differenzen ueber 20 ms auf 1 ms
+genau gleich sind. Wird libctest zwischen den beiden Lesungen laenger als
+1 ms verdraengt, ist sie rot, obwohl die Uhren stimmen. Das wurde
+wahrscheinlicher, seit der Netz-Server im Millisekundentakt laeuft und
+mehrere Kerne Prozesse ausfuehren.
+
+Jetzt steht jede Wanduhr-Lesung zwischen zwei monotonen Lesungen. Die
+Differenz der Wanduhr muss zwischen der kleinsten und der groessten
+moeglichen monotonen Differenz liegen (plus 1 ms Koernung). Eine
+Verdraengung kann so keine Abweichung mehr vortaeuschen.
+
+Gegenprobe: eine Wanduhr, die doppelt so schnell laeuft
+(dr = 2 * ...), ergibt "FEHLER: Wanduhr laeuft mit der monotonen Uhr",
+FAILED.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+  - Im Test bleibt die periodische Injektion, und mit ihr die
+    gelegentlich langen Echo-Zeiten (3-9 s): die doppelt verlorene
+    Neuuebertragung ist ein echter, harter Fall. Eine zufaellige
+    (gesaete) Injektion waere ein eigener Schritt.
+  - Gefunden, aber nicht geaendert: ein eingehendes Segment, das vor
+    rcv_nxt beginnt und darueber hinausreicht (eine anders
+    zugeschnittene Neuuebertragung), wird ganz verworfen statt auf den
+    neuen Teil gekuerzt (RFC 9293 3.10.7.4). In keinem Lauf kam es vor,
+    auch nicht in den langsamen. Es braucht einen eigenen Test, der so
+    ein Segment erzeugt.
+  - Unser Neuuebertragungs-Timer hat feste 400 ms Mindestzeit, ohne
+    RTT-Schaetzung.
+  - Limine reicht die Kommandozeile als UTF-8-String; eine
+    Zeile mit ungueltigem UTF-8 faengt der Kernel nicht ab (die
+    limine-Crate bricht dann ab, wie schon bei Modulpfaden).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/arch/x86_64/mod.rs, aarch64/mod.rs   ExecutableFileRequest,
+                                                       cmdline()
+Xernel/kernel/src/arch/riscv64/mod.rs                  cmdline() leer
+Xernel/kernel/src/arch/mod.rs                          Export cmdline
+Xernel/kernel/src/syscall.rs                           SYSINFO_STR(2),
+                                                       KERNEL_VERSION 0.50.1
+Xernel/libs/xabi/src/nr.rs                             info_str::CMDLINE
+Xernel/userland/init/src/main.rs                       net_env(): Injektion
+                                                       nur per Parameter
+Xernel/userland/libctest/main.c                        Ausgabe ohne "trotz
+                                                       Paketverlust"; Uhr-
+                                                       Pruefung wettlauffrei
+Xernel/xtask/src/main.rs                               CMDLINE im Test,
+                                                       Pruefung der Injektion
+docs/book/src/status.md, syscalls.md, AGENTS.md

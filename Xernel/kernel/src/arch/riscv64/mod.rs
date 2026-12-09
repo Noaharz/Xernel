@@ -45,6 +45,10 @@ pub fn module_name(_index: usize) -> Option<&'static str> {
     None
 }
 
+pub fn cmdline() -> &'static str {
+    ""
+}
+
 pub fn keyboard_read(_buf: &mut [u8]) -> usize {
     0
 }

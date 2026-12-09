@@ -138,6 +138,9 @@ pub mod info {
 pub mod info_str {
     pub const VERSION: u64 = 0;
     pub const CPU_NAME: u64 = 1;
+    /// The kernel command line from the boot loader (since 0.50.1), e.g.
+    /// `net_drop=7`. Empty if none. Read-only, for any process.
+    pub const CMDLINE: u64 = 2;
 }
 
 /// Every syscall reports failure as this value in `rax`. The kernel gives no

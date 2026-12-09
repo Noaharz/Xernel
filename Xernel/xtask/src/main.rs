@@ -296,6 +296,11 @@ fn build_c_program(workspace: &Path, arch: Arch, user_dir: &Path, src_dir: &str,
     Ok(elf)
 }
 
+/// Kernel command line of a test boot (see `build_iso`).
+const TEST_CMDLINE: &str = "net_drop=7";
+/// What the network server prints when that loss is active.
+const TEST_NET_DROP_LINE: &str = "Fehlerinjektion: jedes 7. Datensegment geht verloren";
+
 fn build_iso(
     workspace: &Path,
     arch: Arch,
@@ -358,6 +363,16 @@ fn build_iso(
     fs_err::copy(user_dir.join("netstack"), iso_root.join("boot").join("netstack.elf"))?;
     // Applications: appN.elf, found by init through IMAGE_FIND.
     let mut cfg = fs_err::read_to_string(workspace.join("boot").join("limine.cfg"))?;
+    // Boot parameters for the test only (kernel command line, read by init
+    // through SYSINFO_STR(2)): lose every 7th TCP data segment, so the
+    // network test proves retransmission. A normal boot runs loss-free.
+    if test {
+        let kernel = "    KERNEL_PATH=boot:///boot/xernel.elf\n";
+        if !cfg.contains(kernel) {
+            bail!("limine.cfg: KERNEL_PATH line not found, cannot set the test command line");
+        }
+        cfg = cfg.replacen(kernel, &format!("{kernel}    CMDLINE={TEST_CMDLINE}\n"), 1);
+    }
     for (i, app) in apps.iter().enumerate() {
         let name = format!("app{i}.elf");
         println!("xtask: app {} -> {name}", app.display());
@@ -447,6 +462,11 @@ fn run_qemu(
         };
         if code != Some(success) {
             bail!("boot-test FAILED (qemu exit code {code:?}, Start {boot})");
+        }
+        // The test must have run WITH packet loss, or it proves nothing
+        // about retransmission (the parameter travels via the command line).
+        if !output.contains(TEST_NET_DROP_LINE) {
+            bail!("boot-test FAILED (Start {boot}: \"{TEST_NET_DROP_LINE}\" fehlt — Netz lief ohne Fehlerinjektion)");
         }
         let want = format!("Startzaehler /data/boots: {boot} ");
         if !output.contains(&want) {

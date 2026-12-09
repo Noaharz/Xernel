@@ -367,7 +367,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.50.0";
+const KERNEL_VERSION: &str = "0.50.1";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -997,6 +997,7 @@ fn sys_sysinfo_str(which: u64, buf: u64, len: u64) -> u64 {
             tmp[..n].copy_from_slice(&name[..n]);
             &tmp[..n]
         }
+        xabi::nr::info_str::CMDLINE => arch::cmdline().as_bytes(),
         _ => return u64::MAX,
     };
     if len > 0 {

@@ -10,7 +10,7 @@ mod mmu;
 mod trap;
 mod uart;
 
-use limine::request::{DateAtBootRequest, HhdmRequest, MemmapRequest, ModulesRequest, MpRequest};
+use limine::request::{DateAtBootRequest, ExecutableFileRequest, HhdmRequest, MemmapRequest, ModulesRequest, MpRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 #[used]
@@ -28,6 +28,12 @@ static HHDM: HhdmRequest = HhdmRequest::new();
 #[used]
 #[link_section = ".requests"]
 static MEMMAP: MemmapRequest = MemmapRequest::new();
+
+/// Asked for the kernel command line (`CMDLINE=` in limine.cfg): boot
+/// parameters, handed to user space unchanged by `SYSINFO_STR(2)`.
+#[used]
+#[link_section = ".requests"]
+static EXEC_FILE: ExecutableFileRequest = ExecutableFileRequest::new();
 
 #[used]
 #[link_section = ".requests"]
@@ -106,6 +112,11 @@ fn ordered() -> alloc::vec::Vec<&'static limine::file::File> {
         (name != "init.elf", name)
     });
     v
+}
+
+/// The kernel command line from the boot loader, empty if none was given.
+pub fn cmdline() -> &'static str {
+    EXEC_FILE.response().map_or("", |r| r.executable_file().cmdline())
 }
 
 pub fn module_count() -> usize {

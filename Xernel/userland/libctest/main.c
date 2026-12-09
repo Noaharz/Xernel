@@ -279,14 +279,23 @@ static void test_time_and_sysinfo(void) {
     struct timeval tv;
     check(gettimeofday(&tv, 0) == 0 && tv.tv_sec >= r0.tv_sec && tv.tv_usec >= 0 && tv.tv_usec < 1000000,
           "gettimeofday");
-    clock_gettime(CLOCK_REALTIME, &r0);
+    /* Each wall-clock reading sits between two monotonic ones, so being
+     * preempted between the calls cannot fake a drift (it did up to 0.50.0:
+     * the two clocks were read one after the other, and a preemption of more
+     * than 1 ms between them failed the check now and then). */
+    struct timespec m0b, m1b;
     clock_gettime(CLOCK_MONOTONIC, &m0);
+    clock_gettime(CLOCK_REALTIME, &r0);
+    clock_gettime(CLOCK_MONOTONIC, &m0b);
     struct timespec nap = {0, 20000000};
     nanosleep(&nap, 0);
-    clock_gettime(CLOCK_REALTIME, &r1);
     clock_gettime(CLOCK_MONOTONIC, &m1);
-    long long dr = (long long)(ns_of(&r1) - ns_of(&r0)), dm = (long long)(ns_of(&m1) - ns_of(&m0));
-    check(dr >= 20000000 && dr - dm < 1000000 && dm - dr < 1000000, "Wanduhr laeuft mit der monotonen Uhr");
+    clock_gettime(CLOCK_REALTIME, &r1);
+    clock_gettime(CLOCK_MONOTONIC, &m1b);
+    long long dr = (long long)(ns_of(&r1) - ns_of(&r0));
+    long long lo = (long long)(ns_of(&m1) - ns_of(&m0b)), hi = (long long)(ns_of(&m1b) - ns_of(&m0));
+    /* 1 ms slack: the wall clock may be kept at a coarser grain. */
+    check(dr >= 20000000 && dr >= lo - 1000000 && dr <= hi + 1000000, "Wanduhr laeuft mit der monotonen Uhr");
     errno = 0;
     check(clock_settime(CLOCK_REALTIME, &r1) == -1 && errno == EPERM, "clock_settime ohne Clock-Cap -> EPERM");
 
@@ -1550,7 +1559,7 @@ static void test_network(void) {
     errno = 0;
     int rc = connect(r, (struct sockaddr *)&sa, sizeof sa);
     check(rc == -1 && (errno == ECONNREFUSED || errno == ETIMEDOUT), "connect ohne Gegenstelle -> Fehler statt Haengen");
-    printf("   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in %ld ms trotz Paketverlust), zwei Verbindungen, connect ohne Gegenstelle -> %s\n",
+    printf("   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in %ld ms), zwei Verbindungen, connect ohne Gegenstelle -> %s\n",
            echo_ms, strerror(errno));
     close(r);
 }
