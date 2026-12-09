@@ -174,7 +174,7 @@ Hinweise:
   (`RECV`, `WAIT`) **blockieren echt** (seit 0.23.0): der Prozess geht in
   `State::Blocked(BlockReason)`, der Scheduler überspringt ihn, ein `wake` aus
   `SEND`/`SIGNAL` macht ihn wieder `Ready`. Kein Busy-Yield mehr.
-- **Capabilities:** Jeder Prozess hat ein CNode mit 64 Slots. Eine `CapEntry` ist
+- **Capabilities:** Jeder Prozess hat ein CNode mit 128 Slots (bis 0.49: 64). Eine `CapEntry` ist
   `{ cap_type, object, badge }`. Slot-Belegung beim Seeding (`process.rs::seed_caps`):
   | Slot | Inhalt | wer |
   |---|---|---|
@@ -211,7 +211,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 63).
+     Nimm die nächste freie Nummer (heute zuletzt 65).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -422,9 +422,13 @@ nicht pushen, melden.
   jeden Aufruf eine freie Sitzung aus seinem Pool. Sitzungs-Badges tragen eine Generation
   (`gen << 8 | slot`); ein beendetes Sitzungs-Cap wird abgewiesen. xlibcs
   `_Exit` schickt `OP_GROUP_CLOSE`; wer am Server vorbei endet (Absturz,
-  KILL), lässt seine Sockets liegen. Loopback-Tests (127.0.0.1) sind
+  KILL), wird seit 0.50 über sein Lebenszeichen erkannt. Loopback-Tests (127.0.0.1) sind
   deterministisch, SLIRP-DNS nicht: DNS-Tests laufen gegen einen eigenen
   UDP-Server und `XERNEL_DNS`.
+- **Lebenszeichen (seit 0.50):** ein Server, der pro Client etwas
+  festhält, lässt sich beim Öffnen ein `Token` geben (`ipc::token_new` /
+  `xernel_token_new`, kostenlos) und fragt periodisch `token_alive`. Nie
+  einem Server ein `Process`-Cap des Clients geben — das wäre KILL-Recht.
 - **Format der Daten-Platte** steht zweimal: `servers/vfs/src/store.rs` und
   `simulate_torn_commit` in xtask. Wer das eine ändert, ändert das andere.
 - **`SEND` kann blockieren (seit 0.46).** Ein Endpoint hält höchstens 64
@@ -465,6 +469,13 @@ nicht pushen, melden.
   zwischen Prozessen bauen ("das Kind ist sicher schon fertig"), sind mit
   mehreren Kernen falsch — auf das Ergebnis warten, nicht auf die Zeit.
   `XERNEL_CPUS=<n>` startet QEMU mit n Kernen (Standard 2).
+  **GS auf x86 (seit 0.50):** die GS-MSRs gehören der CPU, nicht dem
+  Prozess. Jeder im Kernel geparkte Kontext endet mit `swapgs` und braucht
+  beim Fortsetzen den Zustand „im Kernel“ auf der CPU, auf der er
+  weiterläuft — `arch::switch_context` erzwingt ihn. Wer einen anderen Weg
+  baut, einen Kontext fortzusetzen, muss das auch tun (sonst `#PF` an 0x8
+  in Ring 0, nur sporadisch und nur mit mehreren Kernen). Teste SMP-
+  Änderungen mit `XERNEL_CPUS=4` mehrmals.
 - **Arbeitsverzeichnis driftet** nach `git`-Befehlen zur Repo-Wurzel → Cargo
   findet `Cargo.toml` nicht. Immer mit `cd <repo>/Xernel &&` absichern.
 - **Versionsnummern divergieren:** GitHub-Release-Versionen ≠ interne Phasen-

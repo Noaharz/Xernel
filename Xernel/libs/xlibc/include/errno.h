@@ -32,6 +32,7 @@ int *__errno_location(void);
 #define ENOTSOCK     88
 #define EDESTADDRREQ 89
 #define EMSGSIZE     90
+#define ENOPROTOOPT  92
 #define EPROTONOSUPPORT 93
 #define EOPNOTSUPP   95
 #define EAFNOSUPPORT 97

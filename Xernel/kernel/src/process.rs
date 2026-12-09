@@ -27,7 +27,9 @@ use crate::{arch, elf, println};
 
 const PAGE: u64 = 4096;
 /// Capability-table size for a process.
-const CAP_SLOTS: usize = 64;
+/// Slots per CSpace (128 since 0.50; 64 were too few for a server with a
+/// reply cap per waiting call and a few caps per client).
+const CAP_SLOTS: usize = 128;
 /// Highest user virtual address (exclusive). Used to validate user pointers.
 const USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000;
 /// The PCI windows the root driver task gets capabilities over: the I/O-BAR
@@ -421,6 +423,21 @@ pub fn current_notification_id(slot: usize) -> Option<u64> {
 /// If the current process holds a `Frame` capability in slot `slot`, return the
 /// physical base and page count it names (`(phys, pages)`). Backs
 /// `SYS_MAP_FRAME` — a process can only map a frame it has a capability for.
+/// The process named by the `Token` capability in slot `slot` (0.50).
+pub fn current_token_pid(slot: usize) -> Option<u64> {
+    let guard = SCHED.lock();
+    let s = guard.as_ref()?;
+    let c = s.procs[s.lead()].caps.get(slot).ok()?;
+    (c.cap_type == CapType::Token).then_some(c.object)
+}
+
+/// The pid that names the calling process (its thread group's leader).
+pub fn current_group_pid() -> Option<u64> {
+    let guard = SCHED.lock();
+    let s = guard.as_ref()?;
+    Some(s.procs[s.lead()].pid)
+}
+
 /// Does slot `slot` of the current process hold a `Clock` capability?
 pub fn current_has_clock_cap(slot: usize) -> bool {
     let guard = SCHED.lock();

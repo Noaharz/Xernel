@@ -53,6 +53,7 @@ errnos! {
     ENOTSOCK = "Socket operation on non-socket",
     EDESTADDRREQ = "Destination address required",
     EMSGSIZE = "Message too long",
+    ENOPROTOOPT = "Protocol not available",
     EPROTONOSUPPORT = "Protocol not supported",
     EOPNOTSUPP = "Operation not supported",
     EAFNOSUPPORT = "Address family not supported by protocol",

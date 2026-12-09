@@ -35,6 +35,12 @@ pub enum CapType {
     /// Right to set the wall clock (`REALTIME_SET`, since 0.45). The root
     /// starts with it in [`ROOT_CLOCK_SLOT`]; reading the clock needs nothing.
     Clock = 14,
+    /// A process's sign of life (since 0.50): names one process and grants
+    /// nothing but the question "has it ended?" (`TOKEN_STATUS`). Anyone can
+    /// make one of themselves (`TOKEN_NEW`, no budget) and hand it to a
+    /// server, which then notices when its client dies — by crash or `KILL`
+    /// too, not only by an orderly goodbye.
+    Token = 15,
 }
 
 /// Where the root (pid 0) finds its `Clock` capability.

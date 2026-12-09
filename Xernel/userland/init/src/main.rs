@@ -1744,9 +1744,9 @@ const VIRTIO_REG_SPAN: u64 = 0x40;
 const BLK_BUDGET: u64 = 56 * 1024;
 const BLK_NAMES_BADGE: u64 = 5;
 const NET_PROC_SLOT: u64 = 41;
-/// Rings and buffers (~40 KiB) plus a 16-KiB frame for each of the 13
+/// Rings and buffers (~40 KiB) plus a 16-KiB frame for each of the 20
 /// sessions the network server can hold.
-const NET_BUDGET: u64 = 256 * 1024;
+const NET_BUDGET: u64 = 384 * 1024;
 const NET_NAMES_BADGE: u64 = 6;
 const SYS_IOPORT_DERIVE: u64 = 60;
 /// Budget for the crash service (one endpoint) and for each app.
@@ -2397,7 +2397,24 @@ fn heap_growth_check() -> bool {
             print_row(l, before[i], after[i]);
         }
     }
-    let ok = warm_kib > 1024 && warm_kib < 10_000 && peak_kib > 1024 && peak_kib < 10_000 && size1 == size0 && poor == 10_003 && after == before;
+    // A grown region goes back once it is empty. Not one byte may stay in
+    // use (`after == before`), but a long-lived kernel allocation that
+    // happened to land in a grown region during the peak keeps that one
+    // region: first-fit without moving cannot promise more, and with several
+    // CPUs which allocation it is depends on timing. At most one growth step
+    // (256 KiB) may stay; a leak grows past that.
+    if size1 != size0 {
+        print("   (ein Wachstumsschritt bleibt durch Fragmentierung belegt, kein Byte mehr in Benutzung)\n");
+    }
+    let ok = warm_kib > 1024
+        && warm_kib < 10_000
+        && peak_kib > 1024
+        && peak_kib < 10_000
+        && size1 >= size0
+        && size1 <= size0 + 256 * 1024
+        && size1 / 1024 < peak_kib
+        && poor == 10_003
+        && after == before;
     print(if ok { "   Kernel-Heap — ok (gewachsen, zurueckgegeben, Budget-begrenzt)\n" } else { "   Kernel-Heap — FEHLER\n" });
     ok
 }

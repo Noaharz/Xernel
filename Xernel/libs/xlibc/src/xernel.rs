@@ -21,7 +21,8 @@ use crate::Global;
 pub type xernel_slot_t = u64;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SLOT_FIRST: u64 = 32;
-pub const SLOT_LAST: u64 = 60;
+/// 64 slots, one bit each in `USED` (a CSpace has 128 since 0.50).
+pub const SLOT_LAST: u64 = 95;
 
 static USED: Global<u64> = Global::new(0);
 
@@ -180,6 +181,36 @@ pub unsafe extern "C" fn xernel_call_timeout(
 #[no_mangle]
 pub extern "C" fn xernel_endpoint_alive(ep: xernel_slot_t) -> c_int {
     match ipc::endpoint_alive(ep) {
+        Ok(a) => c_int::from(a),
+        Err(_) => fail(errno::EPERM, -1),
+    }
+}
+
+/// A sign of life of this process (a `Token` cap, since 0.50) in a fresh
+/// slot: hand it to a server so it notices when we end, however we end.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_token_new(out: *mut xernel_slot_t) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return -1;
+    }
+    if ipc::token_new(s).is_err() {
+        xernel_slot_free(s);
+        return fail(errno::EIO, -1);
+    }
+    // SAFETY: checked non-null.
+    unsafe { *out = s };
+    0
+}
+
+/// 1 if the process behind the token in `slot` lives, 0 if it has ended,
+/// -1 + `EPERM` if `slot` holds no token.
+#[no_mangle]
+pub extern "C" fn xernel_token_alive(slot: xernel_slot_t) -> c_int {
+    match ipc::token_alive(slot) {
         Ok(a) => c_int::from(a),
         Err(_) => fail(errno::EPERM, -1),
     }

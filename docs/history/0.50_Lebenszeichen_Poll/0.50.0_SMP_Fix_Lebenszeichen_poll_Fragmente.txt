@@ -1,0 +1,273 @@
+================================================================================
+0.50.0 — SMP-ABSTURZ BEHOBEN, LEBENSZEICHEN, POLL/SELECT, IP-FRAGMENTE
+================================================================================
+
+Zeitraum:      2026-12-09
+Ergebnis:      Der sporadische Kernel-Absturz mit 4 Kernen (#PF an 0x8 in
+               Ring 0) ist gefunden und behoben. Server erfahren jetzt, wenn
+               ein Client abstuerzt oder getoetet wird: ein neues,
+               kostenloses Primitiv, das Lebenszeichen (Token-Cap). Dazu
+               kommen poll/select auf Sockets, shutdown, getsockopt,
+               O_NONBLOCK, ICMP "Port unreachable", IP-Fragmentierung (UDP
+               bis 8 KiB), /etc/hosts, ein DNS-Cache und Dienstnamen. Eine
+               CSpace hat jetzt 128 Slots.
+
+
+--------------------------------------------------------------------------------
+1. DER ABSTURZ MIT 4 KERNEN
+--------------------------------------------------------------------------------
+
+Befund aus 0.49: auf x86_64 mit XERNEL_CPUS=4 endete etwa jeder zweite
+Boot-Test so:
+
+  [xernel] PANIC: ... CPU exception: #PF page fault at 0x8,
+           code PageFaultErrorCode(CAUSED_BY_WRITE)
+  stack_pointer: 0x80fdf8          <- ein User-Stack, in Ring 0
+
+Schreiben an 0x8 in Ring 0 ist genau das Bild, das der Kommentar in
+syscall.rs (gs_force_kernel) beschreibt. Das erste swapgs im Syscall-Eintritt
+bekommt GS.base = 0, und "mov gs:[8], rsp" schreibt an 0x8, noch auf dem
+User-Stack.
+
+Ursache: die GS-MSRs (GS.base, KERNEL_GS_BASE) gehoeren der CPU, nicht dem
+Prozess. Jeder im Kernel geparkte Kontext endet mit einem swapgs:
+  - in einem Syscall blockiert: swapgs + sysretq;
+  - vom Timer verdraengt: swapgs + iretq.
+Beim Fortsetzen erwartet dieses swapgs auf der CPU, auf der es laeuft, den
+Zustand "im Kernel" (GS = PERCPU, KERNEL_GS = 0). Ein Zweitkern erreicht
+seine Leerlauf-Schleife aber direkt nach dem Start, ohne je swapgs
+ausgefuehrt zu haben. Er steht also im Zustand "User". Setzt er von dort
+einen geparkten Prozess fort, dreht dessen swapgs den Zustand falsch herum.
+Der naechste Syscall auf dieser CPU stuerzt dann ab. Seit 0.48 kann ein
+Prozess auf einer anderen CPU weiterlaufen; vorher gab es den Fall nicht.
+
+Fix (kernel/src/arch/x86_64/mod.rs, switch_context): vor JEDEM Wechsel in
+einen geparkten Kontext wird der Zustand "im Kernel" erzwungen. Frische
+Prozesse laufen danach ueber enter_user, das den User-Zustand selbst
+setzt. Der Kernel meldet einmal pro CPU, wenn er den Zustand korrigieren
+musste:
+
+  [smp] CPU 1: GS-Zustand vor dem Wechsel korrigiert
+  [smp] CPU 3: GS-Zustand vor dem Wechsel korrigiert
+
+Beweis: mit 4 Kernen fuenf Laeufe nach dem Fix gruen. Gegenprobe ohne den
+Fix: im ersten von drei Laeufen wieder "#PF page fault at 0x8", FAILED.
+
+Der zweite Befund aus 0.49 ("Kernel-Heap — FEHLER") war kein Leck. Nach
+dem Wachstumstest waren alle Zaehler gleich, auch die belegten
+Heap-Bytes. Nur 256 KiB Heap blieben stehen: eine langlebige
+Kernel-Allokation war waehrend der Spitze in einem gewachsenen Bereich
+gelandet und haelt ihn fest. Ein First-Fit-Heap, der nichts verschiebt,
+kann "exakt zurueck auf 1024 KiB" nicht versprechen. Mit 4 Kernen tritt
+das jetzt bei jedem Lauf auf. Die Pruefung in init verlangt deshalb, was
+wirklich gilt: kein Byte mehr in Benutzung (wie bisher), und hoechstens
+ein Wachstumsschritt bleibt stehen. Ein Leck, das bei jedem Durchlauf
+waechst, faellt weiterhin auf.
+
+
+--------------------------------------------------------------------------------
+2. LEBENSZEICHEN — WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+0.49 raeumte die Sockets eines Prozesses bei exit ab. Wer abstuerzte oder
+getoetet wurde, liess sie liegen, bis der Netz-Server neu startete. Das
+gleiche Problem hat jeder Server, der pro Client etwas festhaelt: Dateien,
+Sitzungen, Sperren, Abonnements.
+
+Was es schon gab, passte nicht:
+  - EP_STATUS (Endpunkt stirbt mit seinem Erzeuger): ein Endpunkt kostet
+    Budget, und viele Prozesse haben keins.
+  - Ein Process-Cap des Clients beim Server: das waere KILL-, LOG- und
+    GRANT-Recht, viel zu viel Autoritaet.
+
+Also ein eigener Cap-Typ Token (15), der genau eine Frage erlaubt:
+
+  TOKEN_NEW(dst_slot)   (64)  Token des Aufrufers. Kein Kernel-Objekt, kein
+                              Budget: die Cap traegt nur die PID.
+  TOKEN_STATUS(slot)    (65)  0 = lebt, 1 = beendet. PIDs werden nie
+                              wiederverwendet, die Antwort betrifft also
+                              nie einen Nachfolger.
+
+xstd: ipc::token_new / token_alive.
+xlibc: xernel_token_new / xernel_token_alive.
+
+Der Netz-Server nimmt das Token bei OP_SESSION an (die erste Sitzung einer
+Gruppe schickt es mit) und fragt alle 100 ms. Endet der Client, schliesst
+er die Gruppe wie bei OP_GROUP_CLOSE.
+
+Damit ein Server Platz fuer solche Caps hat, hat eine CSpace jetzt 128
+statt 64 Slots. xlibc reserviert seine Datei-Sitzung darum auf 125..127
+(vorher 61..63) und vergibt 32..95. Der Netz-Server bietet 40 Sockets und
+18 Sitzungen und hat 384 KiB Budget.
+
+
+--------------------------------------------------------------------------------
+3. WAS IM NETZ DAZUKAM
+--------------------------------------------------------------------------------
+
+poll/select (OP_POLL). Der Client schreibt seine Eintraege (Handle,
+gewuenschte Ereignisse) in den Frame seiner Sitzung. Der Server antwortet
+sofort, wenn etwas bereit ist. Sonst parkt er das Reply-Cap im Poll-Slot
+der Sitzung und antwortet, sobald ein Socket bereit wird oder die Zeit
+ablaeuft. Er prueft das bei jedem Durchlauf seiner Schleife, also etwa
+jede Millisekunde. Der Client braucht dafuer kein Budget und keine
+Notification.
+
+Bereitschaft:
+  - POLLIN: Daten, ein Datagramm, EOF, eine wartende Verbindung am
+    Listener;
+  - POLLOUT: TCP verbunden und nicht halb geschlossen, UDP immer;
+  - POLLHUP/POLLERR: Verbindung zu (mit Fehler);
+  - POLLNVAL: fremder oder ungueltiger Socket.
+Dateien und die Konsole gelten als immer bereit (POSIX fuer regulaere
+Dateien). select baut auf poll auf (FD_SETSIZE 64 = Groesse der
+Descriptor-Tabelle).
+
+shutdown (OP_SHUTDOWN): SHUT_WR schickt FIN; die Gegenseite liest EOF, man
+selbst kann weiter empfangen; send danach gibt EPIPE. SHUT_RD laesst recv
+0 liefern und verwirft, was noch kommt.
+
+getsockopt: SO_ERROR, SO_TYPE, SO_RCVTIMEO (ueber OP_STATUS).
+
+fcntl F_GETFL/F_SETFL mit O_NONBLOCK, und SOCK_NONBLOCK in socket(): recv
+und accept warten dann nicht.
+
+ICMP: fuer ein UDP-Paket an einen Port ohne Socket schickt der Server
+"Port unreachable". Empfaengt er ein solches ICMP fuer ein eigenes Paket,
+meldet der verbundene UDP-Socket beim naechsten recv einmal ECONNREFUSED;
+ein connect im SynSent scheitert ebenso.
+
+IP-Fragmente: Datagramme ueber 1480 Bytes IP-Nutzlast gehen in Fragmenten
+raus (eine ID, MF auf allen ausser dem letzten). Eingehende Fragmente
+werden zusammengesetzt:
+  - hoechstens 16 KiB pro Datagramm, 8 gleichzeitig, 2 s Frist;
+  - doppelte Stuecke werden ignoriert, eine Luecke haelt zurueck.
+UDP_MAX steigt von 1472 auf 8192 Bytes. Die ARP-Warteschlange haelt
+dafuer jetzt fertige IP-Pakete statt Nutzlasten.
+
+Namen:
+  - /etc/hosts wird vor DNS gelesen (die ersten 4 KiB, '#' Kommentare,
+    Aliase).
+  - Ein Cache haelt 16 Namen fuer die TTL der Antwort, hoechstens 1 h.
+    xernel_dns_cache_hits() zaehlt die Treffer fuer Tests.
+  - Dienstnamen ("http", "ssh", "https", ...) aus einer eingebauten
+    Tabelle; ein /etc/services gibt es nicht.
+  - Neues errno: ENOPROTOOPT.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+  [libctest] Absturz ohne exit: Port nach 62 ms wieder frei
+  [libctest] KILL ohne exit: Port nach 94 ms wieder frei
+  [libctest] 266/266 Pruefungen bestanden
+  ...
+  [libctest] 267/267 Pruefungen bestanden
+  xtask: boot-test PASSED
+
+Neue Pruefungen (userland/libctest/main.c):
+  - Token: das eigene lebt; ein Endpunkt ist kein Token (EPERM).
+  - Ein Kind bindet UDP 7200 und wartet auf ein Wort auf genau diesem
+    Port. Dann stuerzt es ab, oder es wird per KILL getoetet. Der Port
+    muss in hoechstens 2 s wieder frei sein; gemessen sind etwa 50 bis
+    100 ms.
+  - test_socket_poll:
+      - SOCK_NONBLOCK; fcntl;
+      - poll mit Zeitlimit; poll mit Konsole und ungueltigem fd;
+      - poll wird von einem Datagramm aus einem anderen Thread geweckt;
+      - select ueber Listener und UDP;
+      - SO_TYPE;
+      - shutdown(SHUT_WR) mit EOF auf der Gegenseite, Daten zurueck,
+        EPIPE;
+      - poll meldet EOF;
+      - accept mit O_NONBLOCK gibt EAGAIN;
+      - RST: POLLHUP/POLLERR und SO_ERROR = ECONNRESET;
+      - unbekannte Option gibt ENOPROTOOPT.
+  - test_udp:
+      - 9000 Bytes geben EMSGSIZE;
+      - 5000 Bytes gehen in Fragmenten ueber Loopback und kommen
+        unveraendert an;
+      - verbundenes UDP an einen geschlossenen Port gibt ECONNREFUSED
+        (ICMP).
+  - Resolver-Kind:
+      - der zweite Name kam aus dem Cache;
+      - "mein-alias" aus /etc/hosts, mit Dienst "http" = 80;
+      - ein unbekannter Dienst gibt EAI_SERVICE.
+
+Gegenproben:
+  - GS-Fix weg, 4 Kerne: "#PF page fault at 0x8", FAILED (1 von 3 Laeufen;
+    der Fehler ist zeitabhaengig).
+  - In einem Lauf drei Brueche zugleich, jeder mit eigener FEHLER-Zeile:
+      - Lebenszeichen nicht geprueft: "Kind stuerzt ab ..." und "Kind per
+        KILL getoetet ..." FEHLER;
+      - poll meldet UDP nie lesbar: "poll wacht auf ..." FEHLER;
+      - Zusammensetzen nie fertig: "5000-Byte-Datagramm ..." FEHLER.
+    Davor hing der Fragment-Test ohne Zeitlimit bis zum Timeout. Er hat
+    jetzt SO_RCVTIMEO 3 s, ein verlorenes Fragment macht ihn rot statt
+    haengen zu lassen.
+
+Ein Testfehler auf dem Weg: im ersten Entwurf stuerzte das Kind gleich
+nach bind ab. Mit 4 Kernen war es manchmal schon abgeraeumt, bevor der
+Elternprozess den Port als belegt gesehen hatte ("Port nach 0 ms frei",
+FEHLER). Jetzt stuerzt es erst auf ein Wort des Elternprozesses hin ab.
+
+Laeufe: x86_64 mit 1, 2 und 4 Kernen PASSED, 4 Kerne mehrmals; AArch64
+PASSED.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+  - Kein IPv6. Das ist ein eigenes Kapitel: Stack (Neighbor Discovery,
+    ICMPv6, SLAAC/DHCPv6), sockaddr_in6, AAAA in getaddrinfo, Tests ueber
+    SLIRPs IPv6. Es ist nicht Teil dieses Schritts.
+  - Lebenszeichen werden gefragt (alle 100 ms), nicht gemeldet. Ein
+    Kernel-Signal beim Tod (Token an eine Notification binden) waere
+    sparsamer; fuer heute genuegt Fragen.
+  - connect und send auf TCP warten auch mit O_NONBLOCK (kein
+    EINPROGRESS); poll auf "connect fertig" gibt es darum nicht.
+  - poll: Dateien und Konsole gelten immer als bereit, auch stdin, wenn
+    nichts getippt ist.
+  - DNS: kein TCP-Fallback, kein negativer Cache, nur A-Records; /etc/hosts
+    nur die ersten 4 KiB.
+  - Fragmente nur bis 16 KiB je Datagramm; TCP fragmentiert nie (MSS).
+  - Der Heap haelt mit 4 Kernen nach dem Wachstumstest einen Schritt von
+    256 KiB, solange die Allokation lebt, die ihn festhaelt. Ein Heap, der
+    langlebige Objekte getrennt legt, waere die Loesung.
+  - Die Diagnose "[smp] CPU n: GS-Zustand ... korrigiert" zeigt, dass der
+    Zustand vorkam und abgefangen wurde. Nicht jede Korrektur waere ohne
+    Fix ein Absturz gewesen (oft folgt ohnehin enter_user).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/arch/x86_64/mod.rs      switch_context erzwingt GS "im Kernel"
+Xernel/kernel/src/arch/x86_64/syscall.rs  gs_force_kernel_at_switch + Meldung
+Xernel/kernel/src/syscall.rs              TOKEN_NEW (64), TOKEN_STATUS (65),
+                                          KERNEL_VERSION 0.50.0
+Xernel/kernel/src/cap.rs                  CapEntry::token
+Xernel/kernel/src/process.rs              CAP_SLOTS 128, current_token_pid,
+                                          current_group_pid
+Xernel/libs/xabi/src/cap.rs, nr.rs        CapType::Token, Nummern 64/65
+Xernel/libs/xstd/src/lib.rs               ipc::token_new / token_alive
+Xernel/libs/xstd/src/net.rs               OP_POLL/SHUTDOWN/STATUS, PollEntry,
+                                          POLL*, UDP_MAX 8192, Lebenszeichen
+Xernel/libs/xstd/src/vfs.rs               ENOPROTOOPT
+Xernel/servers/netstack/src/main.rs       Lebenszeichen, Poll, Shutdown, Status,
+                                          ICMP, Fragmente, ARP-Pakete, Slots
+Xernel/libs/xlibc/src/net.rs              poll, select, shutdown, getsockopt,
+                                          fcntl, SOCK_NONBLOCK, Token bei der
+                                          Sitzung, /etc/hosts, Cache, Dienste
+Xernel/libs/xlibc/src/fs.rs               O_NONBLOCK-Flag, Slots 125..127
+Xernel/libs/xlibc/src/xernel.rs           Slots 32..95, xernel_token_new/alive
+Xernel/libs/xlibc/src/stdlib.rs, errno.rs Exit-Haken umbenannt, ENOPROTOOPT
+Xernel/libs/xlibc/include/...             poll.h, sys/select.h (neu), fcntl.h,
+                                          sys/socket.h, netdb.h, errno.h,
+                                          xernel/ipc.h
+Xernel/userland/init/src/main.rs          Heap-Pruefung, NET_BUDGET 384 KiB
+Xernel/userland/libctest/main.c           neue Tests (s. o.)
+docs/book/src/status.md, syscalls.md, xlibc.md, AGENTS.md

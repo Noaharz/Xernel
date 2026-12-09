@@ -63,7 +63,7 @@ pub extern "C" fn exit(status: c_int) -> ! {
 #[no_mangle]
 pub extern "C" fn _Exit(status: c_int) -> ! {
     // Our sockets at the network server end with us.
-    crate::net::shutdown();
+    crate::net::close_all_at_exit();
     xstd::process::exit(u64::from(status as u8))
 }
 

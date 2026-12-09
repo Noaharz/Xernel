@@ -122,6 +122,7 @@ pub mod err {
     pub const ENOTSOCK: i64 = 88;
     pub const EDESTADDRREQ: i64 = 89;
     pub const EMSGSIZE: i64 = 90;
+    pub const ENOPROTOOPT: i64 = 92;
     pub const EPROTONOSUPPORT: i64 = 93;
     pub const EOPNOTSUPP: i64 = 95;
     pub const EAFNOSUPPORT: i64 = 97;

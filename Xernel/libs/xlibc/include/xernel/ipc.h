@@ -45,6 +45,11 @@ int xernel_call_timeout(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t ca
 /* An endpoint lives as long as the process that created it:
  * 1 alive, 0 dead, -1 (EPERM) no endpoint. */
 int xernel_endpoint_alive(xernel_slot_t ep);
+/* A sign of life of this process (since 0.50): send it to a server, which
+ * asks xernel_token_alive() to notice our end — exit, crash or kill. Free:
+ * needs no budget. 1 alive, 0 ended, -1 (EPERM) no token. */
+int xernel_token_new(xernel_slot_t *out);
+int xernel_token_alive(xernel_slot_t slot);
 int xernel_recv(xernel_slot_t ep, struct xernel_msg *m, xernel_slot_t *cap,
                 xernel_slot_t *reply);
 /* Like xernel_recv with a time limit in ns (XERNEL_FOREVER: none; 0: just

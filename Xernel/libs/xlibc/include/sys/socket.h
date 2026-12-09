@@ -1,7 +1,8 @@
 /* xlibc — sockets, served by Xernel's network server ("net"). IPv4:
  * TCP clients and servers (connect, bind/listen/accept), UDP (sendto/
- * recvfrom, connected UDP), getsockname/getpeername, MSG_DONTWAIT,
- * SO_RCVTIMEO (also limits accept). */
+ * recvfrom, connected UDP), getsockname/getpeername, shutdown,
+ * MSG_DONTWAIT, O_NONBLOCK (recv/accept; send and connect still wait),
+ * SO_RCVTIMEO (also limits accept), poll/select (<poll.h>, <sys/select.h>). */
 #ifndef _XLIBC_SYS_SOCKET_H
 #define _XLIBC_SYS_SOCKET_H
 
@@ -23,6 +24,13 @@ struct sockaddr {
 #define SOCK_DGRAM   2
 #define SOL_SOCKET   1
 #define SO_REUSEADDR 2 /* accepted, no effect: no TIME_WAIT holds a port */
+#define SO_TYPE      3
+#define SO_ERROR     4
+#define SOCK_NONBLOCK 04000    /* or'ed into socket()'s type */
+#define SOCK_CLOEXEC  02000000 /* accepted, no exec */
+#define SHUT_RD   0
+#define SHUT_WR   1
+#define SHUT_RDWR 2
 #define SO_RCVTIMEO 20
 #define MSG_DONTWAIT 0x40
 #define SOMAXCONN   16
@@ -39,5 +47,7 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *addr, 
 int     getsockname(int fd, struct sockaddr *addr, socklen_t *len);
 int     getpeername(int fd, struct sockaddr *addr, socklen_t *len);
 int     setsockopt(int fd, int level, int opt, const void *val, socklen_t len);
+int     getsockopt(int fd, int level, int opt, void *val, socklen_t *len);
+int     shutdown(int fd, int how);
 
 #endif

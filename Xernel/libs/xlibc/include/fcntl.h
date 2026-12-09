@@ -13,6 +13,15 @@
 #define O_TRUNC     01000
 #define O_APPEND    02000
 #define O_DIRECTORY 0200000
+#define O_NONBLOCK  04000   /* sockets: recv/accept never wait */
+
+#define F_GETFD 1
+#define F_SETFD 2
+#define F_GETFL 3
+#define F_SETFL 4
+#define FD_CLOEXEC 1
+
+int fcntl(int fd, int cmd, ...);
 
 /* mode is accepted and ignored: Xernel has no users/permission bits yet. */
 int open(const char *path, int flags, ...);

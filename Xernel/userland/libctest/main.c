@@ -15,6 +15,8 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <netdb.h>
+#include <poll.h>
+#include <sys/select.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
@@ -424,6 +426,14 @@ static int resolver_child(void) {
     struct hostent *h = gethostbyname("TEST.xernel."); /* case and the root dot */
     if (!h || h->h_length != 4 || memcmp(h->h_addr_list[0], "\x0a\x01\x02\x03", 4) != 0) return 5;
     if (gethostbyname("nix.xernel") || h_errno != HOST_NOT_FOUND) return 6;
+    if (xernel_dns_cache_hits() < 1) return 11; /* the second test.xernel came from the cache */
+    /* /etc/hosts comes before DNS (the parent wrote it). */
+    res = 0;
+    if (getaddrinfo("mein-alias", "http", &hints, &res) != 0 ||
+        ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr != inet_addr("10.9.8.7") ||
+        ((struct sockaddr_in *)res->ai_addr)->sin_port != htons(80)) return 12;
+    freeaddrinfo(res);
+    if (getaddrinfo("test.xernel", "gibtsnicht", &hints, &res) != EAI_SERVICE) return 13;
     /* No DNS needed for these. */
     if (getaddrinfo("localhost", "7", &hints, &res) != 0 ||
         ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return 7;
@@ -442,6 +452,23 @@ static int resolver_child(void) {
 /* Child roles: run instead of the test suite when LIBCTEST_ROLE is set. */
 static int child_role(const char *role, int argc, char **argv) {
     if (strcmp(role, "resolver") == 0) return resolver_child();
+    if (strcmp(role, "netcrash") == 0 || strcmp(role, "netsleep") == 0) {
+        /* Take UDP port 7200, then end without exit(): by a fault, or wait
+         * to be killed. Only the sign of life can tell the server. */
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(7200);
+        if (u < 0 || bind(u, (struct sockaddr *)&sa, sizeof sa) != 0) return 1;
+        /* Wait for the parent's word on that very port: it has seen the
+         * port taken, now we may end (no race with its probing). */
+        char cmd[16];
+        for (;;) {
+            ssize_t n = recv(u, cmd, sizeof cmd, 0);
+            if (n == 5 && memcmp(cmd, "crash", 5) == 0 && role[3] == 'c') *(volatile int *)0x50000000 = 1;
+        }
+    }
     if (strcmp(role, "netuser") == 0) {
         /* Take a port and end without closing: exit has to give it back. */
         int u = socket(AF_INET, SOCK_DGRAM, 0), t = socket(AF_INET, SOCK_STREAM, 0);
@@ -954,6 +981,11 @@ static void test_call_lifetime(void) {
 
     /* CALL with a deadline on an endpoint nobody serves. */
     check(xernel_endpoint_new(&e) == 0 && xernel_endpoint_alive(e) == 1, "eigener Endpunkt lebt");
+    xernel_slot_t tok;
+    check(xernel_token_new(&tok) == 0 && xernel_token_alive(tok) == 1, "eigenes Lebenszeichen (Token): lebt");
+    errno = 0;
+    check(xernel_token_alive(e) == -1 && errno == EPERM, "Endpunkt ist kein Token -> EPERM");
+    xernel_slot_free(tok);
     uint64_t t0 = now_ns();
     errno = 0;
     int r = xernel_call_timeout(e, &m, XERNEL_NO_CAP, 0, 20 * 1000000ull);
@@ -1104,10 +1136,24 @@ static void test_udp(void) {
           "Datagramm-Grenzen bleiben erhalten");
     errno = 0;
     check(recv(a, buf, sizeof buf, MSG_DONTWAIT) == -1 && errno == EAGAIN, "MSG_DONTWAIT ohne Daten -> EAGAIN");
-    static char big[2000];
+    static char big[9000], bigin[9000];
     errno = 0;
     check(sendto(b, big, sizeof big, 0, (struct sockaddr *)&sa, sizeof sa) == -1 && errno == EMSGSIZE,
-          "2000-Byte-Datagramm -> EMSGSIZE");
+          "9000-Byte-Datagramm -> EMSGSIZE");
+    struct timeval limit = {3, 0}; /* a lost fragment must fail, not hang */
+    setsockopt(a, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    for (int i = 0; i < 5000; i++) big[i] = (char)(i * 31 + 7);
+    check(sendto(b, big, 5000, 0, (struct sockaddr *)&sa, sizeof sa) == 5000 && recv(a, bigin, sizeof bigin, 0) == 5000 &&
+              memcmp(big, bigin, 5000) == 0,
+          "5000-Byte-Datagramm in IP-Fragmenten, zusammengesetzt und unveraendert");
+    /* Nobody on 7999: ICMP port unreachable -> connected UDP hears it. */
+    int z = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in nobody = loop_addr(7999);
+    errno = 0;
+    check(connect(z, (struct sockaddr *)&nobody, sizeof nobody) == 0 && send(z, "?", 1, 0) == 1 &&
+              recv(z, buf, sizeof buf, 0) == -1 && errno == ECONNREFUSED,
+          "UDP an geschlossenen Port: ICMP unreachable -> ECONNREFUSED");
+    close(z);
     /* Connected UDP: send/recv without addresses; others are not heard. */
     check(connect(b, (struct sockaddr *)&sa, sizeof sa) == 0 && send(b, "verbunden", 9, 0) == 9 &&
               recv(a, buf, sizeof buf, 0) == 9,
@@ -1211,6 +1257,95 @@ static void test_tcp_server(void) {
     close(ud);
 }
 
+static int poll_target;
+static void *send_later(void *arg) {
+    (void)arg;
+    struct timespec d = {0, 100000000};
+    nanosleep(&d, 0);
+    struct sockaddr_in sa = loop_addr(7300);
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    sendto(s, "spaet", 5, 0, (struct sockaddr *)&sa, sizeof sa);
+    close(s);
+    return 0;
+}
+
+/* poll/select, O_NONBLOCK, shutdown, getsockopt (since 0.50). */
+static void test_socket_poll(void) {
+    int u = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in sa = loop_addr(7300);
+    char buf[64];
+    check(bind(u, (struct sockaddr *)&sa, sizeof sa) == 0, "SOCK_NONBLOCK-Socket gebunden");
+    errno = 0;
+    check(recv(u, buf, sizeof buf, 0) == -1 && errno == EAGAIN, "O_NONBLOCK: recv ohne Daten -> EAGAIN sofort");
+    check((fcntl(u, F_GETFL) & O_NONBLOCK) && fcntl(u, F_SETFL, 0) == 0 && !(fcntl(u, F_GETFL) & O_NONBLOCK),
+          "fcntl F_GETFL/F_SETFL O_NONBLOCK");
+    struct pollfd p[3] = {{u, POLLIN, 0}, {1, POLLOUT, 0}, {57, POLLIN, 0}};
+    check(poll(p, 1, 100) == 0 && p[0].revents == 0, "poll ohne Daten -> 0 nach Zeitlimit");
+    check(poll(p, 3, 0) == 2 && p[1].revents == POLLOUT && p[2].revents == POLLNVAL, "poll: Konsole bereit, ungueltiger fd -> POLLNVAL");
+    poll_target = u;
+    pthread_t t;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pthread_create(&t, 0, send_later, 0);
+    p[0].revents = 0;
+    int rc = poll(p, 1, 5000);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    pthread_join(t, 0);
+    check(rc == 1 && p[0].revents == POLLIN && ms < 2000, "poll wacht auf, sobald ein Datagramm kommt");
+    check(recv(u, buf, sizeof buf, 0) == 5, "das Datagramm ist danach lesbar");
+
+    /* select over a listener and a UDP socket. */
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in la = loop_addr(8090);
+    bind(l, (struct sockaddr *)&la, sizeof la);
+    listen(l, 2);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (struct sockaddr *)&la, sizeof la);
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(l, &r);
+    FD_SET(u, &r);
+    struct timeval tv = {2, 0};
+    int n = select(l > u ? l + 1 : u + 1, &r, 0, 0, &tv);
+    check(n == 1 && FD_ISSET(l, &r) && !FD_ISSET(u, &r), "select: Listener mit wartender Verbindung lesbar, UDP nicht");
+    int s = accept(l, 0, 0);
+    int so = 0;
+    socklen_t sl = sizeof so;
+    check(getsockopt(s, SOL_SOCKET, SO_TYPE, &so, &sl) == 0 && so == SOCK_STREAM && sl == sizeof so &&
+              getsockopt(u, SOL_SOCKET, SO_TYPE, &so, &sl) == 0 && so == SOCK_DGRAM,
+          "getsockopt SO_TYPE");
+    /* Half close: the client is done writing, can still read. */
+    check(shutdown(c, SHUT_WR) == 0, "shutdown(SHUT_WR)");
+    check(recv(s, buf, sizeof buf, 0) == 0, "Gegenseite liest EOF nach SHUT_WR");
+    check(send(s, "noch was", 8, 0) == 8 && recv_all(c, (unsigned char *)buf, 8) == 8 && memcmp(buf, "noch was", 8) == 0,
+          "nach SHUT_WR kommt noch etwas an");
+    errno = 0;
+    check(send(c, "x", 1, 0) == -1 && errno == EPIPE, "send nach SHUT_WR -> EPIPE");
+    struct pollfd q = {c, POLLIN, 0};
+    close(s);
+    check(poll(&q, 1, 2000) == 1 && (q.revents & POLLIN) && recv(c, buf, sizeof buf, 0) == 0, "poll meldet EOF als POLLIN");
+    close(c);
+    /* A connection reset while waiting: SO_ERROR says why. */
+    fcntl(l, F_SETFL, O_NONBLOCK);
+    errno = 0;
+    check(accept(l, 0, 0) == -1 && errno == EAGAIN, "O_NONBLOCK: accept ohne Verbindung -> EAGAIN");
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (struct sockaddr *)&la, sizeof la);
+    close(l); /* unaccepted: c gets an RST */
+    q.fd = c;
+    q.revents = 0;
+    int err = 0;
+    sl = sizeof err;
+    check(poll(&q, 1, 2000) == 1 && (q.revents & (POLLHUP | POLLERR)) &&
+              getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &sl) == 0 && err == ECONNRESET,
+          "RST: poll meldet POLLHUP/POLLERR, SO_ERROR = ECONNRESET");
+    errno = 0;
+    check(getsockopt(c, SOL_SOCKET, 99, &err, &sl) == -1 && errno == ENOPROTOOPT, "unbekannte Option -> ENOPROTOOPT");
+    close(c);
+    close(u);
+}
+
 /* The DNS server thread: answers A queries on 127.0.0.1:5353 until told to
  * stop ("test.xernel" = 10.1.2.3 and 10.1.2.4, everything else NXDOMAIN). */
 static volatile int dns_stop;
@@ -1257,6 +1392,11 @@ static void test_dns(void) {
     int u = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in sa = loop_addr(5353);
     check(bind(u, (struct sockaddr *)&sa, sizeof sa) == 0, "DNS-Testserver auf 127.0.0.1:5353");
+    mkdir("/etc", 0755);
+    FILE *hf = fopen("/etc/hosts", "w");
+    check(hf && fputs("# Testeintraege\n127.0.0.1 localhost\n10.9.8.7   meinserver mein-alias  # Kommentar\n", hf) >= 0 &&
+              fclose(hf) == 0,
+          "/etc/hosts geschrieben");
     pthread_t t;
     dns_stop = 0;
     pthread_create(&t, 0, dns_server, &u);
@@ -1286,6 +1426,56 @@ static void test_dns(void) {
         }
     }
     check(all, "16 Kinder nacheinander: Port 7100 und Sitzung kommen beim Ende zurueck");
+
+    /* Ends without exit(): the server learns it from the child's token. */
+    for (int kind = 0; kind < 2; kind++) {
+        char *cenv[] = {kind ? "LIBCTEST_ROLE=netsleep" : "LIBCTEST_ROLE=netcrash", "XERNEL_NAMES=6", 0};
+        int started = xernel_spawn("libctest.elf", cenv, XERNEL_SPAWN_SUSPENDED, &child) > 0 &&
+                      xernel_cap_grant(child, 6, 6) == 0 && xernel_resume(child) == 0;
+        struct sockaddr_in p7200 = loop_addr(7200);
+        int probe = socket(AF_INET, SOCK_DGRAM, 0);
+        /* Wait until the child holds the port (bind fails), at most 5 s. */
+        int held = 0;
+        for (int i = 0; started && i < 500 && !held; i++) {
+            errno = 0;
+            if (bind(probe, (struct sockaddr *)&p7200, sizeof p7200) == 0) {
+                close(probe); /* the child is not there yet: give it back */
+                probe = socket(AF_INET, SOCK_DGRAM, 0);
+                struct timespec d = {0, 10000000};
+                nanosleep(&d, 0);
+            } else {
+                held = errno == EADDRINUSE;
+            }
+        }
+        if (kind) {
+            xernel_kill(child, 9);
+        } else if (held) {
+            int s = socket(AF_INET, SOCK_DGRAM, 0);
+            sendto(s, "crash", 5, 0, (struct sockaddr *)&p7200, sizeof p7200);
+            close(s);
+        }
+        long code = started ? xernel_wait(child) : -1;
+        if (started) xernel_slot_free(child);
+        /* Then the port must come back within 2 s (the server looks every
+         * 100 ms). */
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int back = 0;
+        for (int i = 0; held && i < 200 && !back; i++) {
+            back = bind(probe, (struct sockaddr *)&p7200, sizeof p7200) == 0;
+            if (!back) {
+                struct timespec d = {0, 10000000};
+                nanosleep(&d, 0);
+            }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        close(probe);
+        long ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        check(held && code == (kind ? 9 : 256) && back,
+              kind ? "Kind per KILL getoetet: der Server gibt Port 7200 selbst frei"
+                   : "Kind stuerzt ab: der Server gibt Port 7200 selbst frei");
+        printf("   [libctest] %s ohne exit: Port nach %ld ms wieder frei\n", kind ? "KILL" : "Absturz", ms);
+    }
     printf("   [libctest] Netz-Server: UDP, eigener TCP-Server (listen/accept), DNS (%d Anfragen beantwortet)\n", dns_answered);
 }
 
@@ -1389,6 +1579,7 @@ int main(int argc, char **argv, char **envp) {
     test_network();
     test_udp();
     test_tcp_server();
+    test_socket_poll();
     test_dns();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);

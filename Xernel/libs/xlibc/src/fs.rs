@@ -34,10 +34,12 @@ struct Session {
     frame: u64,
 }
 
-/// CNode slots xlibc reserves for itself (the top of the 64-slot CNode).
-pub const SLOT_VFS: u64 = 61;
-pub const SLOT_SESSION: u64 = 62;
-pub const SLOT_FRAME: u64 = 63;
+/// CNode slots xlibc reserves for itself: the top of the CNode (128 slots
+/// since 0.50; until then 61..=63, now inside the range `xernel_slot_alloc`
+/// hands out).
+pub const SLOT_VFS: u64 = 125;
+pub const SLOT_SESSION: u64 = 126;
+pub const SLOT_FRAME: u64 = 127;
 
 /// 0 = not looked up yet, 1 = connected, 2 = no file service.
 static STATE: Global<(u8, Session)> = Global::new((0, Session { req: 0, frame: 0 }));
@@ -175,6 +177,8 @@ unsafe fn path_of<'a>(p: *const c_char) -> Result<&'a [u8], c_int> {
 /// Marks a descriptor as a socket (`crate::net`); `sfd` is then the
 /// server's socket handle and `off` the receive timeout in ms.
 pub(crate) const F_SOCKET: u64 = 1 << 62;
+/// A socket with `O_NONBLOCK`: receiving and accepting never wait.
+pub(crate) const F_NONBLOCK: u64 = 1 << 61;
 
 fn raw_desc(fd: c_int) -> Result<Desc, c_int> {
     let i = usize::try_from(fd).map_err(|_| errno::EBADF)?;
@@ -191,13 +195,51 @@ fn desc(fd: c_int) -> Result<Desc, c_int> {
     Ok(d)
 }
 
-/// The socket behind `fd`: `(handle, receive timeout in ms)`.
+/// The socket behind `fd`: `(handle, receive timeout in ms)` — the timeout
+/// is `xstd::net::NO_WAIT` for a non-blocking socket.
 pub(crate) fn socket_of(fd: c_int) -> Result<(u64, u64), c_int> {
     let d = raw_desc(fd)?;
     if d.flags & F_SOCKET == 0 {
         return Err(errno::ENOTSOCK);
     }
-    Ok((d.sfd, d.off))
+    Ok((d.sfd, if d.flags & F_NONBLOCK != 0 { xstd::net::NO_WAIT } else { d.off }))
+}
+
+/// The receive timeout set with `SO_RCVTIMEO` (ms, 0 = none).
+pub(crate) fn socket_timeout(fd: c_int) -> Result<u64, c_int> {
+    let d = raw_desc(fd)?;
+    if d.flags & F_SOCKET == 0 {
+        return Err(errno::ENOTSOCK);
+    }
+    Ok(d.off)
+}
+
+/// `fcntl(F_GETFL)`: `O_NONBLOCK` on sockets; files report `O_RDWR`.
+pub(crate) fn status_flags(fd: c_int) -> Result<c_int, c_int> {
+    let d = raw_desc(fd)?;
+    Ok(if d.flags & F_NONBLOCK != 0 { O_NONBLOCK | 2 } else { 2 })
+}
+
+/// `fcntl(F_SETFL)`: only `O_NONBLOCK`, and only sockets honour it.
+pub(crate) fn set_status_flags(fd: c_int, fl: c_int) -> Result<(), c_int> {
+    let _guard = FsGuard::new();
+    let mut d = raw_desc(fd)?;
+    if d.flags & F_SOCKET != 0 {
+        if fl & O_NONBLOCK != 0 {
+            d.flags |= F_NONBLOCK;
+        } else {
+            d.flags &= !F_NONBLOCK;
+        }
+        set_desc(fd, Some(d));
+    }
+    Ok(())
+}
+
+pub(crate) const O_NONBLOCK: c_int = 0o4000;
+
+/// Does `fd` name anything (console 0–2 or a descriptor)?
+pub(crate) fn fd_valid(fd: c_int) -> bool {
+    (0..FIRST_FILE_FD as c_int).contains(&fd) || raw_desc(fd).is_ok()
 }
 
 pub(crate) fn is_socket(fd: c_int) -> bool {

@@ -298,6 +298,15 @@ pub const SYS_REALTIME_SET: u64 = 62;
 /// stayed full (nothing sent). `0` = just try, `u64::MAX` = forever.
 pub const SYS_SEND_TIMEOUT: u64 = 63;
 
+/// `TOKEN_NEW(dst_slot) -> 0` — a `Token` cap naming the caller into
+/// `dst_slot` (since 0.50). Free: no kernel object, no budget.
+pub const SYS_TOKEN_NEW: u64 = 64;
+
+/// `TOKEN_STATUS(slot) -> 0 | 1` — has the process behind the `Token` cap
+/// in `slot` ended (1) or does it live (0)? Pids are never reused, so the
+/// answer cannot be about a successor.
+pub const SYS_TOKEN_STATUS: u64 = 65;
+
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
 // drift apart — a mismatch is a compile error, not a wrong syscall at runtime.
@@ -333,6 +342,7 @@ const _: () = {
     assert!(SYS_IOPORT_DERIVE == nr::IOPORT_DERIVE);
     assert!(SYS_REALTIME == nr::REALTIME && SYS_REALTIME_SET == nr::REALTIME_SET);
     assert!(SYS_SEND_TIMEOUT == nr::SEND_TIMEOUT);
+    assert!(SYS_TOKEN_NEW == nr::TOKEN_NEW && SYS_TOKEN_STATUS == nr::TOKEN_STATUS);
 };
 
 // The DMA window [0x6000_0000, 0x7000_0000) and the shared-frame window
@@ -357,7 +367,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.49.0";
+const KERNEL_VERSION: &str = "0.50.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -399,6 +409,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_CAP_IDENTIFY => sys_cap_identify(args[0], args[1]),
         SYS_SEND => sys_send(args[0], args[1], args[2], u64::MAX),
         SYS_SEND_TIMEOUT => sys_send(args[0], args[1], args[2], args[3]),
+        SYS_TOKEN_NEW => sys_token_new(args[0]),
+        SYS_TOKEN_STATUS => sys_token_status(args[0]),
         SYS_RECV => sys_recv(args[0], args[1], args[2]),
         SYS_SPAWN => crate::process::spawn(args[0], args[1]).unwrap_or(u64::MAX),
         SYS_SIGNAL => sys_signal(args[0], args[1]),
@@ -1248,6 +1260,25 @@ fn sys_ioport_derive(src_slot: u64, dst_slot: u64, base: u64, count: u64) -> u64
         0
     } else {
         u64::MAX
+    }
+}
+
+fn sys_token_new(dst_slot: u64) -> u64 {
+    let Some(pid) = crate::process::current_group_pid() else {
+        return u64::MAX;
+    };
+    if crate::process::current_cap_install(dst_slot as usize, CapEntry::token(pid)) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_token_status(slot: u64) -> u64 {
+    match crate::process::current_token_pid(slot as usize) {
+        // 0 = running/blocked/suspended; 1 = ended; 2 = already reaped.
+        Some(pid) => u64::from(crate::process::get_status(pid) != 0),
+        None => u64::MAX,
     }
 }
 

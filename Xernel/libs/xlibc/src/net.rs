@@ -34,6 +34,14 @@ pub const SOL_SOCKET: c_int = 1;
 pub const SO_REUSEADDR: c_int = 2;
 pub const SO_RCVTIMEO: c_int = 20;
 pub const MSG_DONTWAIT: c_int = 0x40;
+pub const SO_TYPE: c_int = 3;
+pub const SO_ERROR: c_int = 4;
+/// Or'ed into the `type` of `socket()` (Linux values).
+pub const SOCK_NONBLOCK: c_int = 0o4000;
+pub const SOCK_CLOEXEC: c_int = 0o2_000_000;
+pub const SHUT_RD: c_int = 0;
+pub const SHUT_WR: c_int = 1;
+pub const SHUT_RDWR: c_int = 2;
 
 pub type socklen_t = u32;
 
@@ -77,12 +85,18 @@ fn slot_free(s: u64) {
 
 /// `OP_SESSION` on `via` (the name-service cap: a new group; a session cap:
 /// one more session of its group), then map the session's frame.
-fn open_session(via: u64) -> Option<Session> {
+fn open_session(via: u64, via_is_service: bool) -> Option<Session> {
     let req = crate::xernel::xernel_slot_alloc();
     let frame = crate::xernel::xernel_slot_alloc();
+    // A new group carries our sign of life: the server notices our end
+    // even if `exit` never runs (crash, KILL).
+    let token = crate::xernel::xernel_slot_alloc();
+    let send_token = via_is_service && token != crate::xernel::NO_CAP && ipc::token_new(token).is_ok();
     let ok = (|| {
         let mut m = Msg::new(net::OP_SESSION);
-        ipc::call(via, &mut m, ipc::NO_CAP, req).ok()?;
+        let r = ipc::call(via, &mut m, if send_token { token } else { ipc::NO_CAP }, req);
+        slot_free(token);
+        r.ok()?;
         if (m.word as i64) < 0 {
             return None;
         }
@@ -103,7 +117,7 @@ fn open_session(via: u64) -> Option<Session> {
 fn open_first() -> Option<Session> {
     let names = crate::fs::names_slot()?;
     let tmp = crate::xernel::xernel_slot_alloc();
-    let s = xstd::names::lookup(names, b"net", tmp).ok().and_then(|()| open_session(tmp));
+    let s = xstd::names::lookup(names, b"net", tmp).ok().and_then(|()| open_session(tmp, true));
     slot_free(tmp);
     s
 }
@@ -163,7 +177,7 @@ fn lease() -> Result<Lease, c_int> {
         }
     }
     if p.open < POOL {
-        if let Some(s) = open_session(p.sess[0].req) {
+        if let Some(s) = open_session(p.sess[0].req, false) {
             let k = p.open;
             p.sess[k] = s;
             p.open += 1;
@@ -180,7 +194,7 @@ fn lease() -> Result<Lease, c_int> {
 
 /// At exit (`_Exit`): close every socket of this process at the server and
 /// free its sessions there.
-pub(crate) fn shutdown() {
+pub(crate) fn close_all_at_exit() {
     // SAFETY: the process is ending; nobody else opens sessions now.
     let p = unsafe { &mut *STATE.get() };
     if p.state == 1 {
@@ -248,6 +262,8 @@ pub extern "C" fn socket(domain: c_int, ty: c_int, proto: c_int) -> c_int {
     if domain != AF_INET {
         return fail(errno::EAFNOSUPPORT, -1);
     }
+    let nonblock = ty & SOCK_NONBLOCK != 0;
+    let ty = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
     let kind = match (ty, proto) {
         (SOCK_STREAM, 0 | IPPROTO_TCP) => net::KIND_TCP,
         (SOCK_DGRAM, 0 | IPPROTO_UDP) => net::KIND_UDP,
@@ -257,7 +273,11 @@ pub extern "C" fn socket(domain: c_int, ty: c_int, proto: c_int) -> c_int {
         Ok(h) => h,
         Err(e) => return fail(e, -1),
     };
-    adopt(h)
+    let fd = adopt(h);
+    if fd >= 0 && nonblock {
+        let _ = crate::fs::set_status_flags(fd, crate::fs::O_NONBLOCK);
+    }
+    fd
 }
 
 /// A new server socket handle becomes a descriptor.
@@ -622,6 +642,264 @@ pub extern "C" fn inet_ntoa(a: u32) -> *const c_char {
     buf.as_ptr().cast()
 }
 
+/// End reading (`SHUT_RD`: `recv` returns 0, what arrives is dropped),
+/// writing (`SHUT_WR`: TCP sends FIN, the peer reads EOF; we can still
+/// receive), or both.
+#[no_mangle]
+pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
+    if !(SHUT_RD..=SHUT_RDWR).contains(&how) {
+        return fail(errno::EINVAL, -1);
+    }
+    match handle(fd).and_then(|(h, _)| call(net::OP_SHUTDOWN, h, how as u64, 0)) {
+        Ok(_) => 0,
+        Err(e) => fail(e, -1),
+    }
+}
+
+unsafe fn put_int(val: *mut c_void, len: *mut socklen_t, v: c_int) -> c_int {
+    // SAFETY: C contract — `*len` bytes at `val`.
+    unsafe {
+        if val.is_null() || len.is_null() || (*len as usize) < core::mem::size_of::<c_int>() {
+            return fail(errno::EINVAL, -1);
+        }
+        core::ptr::write_unaligned(val.cast::<c_int>(), v);
+        *len = core::mem::size_of::<c_int>() as socklen_t;
+    }
+    0
+}
+
+/// `SO_ERROR` (the socket's error, e.g. `ECONNRESET`; 0 = none),
+/// `SO_TYPE`, `SO_RCVTIMEO`, `SO_REUSEADDR` (always 0).
+#[no_mangle]
+pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, opt: c_int, val: *mut c_void, len: *mut socklen_t) -> c_int {
+    let (h, _) = match handle(fd) {
+        Ok(s) => s,
+        Err(e) => return fail(e, -1),
+    };
+    if level != SOL_SOCKET {
+        return fail(errno::ENOPROTOOPT, -1);
+    }
+    match opt {
+        SO_ERROR | SO_TYPE => match call(net::OP_STATUS, h, 0, 0) {
+            Ok(w) => {
+                let v = if opt == SO_ERROR {
+                    (w & 0xFFFF_FFFF) as c_int
+                } else if w >> 32 == net::KIND_UDP {
+                    SOCK_DGRAM
+                } else {
+                    SOCK_STREAM
+                };
+                // SAFETY: forwarded C contract.
+                unsafe { put_int(val, len, v) }
+            }
+            Err(e) => fail(e, -1),
+        },
+        // SAFETY: forwarded C contract.
+        SO_REUSEADDR => unsafe { put_int(val, len, 0) },
+        SO_RCVTIMEO => {
+            let ms = crate::fs::socket_timeout(fd).unwrap_or(0);
+            // SAFETY: C contract — `*len` bytes at `val`.
+            unsafe {
+                if val.is_null() || len.is_null() || (*len as usize) < core::mem::size_of::<timeval>() {
+                    return fail(errno::EINVAL, -1);
+                }
+                let tv = timeval { tv_sec: (ms / 1000) as _, tv_usec: ((ms % 1000) * 1000) as _ };
+                core::ptr::write_unaligned(val.cast::<timeval>(), tv);
+                *len = core::mem::size_of::<timeval>() as socklen_t;
+            }
+            0
+        }
+        _ => fail(errno::ENOPROTOOPT, -1),
+    }
+}
+
+pub const F_GETFD: c_int = 1;
+pub const F_SETFD: c_int = 2;
+pub const F_GETFL: c_int = 3;
+pub const F_SETFL: c_int = 4;
+
+/// `fcntl`: `F_GETFL`/`F_SETFL` (`O_NONBLOCK` on sockets), `F_GETFD`/
+/// `F_SETFD` (accepted; there is no exec, so close-on-exec means nothing).
+#[no_mangle]
+pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
+    if !crate::fs::fd_valid(fd) {
+        return fail(errno::EBADF, -1);
+    }
+    match cmd {
+        F_GETFD => 0,
+        F_SETFD => 0,
+        F_GETFL => crate::fs::status_flags(fd).unwrap_or(2),
+        F_SETFL => {
+            // SAFETY: C contract — F_SETFL passes an int.
+            let fl: c_int = unsafe { args.next_arg() };
+            match crate::fs::set_status_flags(fd, fl) {
+                Ok(()) => 0,
+                Err(e) => fail(e, -1),
+            }
+        }
+        _ => fail(errno::EINVAL, -1),
+    }
+}
+
+#[repr(C)]
+pub struct pollfd {
+    pub fd: c_int,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// Timeout for the server: C's -1 (forever) / 0 (just look) / ms.
+fn poll_timeout(ms: c_int) -> u64 {
+    match ms {
+        t if t < 0 => 0,
+        0 => net::NO_WAIT,
+        t => t as u64,
+    }
+}
+
+/// `poll`: sockets through the network server (it answers once one of
+/// them is ready or the time is up); files and the console count as always
+/// ready, as POSIX has it for regular files.
+#[no_mangle]
+pub unsafe extern "C" fn poll(fds: *mut pollfd, n: u64, timeout: c_int) -> c_int {
+    if n as usize > net::POLL_MAX || (n > 0 && fds.is_null()) {
+        return fail(errno::EINVAL, -1);
+    }
+    // SAFETY: C contract — `n` entries at `fds`.
+    let fds = unsafe { core::slice::from_raw_parts_mut(fds, n as usize) };
+    let mut ready = 0;
+    let mut socks = 0usize;
+    for p in fds.iter_mut() {
+        p.revents = 0;
+        if p.fd < 0 {
+            continue;
+        }
+        if !crate::fs::fd_valid(p.fd) {
+            p.revents = net::POLLNVAL as i16;
+            ready += 1;
+        } else if crate::fs::is_socket(p.fd) {
+            socks += 1;
+        } else {
+            p.revents = p.events & (net::POLLIN | net::POLLOUT) as i16;
+            if p.revents != 0 {
+                ready += 1;
+            }
+        }
+    }
+    if socks == 0 {
+        if ready == 0 && timeout != 0 {
+            // Nothing that could ever become ready: just sleep.
+            if timeout > 0 {
+                let d = crate::time::timespec { tv_sec: i64::from(timeout / 1000), tv_nsec: i64::from(timeout % 1000) * 1_000_000 };
+                // SAFETY: a valid timespec.
+                unsafe { crate::pthread::nanosleep(&d, core::ptr::null_mut()) };
+            } else {
+                return fail(errno::EINVAL, -1); // would sleep forever
+            }
+        }
+        return ready;
+    }
+    let l = match lease() {
+        Ok(l) => l,
+        Err(e) => return fail(e, -1),
+    };
+    let f = l.frame();
+    let mut k = 0;
+    for p in fds.iter() {
+        if p.fd >= 0 && p.revents == 0 && crate::fs::is_socket(p.fd) {
+            let (h, _) = crate::fs::socket_of(p.fd).unwrap_or((u64::from(u32::MAX), 0));
+            let e = net::PollEntry { sock: h as u32, events: p.events as u16, revents: 0 };
+            // SAFETY: k < POLL_MAX entries of 8 bytes fit in the frame.
+            unsafe { core::ptr::write_unaligned(f.add(k * 8).cast::<net::PollEntry>(), e) };
+            k += 1;
+        }
+    }
+    let t = if ready > 0 { net::NO_WAIT } else { poll_timeout(timeout) };
+    if let Err(e) = l.call(net::OP_POLL, k as u64, t, 0) {
+        return fail(e, -1);
+    }
+    let mut k = 0;
+    for p in fds.iter_mut() {
+        if p.fd >= 0 && p.revents == 0 && crate::fs::is_socket(p.fd) {
+            // SAFETY: as written above, now with revents.
+            let e = unsafe { core::ptr::read_unaligned(f.add(k * 8).cast::<net::PollEntry>()) };
+            p.revents = e.revents as i16;
+            if p.revents != 0 {
+                ready += 1;
+            }
+            k += 1;
+        }
+    }
+    ready
+}
+
+/// `fd_set`: one bit per descriptor (`FD_SETSIZE` = 64, the size of the
+/// descriptor table).
+#[repr(C)]
+pub struct fd_set {
+    pub bits: [u64; 1],
+}
+
+/// `select` on top of `poll`. `exceptfds` never fire (no out-of-band data).
+#[no_mangle]
+pub unsafe extern "C" fn select(nfds: c_int, r: *mut fd_set, w: *mut fd_set, x: *mut fd_set, tv: *mut timeval) -> c_int {
+    if !(0..=64).contains(&nfds) {
+        return fail(errno::EINVAL, -1);
+    }
+    let get = |s: *mut fd_set, fd: c_int| -> bool {
+        // SAFETY: C contract — a non-null set is a valid fd_set.
+        !s.is_null() && unsafe { (*s).bits[0] } & (1u64 << fd) != 0
+    };
+    let mut list: [pollfd; 64] = core::array::from_fn(|_| pollfd { fd: -1, events: 0, revents: 0 });
+    let mut n = 0;
+    for fd in 0..nfds {
+        let ev = if get(r, fd) { net::POLLIN as i16 } else { 0 } | if get(w, fd) { net::POLLOUT as i16 } else { 0 };
+        if ev != 0 {
+            list[n] = pollfd { fd, events: ev, revents: 0 };
+            n += 1;
+        }
+    }
+    let timeout = if tv.is_null() {
+        -1
+    } else {
+        // SAFETY: C contract.
+        let t = unsafe { core::ptr::read_unaligned(tv) };
+        if t.tv_sec < 0 || t.tv_usec < 0 {
+            return fail(errno::EINVAL, -1);
+        }
+        (t.tv_sec as i64 * 1000 + (t.tv_usec as i64 + 999) / 1000).min(i64::from(c_int::MAX)) as c_int
+    };
+    // SAFETY: `list` holds `n` entries.
+    let rc = unsafe { poll(list.as_mut_ptr(), n as u64, timeout) };
+    if rc < 0 {
+        return -1;
+    }
+    let mut count = 0;
+    // SAFETY: C contract — non-null sets are writable.
+    unsafe {
+        for s in [r, w, x] {
+            if !s.is_null() {
+                (*s).bits[0] = 0;
+            }
+        }
+        for p in &list[..n] {
+            if p.revents & net::POLLNVAL as i16 != 0 {
+                return fail(errno::EBADF, -1);
+            }
+            let any = (net::POLLERR | net::POLLHUP) as i16;
+            if !r.is_null() && p.events & net::POLLIN as i16 != 0 && p.revents & (net::POLLIN as i16 | any) != 0 {
+                (*r).bits[0] |= 1 << p.fd;
+                count += 1;
+            }
+            if !w.is_null() && p.events & net::POLLOUT as i16 != 0 && p.revents & (net::POLLOUT as i16 | any) != 0 {
+                (*w).bits[0] |= 1 << p.fd;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 // ------------------------------------------------------------- DNS resolver
 
 /// `getaddrinfo` error codes (`netdb.h`).
@@ -685,7 +963,7 @@ fn skip_name(m: &[u8], mut i: usize) -> Option<usize> {
 }
 
 /// The A records of a DNS answer to query `id`.
-fn parse_answer(m: &[u8], id: u16, out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
+fn parse_answer(m: &[u8], id: u16, out: &mut [u32; MAX_ADDRS], ttl: &mut u32) -> Result<usize, c_int> {
     if m.len() < 12 || u16::from_be_bytes([m[0], m[1]]) != id || m[2] & 0x80 == 0 {
         return Err(EAI_AGAIN); // not ours: keep waiting
     }
@@ -710,6 +988,7 @@ fn parse_answer(m: &[u8], id: u16, out: &mut [u32; MAX_ADDRS]) -> Result<usize, 
         if ty == 1 && class == 1 && len == 4 && n < MAX_ADDRS {
             out[n] = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
             n += 1;
+            *ttl = (*ttl).min(u32::from_be_bytes([rr[4], rr[5], rr[6], rr[7]]));
         }
         i += 10 + len;
     }
@@ -722,7 +1001,7 @@ fn parse_answer(m: &[u8], id: u16, out: &mut [u32; MAX_ADDRS]) -> Result<usize, 
 
 /// Ask the DNS server for the A records of `name` over UDP: up to three
 /// tries, one second each. Host order.
-fn dns_query(name: &[u8], out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
+fn dns_query(name: &[u8], out: &mut [u32; MAX_ADDRS], ttl: &mut u32) -> Result<usize, c_int> {
     let (server, port) = dns_server().ok_or(EAI_FAIL)?;
     let id = (xstd::time::monotonic_ns().unwrap_or(0) as u16) ^ 0x5845;
     let mut q = [0u8; 300];
@@ -754,7 +1033,7 @@ fn dns_query(name: &[u8], out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
                 }
                 // SAFETY: the server wrote `got` bytes after the header.
                 let m = unsafe { core::slice::from_raw_parts(l.frame().add(net::FROM_HDR), got as usize) };
-                match parse_answer(m, id, out) {
+                match parse_answer(m, id, out, ttl) {
                     Err(EAI_AGAIN) => continue,
                     r => return r,
                 }
@@ -766,8 +1045,101 @@ fn dns_query(name: &[u8], out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
     r
 }
 
+/// Names in `/etc/hosts` ("address name alias ..." per line, `#` starts a
+/// comment; the first 4 KiB are read). Host order.
+fn hosts_lookup(name: &[u8], out: &mut [u32; MAX_ADDRS]) -> Option<usize> {
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    // SAFETY: the errno lvalue of this thread.
+    let saved = unsafe { *errno::__errno_location() };
+    // SAFETY: a NUL-terminated path.
+    let fd = unsafe { crate::fs::open(b"/etc/hosts\0".as_ptr().cast(), 0) };
+    if fd < 0 {
+        // SAFETY: as above — a missing file is no error of the caller's.
+        unsafe { *errno::__errno_location() = saved };
+        return None;
+    }
+    let mut buf = [0u8; 4096];
+    let mut len = 0;
+    while len < buf.len() {
+        let r = crate::fs::read(fd, buf[len..].as_mut_ptr().cast(), buf.len() - len);
+        if r <= 0 {
+            break;
+        }
+        len += r as usize;
+    }
+    crate::fs::close(fd);
+    let mut n = 0;
+    for line in buf[..len].split(|&c| c == b'\n') {
+        let line = line.split(|&c| c == b'#').next().unwrap_or(&[]);
+        let mut words = line.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty());
+        let Some(ip) = words.next().and_then(parse_ipv4_bytes) else {
+            continue;
+        };
+        if words.any(|w| w.eq_ignore_ascii_case(name)) && n < MAX_ADDRS {
+            out[n] = ip;
+            n += 1;
+        }
+    }
+    (n > 0).then_some(n)
+}
+
+/// Answers DNS gave, kept for their time to live (at most 16 names, at most
+/// one hour). Only positive answers.
+struct CacheEntry {
+    name: [u8; 64],
+    len: usize,
+    addrs: [u32; MAX_ADDRS],
+    n: usize,
+    until_ns: u64,
+}
+
+const CACHE: usize = 16;
+static DNS_CACHE: Global<[CacheEntry; CACHE]> =
+    Global::new([const { CacheEntry { name: [0; 64], len: 0, addrs: [0; MAX_ADDRS], n: 0, until_ns: 0 } }; CACHE]);
+static CACHE_LOCK: RawMutex = RawMutex::new();
+
+fn now_ns() -> u64 {
+    xstd::time::monotonic_ns().unwrap_or(0)
+}
+
+fn cache_get(name: &[u8], out: &mut [u32; MAX_ADDRS]) -> Option<usize> {
+    CACHE_LOCK.lock();
+    // SAFETY: under CACHE_LOCK.
+    let c = unsafe { &*DNS_CACHE.get() };
+    let now = now_ns();
+    let hit = c.iter().find(|e| e.n > 0 && e.until_ns > now && e.name[..e.len].eq_ignore_ascii_case(name)).map(|e| {
+        out[..e.n].copy_from_slice(&e.addrs[..e.n]);
+        e.n
+    });
+    CACHE_LOCK.unlock();
+    hit
+}
+
+fn cache_put(name: &[u8], addrs: &[u32], ttl: u32) {
+    if name.len() > 64 || ttl == 0 {
+        return;
+    }
+    CACHE_LOCK.lock();
+    // SAFETY: under CACHE_LOCK.
+    let c = unsafe { &mut *DNS_CACHE.get() };
+    let now = now_ns();
+    // The same name, else an expired entry, else the one that expires first.
+    let k = c
+        .iter()
+        .position(|e| e.n > 0 && e.name[..e.len].eq_ignore_ascii_case(name))
+        .or_else(|| c.iter().position(|e| e.until_ns <= now))
+        .unwrap_or_else(|| (0..CACHE).min_by_key(|&k| c[k].until_ns).unwrap_or(0));
+    let e = &mut c[k];
+    e.name[..name.len()].copy_from_slice(name);
+    e.len = name.len();
+    e.addrs[..addrs.len()].copy_from_slice(addrs);
+    e.n = addrs.len();
+    e.until_ns = now + u64::from(ttl.min(3600)) * 1_000_000_000;
+    CACHE_LOCK.unlock();
+}
+
 /// Addresses of `name` (host order): a dotted quad as is, `localhost`
-/// without asking anyone, everything else via DNS.
+/// without asking anyone, then `/etc/hosts`, then the cache, then DNS.
 fn resolve(name: &[u8], numeric_only: bool, out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
     if let Some(ip) = parse_ipv4_bytes(name) {
         out[0] = ip;
@@ -780,7 +1152,52 @@ fn resolve(name: &[u8], numeric_only: bool, out: &mut [u32; MAX_ADDRS]) -> Resul
         out[0] = 0x7F00_0001;
         return Ok(1);
     }
-    dns_query(name, out)
+    if let Some(n) = hosts_lookup(name, out) {
+        return Ok(n);
+    }
+    let key = name.strip_suffix(b".").unwrap_or(name);
+    if let Some(n) = cache_get(key, out) {
+        DNS_CACHE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return Ok(n);
+    }
+    let mut ttl = u32::MAX;
+    let n = dns_query(name, out, &mut ttl)?;
+    cache_put(key, &out[..n], ttl);
+    Ok(n)
+}
+
+/// How many names the cache answered (for tests: `xernel_dns_cache_hits`).
+static DNS_CACHE_HITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn xernel_dns_cache_hits() -> u64 {
+    DNS_CACHE_HITS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Well-known service names (there is no `/etc/services`).
+const SERVICES: &[(&[u8], u16)] = &[
+    (b"echo", 7),
+    (b"discard", 9),
+    (b"daytime", 13),
+    (b"ftp", 21),
+    (b"ssh", 22),
+    (b"telnet", 23),
+    (b"smtp", 25),
+    (b"domain", 53),
+    (b"http", 80),
+    (b"pop3", 110),
+    (b"ntp", 123),
+    (b"imap", 143),
+    (b"https", 443),
+    (b"submission", 587),
+    (b"imaps", 993),
+];
+
+fn service_port(s: &[u8]) -> Option<u16> {
+    if let Some(p) = core::str::from_utf8(s).ok().and_then(|t| t.parse::<u16>().ok()) {
+        return Some(p);
+    }
+    SERVICES.iter().find(|(n, _)| n.eq_ignore_ascii_case(s)).map(|&(_, p)| p)
 }
 
 #[repr(C)]
@@ -828,7 +1245,7 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
         0
     } else {
         // SAFETY: C contract — NUL-terminated.
-        match core::str::from_utf8(unsafe { cbytes(service) }).ok().and_then(|s| s.parse::<u16>().ok()) {
+        match service_port(unsafe { cbytes(service) }) {
             Some(p) => p,
             None => return EAI_SERVICE,
         }

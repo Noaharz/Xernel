@@ -182,6 +182,23 @@ pub fn gs_force_kernel() {
     KernelGsBase::write(VirtAddr::new(0));
 }
 
+/// CPUs that already reported a corrected GS state at a context switch.
+static GS_REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// [`gs_force_kernel`] before resuming a context parked in the kernel; says
+/// once per CPU when the state was wrong (the case that crashed 0.49 with
+/// 4 CPUs: a secondary CPU still in the "user" state from its start).
+pub fn gs_force_kernel_at_switch() {
+    let want = percpu();
+    if GsBase::read().as_u64() != want {
+        let bit = 1u32 << super::cpu_id();
+        if GS_REPORTED.fetch_or(bit, core::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            crate::println!("[smp] CPU {}: GS-Zustand vor dem Wechsel korrigiert", super::cpu_id());
+        }
+    }
+    gs_force_kernel();
+}
+
 /// Assembly entry point installed in LSTAR. Switches to the kernel stack, saves
 /// the user register frame, calls [`dispatch`], restores, and `sysretq`s back.
 #[unsafe(naked)]

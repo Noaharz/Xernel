@@ -22,6 +22,11 @@
 //! from sending on a second. `OP_GROUP_CLOSE` ends the whole group: all its
 //! sockets are closed, its sessions freed (xlibc does it at exit).
 //!
+//! **Sign of life (since 0.50):** the `OP_SESSION` that opens a group may
+//! carry a `Token` cap of the client (`ipc::token_new`). The server checks
+//! it every 100 ms; once the client has ended — by crash or `KILL` too — the
+//! group is closed as by `OP_GROUP_CLOSE`.
+//!
 //! **Addresses** travel as one word: `ipv4 (host order) << 16 | port`
 //! ([`addr`], [`split`]). Calls that report a peer (`RECVFROM`, `ACCEPT`)
 //! write it to the first 8 bytes of the frame (`ip` big-endian, `port`
@@ -36,8 +41,9 @@ pub const FRAME_PAGES: u64 = 4;
 pub const FRAME_BYTES: usize = 4096 * FRAME_PAGES as usize;
 /// Where `RECVFROM` puts the data (after the peer address).
 pub const FROM_HDR: usize = 8;
-/// Largest UDP payload (no IP fragmentation: 1500 - 20 - 8).
-pub const UDP_MAX: usize = 1472;
+/// Largest UDP payload (since 0.50 sent in IP fragments when it does not
+/// fit one 1500-byte frame, and put together again on arrival).
+pub const UDP_MAX: usize = 8192;
 /// Timeout value: do not wait at all.
 pub const NO_WAIT: u64 = u64::MAX;
 
@@ -60,9 +66,33 @@ pub const OP_ACCEPT: u64 = 9; //   sock, timeout_ms             -> new socket, p
 pub const OP_SENDTO: u64 = 10; //  sock, len, addr              -> len (UDP)
 pub const OP_RECVFROM: u64 = 11; // sock, max, timeout_ms       -> n, peer at 0, data at 8
 pub const OP_NAME: u64 = 12; //    sock, 0 = local / 1 = peer   -> addr word
+pub const OP_POLL: u64 = 13; //    count, timeout_ms            -> number ready
+//                                 (entries [`PollEntry`] at frame 0, revents written back)
+pub const OP_SHUTDOWN: u64 = 14; // sock, how (0 read / 1 write / 2 both) -> 0
+pub const OP_STATUS: u64 = 15; //  sock                         -> kind << 32 | pending error
 pub const OP_ATTACH_FRAME: u64 = 100;
 pub const OP_SESSION: u64 = 102;
 pub const OP_GROUP_CLOSE: u64 = 103;
+
+/// Most entries one `OP_POLL` takes.
+pub const POLL_MAX: usize = 1024;
+
+/// `OP_POLL` entry in the frame, 8 bytes, little-endian: socket handle,
+/// wanted events, events that are there (written by the server).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PollEntry {
+    pub sock: u32,
+    pub events: u16,
+    pub revents: u16,
+}
+
+/// Poll events — the values of Linux `poll.h`, so xlibc passes them as is.
+pub const POLLIN: u16 = 0x001;
+pub const POLLOUT: u16 = 0x004;
+pub const POLLERR: u16 = 0x008;
+pub const POLLHUP: u16 = 0x010;
+pub const POLLNVAL: u16 = 0x020;
 
 /// `OP_INFO` keys.
 pub const INFO_IP: u64 = 0;

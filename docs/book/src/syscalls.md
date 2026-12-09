@@ -94,6 +94,8 @@ Register unterscheiden sich.
 | 61 | `REALTIME` | — | ns / `u64::MAX` | **Seit 0.45:** Wanduhr in Nanosekunden seit 1970-01-01 UTC; `u64::MAX`, wenn das Datum unbekannt ist. Ohne Autorität lesbar. Startwert ist das Datum der Firmware beim Boot (von Limine, auf Sekunden genau), danach läuft sie mit `CLOCK_NS`. |
 | 62 | `REALTIME_SET` | clock_slot, ns | 0 / `u64::MAX` | **Seit 0.45, gated:** stellt die Wanduhr auf `ns`. Braucht eine `Clock`-Capability (`CapType` 14) in `clock_slot`; der Root bekommt sie vom Kernel in Slot 63 (`xabi::cap::ROOT_CLOCK_SLOT`) und kann sie weitergeben. |
 | 63 | `SEND_TIMEOUT` | ep_slot, word, cap_slot, timeout_ns | 0 / 1 / `u64::MAX` | **Seit 0.46:** `SEND`, das höchstens `timeout_ns` auf Platz in einer vollen Warteschlange wartet (0 = nur versuchen, `u64::MAX` = ohne Grenze). 1 = blieb voll, nichts gesendet. |
+| 64 | `TOKEN_NEW` | dst_slot | 0 / `u64::MAX` | **Seit 0.50:** legt ein **Lebenszeichen** des Aufrufers in `dst_slot`: eine `Token`-Capability (`CapType` 15), die genau diesen Prozess nennt. Kostet nichts (kein Kernel-Objekt, kein Budget). Sie gewährt keine Autorität über den Prozess — nur die Frage, ob er noch lebt. Man gibt sie einem Server (`SEND`/`CALL` kopiert sie), damit er merkt, wenn sein Client endet: per `EXIT`, Absturz oder `KILL`. |
+| 65 | `TOKEN_STATUS` | slot | 0 / 1 / `u64::MAX` | **Seit 0.50:** 0 = der Prozess hinter dem `Token` in `slot` lebt (auch blockiert oder angehalten), 1 = er hat geendet. PIDs werden nie wiederverwendet, die Antwort betrifft nie einen Nachfolger. `u64::MAX` = kein Token im Slot. |
 
 Unbekannte Nummern liefern `u64::MAX`. Die **gated** Syscalls (13–16, 23, 26, 28–31, 34–38, 42–45, 54, 57, 60, 62) prüfen
 eine Capability des aufrufenden Prozesses und liefern `u64::MAX` ohne Wirkung,
@@ -118,6 +120,12 @@ faultet nicht im Namen des Aufrufers.
 beendet der Kernel **nur diesen Prozess** und läuft weiter. Sein Exit-Code ist
 dann `256` (`EXIT_FAULT`) — außerhalb dessen, was `EXIT` selbst übergeben kann,
 sodass `WAIT_PID` "abgestürzt" von "regulär beendet" unterscheidet.
+
+**Cap-Slots (seit 0.50: 128 pro Prozess, vorher 64).** Feste Belegungen:
+0–2 Root-Autorität (nur pid 0), 3–5 die vorbelegten Endpunkte/Notification,
+6 Namensdienst, 7 Budget (Konvention für Kinder), 63 `Clock` (nur pid 0).
+xlibc vergibt 32–95 per `xernel_slot_alloc` und hält 125–127 für die
+Datei-Sitzung.
 
 > Jeder Prozess läuft in seinem **eigenen Adressraum** (eigene Page-Table) —
 > Speicher ist zwischen Prozessen isoliert. Prozesse laufen **verzahnt**

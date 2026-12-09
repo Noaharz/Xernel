@@ -36,12 +36,15 @@ const NAMES: u64 = 6;
 const SERVICE_EP: u64 = 9;
 const SCRATCH: u64 = 10;
 const REPLY: u64 = 11;
-/// Kept reply caps of waiting calls: one per socket (slots 12..36).
+/// Kept reply caps of waiting calls: one per socket (slots 12..52).
 const PEND_SLOTS: u64 = 12;
-const MAX_SOCKS: usize = 24;
-/// Per session a frame cap and a badged cap (slots 36..64).
-const CLIENT_SLOTS: u64 = 36;
-const MAX_CLIENTS: usize = 14;
+const MAX_SOCKS: usize = 40;
+/// Per session four slots: frame cap, badged cap, the client's sign of life
+/// and a waiting `OP_POLL` (slots 52..124; a CSpace has 128 since 0.50).
+const CLIENT_SLOTS: u64 = 52;
+const MAX_CLIENTS: usize = 18;
+/// How often the server asks whether its clients still live.
+const LIVENESS_MS: u64 = 100;
 
 const VIO_DEVICE_FEATURES: u16 = 0x00;
 const VIO_GUEST_FEATURES: u16 = 0x04;
@@ -327,6 +330,8 @@ struct Sock {
     backlog: usize,
     /// UDP: received datagrams (source address, port, payload).
     dgrams: VecDeque<([u8; 4], u16, Vec<u8>)>,
+    /// `shutdown(SHUT_RD)`: reads end (0), what arrives is dropped.
+    rd_shut: bool,
 }
 
 impl Sock {
@@ -356,6 +361,7 @@ impl Sock {
             acceptq: VecDeque::new(),
             backlog: 0,
             dgrams: VecDeque::new(),
+            rd_shut: false,
         }
     }
 
@@ -367,11 +373,28 @@ impl Sock {
 /// A packet waiting for the MAC address of its next hop.
 struct ArpWait {
     hop: [u8; 4],
-    dst: [u8; 4],
-    proto: u8,
-    payload: Vec<u8>,
+    /// A complete IP packet.
+    packet: Vec<u8>,
     expires: u64,
 }
+
+/// An IP datagram arriving in fragments (RFC 791 reassembly).
+struct Reasm {
+    src: [u8; 4],
+    dst: [u8; 4],
+    id: u16,
+    proto: u8,
+    parts: Vec<(usize, Vec<u8>)>,
+    /// Known once the last fragment (MF = 0) arrived.
+    total: Option<usize>,
+    expires: u64,
+}
+
+/// Largest datagram we put together again; at most this many at once.
+const REASM_MAX: usize = 16 * 1024;
+const REASM_SLOTS: usize = 8;
+/// IP payload per fragment (a multiple of 8 within the 1500-byte MTU).
+const FRAG_PAYLOAD: usize = 1480;
 
 struct Stack {
     nic: Nic,
@@ -381,6 +404,7 @@ struct Stack {
     dns: [u8; 4],
     arp: Vec<([u8; 4], [u8; 6])>,
     arp_wait: Vec<ArpWait>,
+    reasm: Vec<Reasm>,
     /// Frames to ourselves (127.0.0.0/8 and our own address) — they never
     /// touch the wire.
     loopback: VecDeque<Vec<u8>>,
@@ -397,6 +421,8 @@ struct Stack {
     /// Per session: the badge its cap carries (`generation << 8 | b`) — a
     /// cap of an ended session never reaches the next one in its place.
     badges: [u64; MAX_CLIENTS],
+    /// Per session: a waiting `OP_POLL` (entry count, deadline).
+    polls: [Option<(usize, u64)>; MAX_CLIENTS],
     /// The last DHCP reply seen (only used while configuring).
     dhcp: Option<Vec<u8>>,
     /// Fault injection for tests (`XERNEL_NET_DROP=n`): lose every n-th TCP
@@ -453,8 +479,7 @@ impl Stack {
         while k < self.arp_wait.len() {
             if self.arp_wait[k].hop == ip {
                 let w = self.arp_wait.swap_remove(k);
-                let src = self.src_for(w.dst);
-                self.ip_send_to(mac, src, w.dst, w.proto, &w.payload);
+                self.eth(mac, 0x0800, &w.packet);
             } else {
                 k += 1;
             }
@@ -481,13 +506,19 @@ impl Stack {
     }
 
     fn ip_packet(&mut self, src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let id = self.ip_id;
+        Self::ip_header(src, dst, proto, id, 0x4000, payload) // don't fragment
+    }
+
+    /// One IP packet; `frag` = flags and fragment offset (in 8-byte units).
+    fn ip_header(src: [u8; 4], dst: [u8; 4], proto: u8, id: u16, frag: u16, payload: &[u8]) -> Vec<u8> {
         let total = 20 + payload.len();
         let mut p = vec![0u8; 20];
         p[0] = 0x45;
         p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-        self.ip_id = self.ip_id.wrapping_add(1);
-        p[4..6].copy_from_slice(&self.ip_id.to_be_bytes());
-        p[6] = 0x40; // don't fragment
+        p[4..6].copy_from_slice(&id.to_be_bytes());
+        p[6..8].copy_from_slice(&frag.to_be_bytes());
         p[8] = 64;
         p[9] = proto;
         p[12..16].copy_from_slice(&src);
@@ -508,29 +539,138 @@ impl Stack {
     /// answer (at most 2 s) instead of being lost.
     fn ip_send(&mut self, dst: [u8; 4], proto: u8, payload: &[u8]) -> bool {
         let src = self.src_for(dst);
+        if payload.len() <= FRAG_PAYLOAD {
+            let p = self.ip_packet(src, dst, proto, payload);
+            return self.deliver(dst, p);
+        }
+        // Too big for one frame: fragments with one id, MF on all but the
+        // last (RFC 791).
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let id = self.ip_id;
+        let mut ok = true;
+        for (k, chunk) in payload.chunks(FRAG_PAYLOAD).enumerate() {
+            let off = (k * FRAG_PAYLOAD / 8) as u16;
+            let more = if (k + 1) * FRAG_PAYLOAD < payload.len() { 0x2000 } else { 0 };
+            let p = Self::ip_header(src, dst, proto, id, more | off, chunk);
+            ok &= self.deliver(dst, p);
+        }
+        ok
+    }
+
+    /// Hand a finished IP packet to the loopback queue or the wire (via
+    /// ARP; a packet whose next hop is not resolved yet waits up to 2 s).
+    fn deliver(&mut self, dst: [u8; 4], p: Vec<u8>) -> bool {
         if self.is_local(dst) {
             if self.loopback.len() >= 256 {
                 return false;
             }
-            let mut f = Vec::with_capacity(34 + payload.len());
+            let mut f = Vec::with_capacity(14 + p.len());
             f.extend_from_slice(&self.nic.mac);
             f.extend_from_slice(&self.nic.mac);
             f.extend_from_slice(&0x0800u16.to_be_bytes());
-            let p = self.ip_packet(src, dst, proto, payload);
             f.extend_from_slice(&p);
             self.loopback.push_back(f);
             return true;
         }
         let hop = self.next_hop(dst);
         match self.mac_of(hop) {
-            Some(mac) => self.ip_send_to(mac, src, dst, proto, payload),
+            Some(mac) => self.eth(mac, 0x0800, &p),
             None => {
-                if self.arp_wait.len() < 32 {
-                    self.arp_wait.push(ArpWait { hop, dst, proto, payload: payload.to_vec(), expires: now_ms() + 2000 });
+                if self.arp_wait.len() < 64 {
+                    self.arp_wait.push(ArpWait { hop, packet: p, expires: now_ms() + 2000 });
                 }
                 self.arp_send(1, [0; 6], hop, [0xFF; 6]);
                 true
             }
+        }
+    }
+
+    /// One fragment in; the whole datagram once complete.
+    fn reassemble(&mut self, src: [u8; 4], dst: [u8; 4], proto: u8, id: u16, off: usize, more: bool, data: &[u8]) -> Option<Vec<u8>> {
+        if off + data.len() > REASM_MAX {
+            return None;
+        }
+        let k = match self.reasm.iter().position(|r| r.src == src && r.dst == dst && r.id == id && r.proto == proto) {
+            Some(k) => k,
+            None => {
+                if self.reasm.len() >= REASM_SLOTS {
+                    self.reasm.remove(0); // the oldest gives way
+                }
+                self.reasm.push(Reasm { src, dst, id, proto, parts: Vec::new(), total: None, expires: now_ms() + 2000 });
+                self.reasm.len() - 1
+            }
+        };
+        let r = &mut self.reasm[k];
+        if !r.parts.iter().any(|(o, _)| *o == off) && r.parts.len() < 64 {
+            r.parts.push((off, data.to_vec()));
+        }
+        if !more {
+            r.total = Some(off + data.len());
+        }
+        let total = r.total?;
+        r.parts.sort_by_key(|(o, _)| *o);
+        let mut have = 0;
+        for (o, d) in &r.parts {
+            if *o > have {
+                return None; // a hole
+            }
+            have = have.max(o + d.len());
+        }
+        if have < total {
+            return None;
+        }
+        let r = self.reasm.swap_remove(k);
+        let mut whole = vec![0u8; total];
+        for (o, d) in r.parts {
+            let end = (o + d.len()).min(total);
+            whole[o..end].copy_from_slice(&d[..end - o]);
+        }
+        Some(whole)
+    }
+
+    /// ICMP "destination unreachable" back to the sender of `orig` (an IP
+    /// packet we cannot deliver): its header and first 8 bytes ride along.
+    fn icmp_unreachable(&mut self, code: u8, orig: &[u8]) {
+        let src = [orig[12], orig[13], orig[14], orig[15]];
+        let ihl = usize::from(orig[0] & 15) * 4;
+        let mut m = vec![3u8, code, 0, 0, 0, 0, 0, 0];
+        m.extend_from_slice(&orig[..(ihl + 8).min(orig.len())]);
+        let c = checksum(&[&m]);
+        m[2..4].copy_from_slice(&c.to_be_bytes());
+        self.ip_send(src, 1, &m);
+    }
+
+    /// An ICMP "unreachable" for something we sent: the socket learns why.
+    fn icmp_error(&mut self, code: u8, inner: &[u8]) {
+        if inner.len() < 28 || inner[0] >> 4 != 4 {
+            return;
+        }
+        let ihl = usize::from(inner[0] & 15) * 4;
+        if inner.len() < ihl + 4 {
+            return;
+        }
+        let proto = inner[9];
+        let dst = [inner[16], inner[17], inner[18], inner[19]];
+        let (sport, dport) = (be16(inner, ihl), be16(inner, ihl + 2));
+        let e = if code == 3 { nerr::ECONNREFUSED } else { nerr::EHOSTUNREACH };
+        let Some(i) = self.socks.iter().position(|s| {
+            s.lport == sport
+                && s.rport == dport
+                && s.rip == dst
+                && match proto {
+                    17 => s.st == St::Udp,
+                    6 => s.st == St::SynSent,
+                    _ => false,
+                }
+        }) else {
+            return;
+        };
+        if proto == 6 {
+            self.fail(i, e);
+        } else {
+            // Connected UDP: the next (or the waiting) receive reports it.
+            self.socks[i].error = e;
+            self.try_recv(i);
         }
     }
 
@@ -665,11 +805,20 @@ impl Stack {
         if p.op != net::OP_RECV && p.op != net::OP_RECVFROM {
             return;
         }
+        if self.socks[i].rd_shut {
+            self.complete(i, 0);
+            return;
+        }
         let from = p.op == net::OP_RECVFROM;
         let off = if from { net::FROM_HDR } else { 0 };
         let room = p.max.min(FRAME_BYTES - off);
         if self.socks[i].is_udp() {
             let Some((ip, port, data)) = self.socks[i].dgrams.pop_front() else {
+                // An ICMP error for our last datagram is reported once.
+                let e = core::mem::take(&mut self.socks[i].error);
+                if e != 0 {
+                    self.complete(i, -e);
+                }
                 return;
             };
             if from {
@@ -907,6 +1056,9 @@ impl Stack {
             let seq = self.socks[i].snd_nxt;
             self.tcp_segment(i, 0, seq, &[]);
         }
+        if self.socks[i].rd_shut {
+            self.socks[i].rx.clear();
+        }
         self.try_recv(i);
         self.push(i);
         let s = &self.socks[i];
@@ -915,25 +1067,27 @@ impl Stack {
         }
     }
 
-    fn udp_input(&mut self, src: [u8; 4], u: &[u8]) {
+    /// A datagram in; false if no socket has its port.
+    fn udp_input(&mut self, src: [u8; 4], u: &[u8]) -> bool {
         if u.len() < 8 {
-            return;
+            return true;
         }
         let (sport, dport) = (be16(u, 0), be16(u, 2));
         let len = usize::from(be16(u, 4)).clamp(8, u.len());
         let Some(i) = self.socks.iter().position(|s| s.st == St::Udp && s.lport == dport) else {
-            return; // no ICMP "port unreachable" yet
+            return false;
         };
         let s = &mut self.socks[i];
         // A connected UDP socket only hears its peer.
         if s.rport != 0 && (s.rip != src || s.rport != sport) {
-            return;
+            return true;
         }
-        if s.dgrams.len() >= MAX_DGRAMS {
-            return; // full: datagrams may be lost, that is UDP
+        if s.dgrams.len() >= MAX_DGRAMS || s.rd_shut {
+            return true; // full: datagrams may be lost, that is UDP
         }
         s.dgrams.push_back((src, sport, u[8..len].to_vec()));
         self.try_recv(i);
+        true
     }
 
     fn udp_send(&mut self, i: usize, dst: [u8; 4], dport: u16, data: &[u8]) -> bool {
@@ -990,7 +1144,24 @@ impl Stack {
             return;
         }
         let (proto, src, dst) = (p[9], [p[12], p[13], p[14], p[15]], [p[16], p[17], p[18], p[19]]);
-        let body = &p[ihl..total];
+        let frag = be16(p, 6);
+        let whole;
+        let body = if frag & 0x3FFF != 0 {
+            // A fragment (MF set or an offset): wait for the rest.
+            if !self.is_local(dst) {
+                return;
+            }
+            let off = usize::from(frag & 0x1FFF) * 8;
+            match self.reassemble(src, dst, proto, be16(p, 4), off, frag & 0x2000 != 0, &p[ihl..total]) {
+                Some(w) => {
+                    whole = w;
+                    &whole[..]
+                }
+                None => return,
+            }
+        } else {
+            &p[ihl..total]
+        };
         if proto == 17 && body.len() >= 8 && be16(body, 2) == 68 && self.dhcp_pending() {
             self.dhcp = Some(body[8..].to_vec());
             return;
@@ -1010,8 +1181,13 @@ impl Stack {
                 r[2..4].copy_from_slice(&c.to_be_bytes());
                 self.ip_send(src, 1, &r);
             }
+            1 if body.len() >= 8 && body[0] == 3 => self.icmp_error(body[1], &body[8..]),
             6 => self.tcp_input(src, body),
-            17 => self.udp_input(src, body),
+            17 => {
+                if !self.udp_input(src, body) && dst != [255; 4] && frag & 0x3FFF == 0 {
+                    self.icmp_unreachable(3, &p[..total]); // port unreachable
+                }
+            }
             _ => {}
         }
     }
@@ -1045,6 +1221,7 @@ impl Stack {
     fn timers(&mut self) {
         let now = now_ms();
         self.arp_wait.retain(|w| w.expires > now);
+        self.reasm.retain(|r| r.expires > now);
         for i in 0..self.socks.len() {
             let s = &self.socks[i];
             let (state, tries, timer, pend, rip) = (s.st, s.tries, s.timer, s.pend, s.rip);
@@ -1124,6 +1301,77 @@ impl Stack {
                 self.socks[i] = Sock::new();
             }
             _ => self.socks[i] = Sock::new(),
+        }
+    }
+
+    /// Which of `want` socket `h` of group `g` has now (`poll` semantics).
+    fn readiness(&self, g: usize, h: u32, want: u16) -> u16 {
+        let i = h as usize;
+        let Some(s) = self.socks.get(i) else {
+            return net::POLLNVAL;
+        };
+        if s.st == St::Free || s.st == St::FinWait || s.owner != g || s.parent.is_some() {
+            return net::POLLNVAL;
+        }
+        let mut r = 0;
+        match s.st {
+            St::Listen if !s.acceptq.is_empty() => r |= net::POLLIN,
+            St::Udp => {
+                r |= net::POLLOUT;
+                if !s.dgrams.is_empty() || s.rd_shut {
+                    r |= net::POLLIN;
+                }
+            }
+            St::Est => {
+                if !s.rx.is_empty() || s.fin_in || s.rd_shut {
+                    r |= net::POLLIN;
+                }
+                if !s.fin_out {
+                    r |= net::POLLOUT;
+                }
+            }
+            St::Closed => {
+                r |= net::POLLIN | net::POLLHUP;
+                if s.error != 0 {
+                    r |= net::POLLERR;
+                }
+            }
+            _ => {}
+        }
+        // ERR, HUP and NVAL are reported whether asked for or not.
+        r & (want | net::POLLERR | net::POLLHUP | net::POLLNVAL)
+    }
+
+    /// Evaluate session `b`'s poll entries in its frame; how many are ready.
+    fn poll_eval(&self, b: usize, count: usize) -> usize {
+        let f = self.frame(b);
+        let mut ready = 0;
+        for k in 0..count {
+            let e = &mut f[k * 8..k * 8 + 8];
+            let h = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+            let want = u16::from_le_bytes([e[4], e[5]]);
+            let r = self.readiness(self.groups[b], h, want);
+            e[6..8].copy_from_slice(&r.to_le_bytes());
+            if r != 0 {
+                ready += 1;
+            }
+        }
+        ready
+    }
+
+    /// Answer every waiting poll that has something or whose time is up.
+    fn polls_settle(&mut self) {
+        let now = now_ms();
+        for b in 0..MAX_CLIENTS {
+            let Some((count, deadline)) = self.polls[b] else {
+                continue;
+            };
+            let n = self.poll_eval(b, count);
+            if n > 0 || now >= deadline {
+                self.polls[b] = None;
+                let _ = ipc::reply(poll_slot(b), &Msg::new(n as u64), ipc::NO_CAP);
+                let _ = ipc::cap_delete(poll_slot(b));
+            }
         }
     }
 
@@ -1256,11 +1504,22 @@ fn answer(word: i64, cap: u64) {
 }
 
 fn frame_slot(b: usize) -> u64 {
-    CLIENT_SLOTS + 2 * b as u64
+    CLIENT_SLOTS + b as u64
 }
 
 fn badge_slot(b: usize) -> u64 {
-    CLIENT_SLOTS + 2 * b as u64 + 1
+    CLIENT_SLOTS + MAX_CLIENTS as u64 + b as u64
+}
+
+/// The `Token` of the process that opened group `b` (only on the session
+/// that opened the group).
+fn token_slot(b: usize) -> u64 {
+    CLIENT_SLOTS + 2 * MAX_CLIENTS as u64 + b as u64
+}
+
+/// The parked reply cap of session `b`'s waiting `OP_POLL`.
+fn poll_slot(b: usize) -> u64 {
+    CLIENT_SLOTS + 3 * MAX_CLIENTS as u64 + b as u64
 }
 
 /// Park the current call's reply cap on socket `i`; answered by `complete`.
@@ -1307,6 +1566,23 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
             s.lport = st.ephemeral(udp);
             st.socks[i] = s;
             return Some(i as i64);
+        }
+        net::OP_POLL => {
+            let count = a as usize;
+            if count > net::POLL_MAX || count * 8 > FRAME_BYTES {
+                return Some(-err::EINVAL);
+            }
+            let n = st.poll_eval(b, count);
+            let now = now_ms();
+            let dl = deadline(now, x);
+            if n > 0 || dl <= now {
+                return Some(n as i64);
+            }
+            if ipc::cap_move(REPLY, poll_slot(b)).is_err() {
+                return Some(-err::EIO);
+            }
+            st.polls[b] = Some((count, dl));
+            return None;
         }
         net::OP_INFO => {
             let ip = match a {
@@ -1425,7 +1701,10 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
         }
         net::OP_SEND | net::OP_SENDTO => {
             let s = &st.socks[i];
-            if s.st != St::Est || s.fin_out {
+            if s.st == St::Est && s.fin_out {
+                return Some(-err::EPIPE);
+            }
+            if s.st != St::Est {
                 return Some(-if s.error != 0 { s.error } else { nerr::ENOTCONN });
             }
             let len = (x as usize).min(FRAME_BYTES);
@@ -1463,6 +1742,34 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
             }
             settle(st, i, now);
             None
+        }
+        net::OP_STATUS => {
+            let s = &st.socks[i];
+            let kind = if udp { net::KIND_UDP } else { net::KIND_TCP };
+            Some(((kind << 32) | s.error as u64) as i64)
+        }
+        net::OP_SHUTDOWN => {
+            if x > 2 {
+                return Some(-err::EINVAL);
+            }
+            let s = &mut st.socks[i];
+            if !udp && s.st != St::Est {
+                return Some(-nerr::ENOTCONN);
+            }
+            if udp && s.rport == 0 {
+                return Some(-nerr::ENOTCONN);
+            }
+            if x != 1 {
+                s.rd_shut = true;
+                s.rx.clear();
+                s.dgrams.clear();
+            }
+            if x != 0 && !udp && !s.fin_out {
+                s.fin_out = true;
+                s.timer = now + RTO_MS;
+                st.push(i);
+            }
+            Some(0)
         }
         net::OP_NAME => {
             let s = &st.socks[i];
@@ -1518,6 +1825,9 @@ fn close_group(st: &mut Stack, g: usize) {
             // of this one is refused from now on.
             st.live[b] = false;
             let _ = ipc::cap_delete(badge_slot(b));
+            let _ = ipc::cap_delete(token_slot(b));
+            st.polls[b] = None;
+            let _ = ipc::cap_delete(poll_slot(b));
         }
     }
 }
@@ -1561,6 +1871,7 @@ pub extern "C" fn _start() -> ! {
         dns: [0; 4],
         arp: Vec::new(),
         arp_wait: Vec::new(),
+        reasm: Vec::new(),
         loopback: VecDeque::new(),
         ip_id: 0,
         next_port: 49152,
@@ -1569,6 +1880,7 @@ pub extern "C" fn _start() -> ! {
         live: [false; MAX_CLIENTS],
         groups: [0; MAX_CLIENTS],
         badges: [0; MAX_CLIENTS],
+        polls: [None; MAX_CLIENTS],
         dhcp: None,
         drop_every: env::get(b"XERNEL_NET_DROP").and_then(parse).map_or(0, |n| n as u32),
         tx_data: 0,
@@ -1598,9 +1910,22 @@ pub extern "C" fn _start() -> ! {
     log("\n");
 
     let mut m = Msg::new(0);
+    let mut next_check = 0;
     loop {
         st.poll();
         st.timers();
+        // A client that ended without saying goodbye (crash, KILL): its
+        // sign of life tells, and its sockets and sessions go.
+        if now_ms() >= next_check {
+            next_check = now_ms() + LIVENESS_MS;
+            for b in 0..MAX_CLIENTS {
+                if st.live[b] && st.groups[b] == b && ipc::token_alive(token_slot(b)) == Ok(false) {
+                    log("[net] Client beendet ohne Abmeldung: Sitzungen und Sockets freigegeben\n");
+                    close_group(&mut st, b);
+                }
+            }
+        }
+        st.polls_settle();
         let _ = ipc::cap_delete(SCRATCH);
         let _ = ipc::cap_delete(REPLY);
         // Loopback traffic waiting: look again at once.
@@ -1616,7 +1941,15 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
             match open_session(&mut st, None) {
-                Ok(b) => answer(b as i64, badge_slot(b)),
+                Ok(b) => {
+                    // The client's sign of life, if it sent one: a Token cap
+                    // (anything else is refused, not kept).
+                    let _ = ipc::cap_delete(token_slot(b));
+                    if ipc::token_alive(SCRATCH).is_ok() {
+                        let _ = ipc::cap_move(SCRATCH, token_slot(b));
+                    }
+                    answer(b as i64, badge_slot(b))
+                }
                 Err(e) => answer(e, ipc::NO_CAP),
             }
             continue;

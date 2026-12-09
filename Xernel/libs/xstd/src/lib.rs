@@ -318,6 +318,19 @@ pub mod ipc {
         check(unsafe { syscall3(nr::EP_STATUS, ep, 0, 0) }).map(|r| r == 0)
     }
 
+    /// A `Token` cap naming me into `dst_slot` (since 0.50): give it to a
+    /// server so it notices when I end, however I end.
+    pub fn token_new(dst_slot: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::TOKEN_NEW, dst_slot, 0, 0) }).map(|_| ())
+    }
+
+    /// Does the process behind the `Token` cap in `slot` still live?
+    pub fn token_alive(slot: u64) -> Result<bool> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::TOKEN_STATUS, slot, 0, 0) }).map(|r| r == 0)
+    }
+
     /// Block for a message; a carried cap goes to `dst_slot`, and if the
     /// sender is waiting in `call`, a one-shot reply cap to `reply_slot`.
     pub fn recv_msg(ep: u64, msg: &mut Msg, dst_slot: u64, reply_slot: u64) -> Result<()> {

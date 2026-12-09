@@ -469,6 +469,16 @@ pub fn idle_once() {
 /// # Safety
 /// See [`context::switch`].
 pub unsafe fn switch_context(save_rsp: *mut u64, next_rsp: u64) {
+    // Every context parked in the kernel (blocked in a syscall, preempted by
+    // the timer, a CPU's idle loop) leaves through a `swapgs` that expects
+    // the "inside the kernel" GS state of the CPU it resumes on. The GS
+    // MSRs belong to the CPU, not to the process — and a secondary CPU
+    // reaches its idle loop without ever having run a `swapgs`. Resuming a
+    // parked process there turned its closing `swapgs` the wrong way, and the
+    // next `syscall` on that CPU wrote to address 0x8 in ring 0 (seen with
+    // 4 CPUs, 0.49). Fresh processes leave through `enter_user`, which sets
+    // the "user" state itself.
+    syscall::gs_force_kernel_at_switch();
     unsafe { context::switch(save_rsp, next_rsp) }
 }
 

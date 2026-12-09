@@ -1,7 +1,8 @@
 /* xlibc — names to addresses. IPv4 only: a dotted quad as is, "localhost"
- * locally, everything else by a DNS query over UDP to the server DHCP named
- * (or XERNEL_DNS=a.b.c.d[:port] from the environment). Services must be
- * numeric ("80", not "http"). */
+ * locally, then /etc/hosts, then a cache of earlier answers (for their TTL),
+ * then a DNS query over UDP to the server DHCP named (or
+ * XERNEL_DNS=a.b.c.d[:port] from the environment). Services: numbers or
+ * well-known names ("http", "ssh", ...; there is no /etc/services). */
 #ifndef _XLIBC_NETDB_H
 #define _XLIBC_NETDB_H
 
@@ -51,5 +52,8 @@ int *__h_errno_location(void);
 #define h_errno (*__h_errno_location())
 
 struct hostent *gethostbyname(const char *name); /* static result */
+
+/* Xernel: how many names the DNS cache answered so far (for tests). */
+uint64_t xernel_dns_cache_hits(void);
 
 #endif
