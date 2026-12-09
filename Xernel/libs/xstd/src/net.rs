@@ -10,30 +10,84 @@
 //!   little-endian u64 arguments in the message payload ([`args`]).
 //!
 //! Calls that have to wait for the network (`CONNECT`, `SEND` until the peer
-//! acknowledged everything, `RECV` until data arrives) are answered **later**:
-//! the server keeps the reply cap and serves others meanwhile. One call per
-//! session at a time (the frame is the session's).
+//! acknowledged everything, `RECV`/`RECVFROM`/`ACCEPT` until something
+//! arrives) are answered **later**: the server keeps the reply cap and serves
+//! others meanwhile. One call per session at a time (the frame is the
+//! session's), and one waiting call per socket.
+//!
+//! **Sessions and groups (since 0.49):** `CALL(OP_SESSION)` on a *session*
+//! cap opens another session of the same **group**. Sockets belong to the
+//! group, so every session of a process can use every socket of it — a
+//! thread blocked in `ACCEPT` on one session does not stop another thread
+//! from sending on a second. `OP_GROUP_CLOSE` ends the whole group: all its
+//! sockets are closed, its sessions freed (xlibc does it at exit).
+//!
+//! **Addresses** travel as one word: `ipv4 (host order) << 16 | port`
+//! ([`addr`], [`split`]). Calls that report a peer (`RECVFROM`, `ACCEPT`)
+//! write it to the first 8 bytes of the frame (`ip` big-endian, `port`
+//! big-endian, 2 bytes zero); `RECVFROM` data follows at offset 8.
+//!
+//! Timeouts in ms: 0 = wait forever, [`NO_WAIT`] = only try.
 //!
 //! Reply word: `>= 0` result, `< 0` is `-errno` ([`crate::vfs::err`] plus
 //! the network codes below).
 
 pub const FRAME_PAGES: u64 = 4;
 pub const FRAME_BYTES: usize = 4096 * FRAME_PAGES as usize;
+/// Where `RECVFROM` puts the data (after the peer address).
+pub const FROM_HDR: usize = 8;
+/// Largest UDP payload (no IP fragmentation: 1500 - 20 - 8).
+pub const UDP_MAX: usize = 1472;
+/// Timeout value: do not wait at all.
+pub const NO_WAIT: u64 = u64::MAX;
 
-pub const OP_SOCKET: u64 = 1; //                          -> socket handle
-pub const OP_CONNECT: u64 = 2; // sock, ipv4 (be u32), port -> 0 once established
-pub const OP_SEND: u64 = 3; // sock, len (data at frame 0)  -> len once ACKed
-pub const OP_RECV: u64 = 4; // sock, max, timeout_ms (0 = forever) -> n, 0 = EOF
-pub const OP_CLOSE: u64 = 5; // sock                       -> 0
-pub const OP_INFO: u64 = 6; //                             -> our IPv4 (be u32)
+/// `OP_SOCKET` kinds.
+pub const KIND_TCP: u64 = 0;
+pub const KIND_UDP: u64 = 1;
+
+pub const OP_SOCKET: u64 = 1; //   kind                       -> socket handle
+pub const OP_CONNECT: u64 = 2; //  sock, ipv4 (host order), port -> 0 once established
+//                                 (UDP: sets the default peer, at once)
+pub const OP_SEND: u64 = 3; //     sock, len (data at frame 0)  -> len once ACKed
+//                                 (UDP: one datagram to the default peer)
+pub const OP_RECV: u64 = 4; //     sock, max, timeout_ms        -> n, 0 = EOF
+//                                 (UDP: one datagram, the rest of it is dropped)
+pub const OP_CLOSE: u64 = 5; //    sock                         -> 0
+pub const OP_INFO: u64 = 6; //     which ([`INFO_IP`] ..)       -> ipv4 (host order)
+pub const OP_BIND: u64 = 7; //     sock, ipv4, port (0 = any)   -> 0
+pub const OP_LISTEN: u64 = 8; //   sock, backlog                -> 0
+pub const OP_ACCEPT: u64 = 9; //   sock, timeout_ms             -> new socket, peer at frame 0
+pub const OP_SENDTO: u64 = 10; //  sock, len, addr              -> len (UDP)
+pub const OP_RECVFROM: u64 = 11; // sock, max, timeout_ms       -> n, peer at 0, data at 8
+pub const OP_NAME: u64 = 12; //    sock, 0 = local / 1 = peer   -> addr word
 pub const OP_ATTACH_FRAME: u64 = 100;
 pub const OP_SESSION: u64 = 102;
+pub const OP_GROUP_CLOSE: u64 = 103;
+
+/// `OP_INFO` keys.
+pub const INFO_IP: u64 = 0;
+pub const INFO_DNS: u64 = 1;
+pub const INFO_GATEWAY: u64 = 2;
+pub const INFO_NETMASK: u64 = 3;
+
+/// One word for an IPv4 address (host order) and a port.
+pub fn addr(ip: u32, port: u16) -> u64 {
+    (u64::from(ip) << 16) | u64::from(port)
+}
+
+/// The inverse of [`addr`].
+pub fn split(w: u64) -> (u32, u16) {
+    ((w >> 16) as u32, w as u16)
+}
 
 pub const FIRST_CLIENT_BADGE: u64 = 1;
 
 /// The network errno values; they live in the one list, [`crate::vfs::err`].
 pub mod err {
-    pub use crate::vfs::err::{ECONNREFUSED, ECONNRESET, EHOSTUNREACH, EISCONN, ENOTCONN, ETIMEDOUT};
+    pub use crate::vfs::err::{
+        EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EHOSTUNREACH, EISCONN, EMSGSIZE, ENOTCONN,
+        EOPNOTSUPP, ETIMEDOUT,
+    };
 }
 
 /// Pack request arguments into a message payload.

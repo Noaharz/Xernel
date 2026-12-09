@@ -1744,8 +1744,9 @@ const VIRTIO_REG_SPAN: u64 = 0x40;
 const BLK_BUDGET: u64 = 56 * 1024;
 const BLK_NAMES_BADGE: u64 = 5;
 const NET_PROC_SLOT: u64 = 41;
-/// Rings, eight receive buffers and session frames for the network server.
-const NET_BUDGET: u64 = 128 * 1024;
+/// Rings and buffers (~40 KiB) plus a 16-KiB frame for each of the 13
+/// sessions the network server can hold.
+const NET_BUDGET: u64 = 256 * 1024;
 const NET_NAMES_BADGE: u64 = 6;
 const SYS_IOPORT_DERIVE: u64 = 60;
 /// Budget for the crash service (one endpoint) and for each app.

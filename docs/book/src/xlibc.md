@@ -28,7 +28,8 @@ Stand 0.38.0: ein Fundament, keine vollständige libc. Verifiziert durch
 | `fcntl.h` | `open` (`O_RDONLY/WRONLY/RDWR/CREAT/EXCL/TRUNC/APPEND/DIRECTORY`, glibc-Werte), `creat` |
 | `sys/stat.h` | `stat`, `lstat`, `fstat`, `mkdir`, `S_IS*`; `struct stat` im x86_64-glibc-Layout (Zeiten und uid/gid = 0) |
 | `dirent.h` | `opendir`, `readdir`, `rewinddir`, `closedir`; `struct dirent` im glibc-Layout (`d_type` = `DT_REG`/`DT_DIR`) |
-| `sys/socket.h`, `netinet/in.h`, `arpa/inet.h` (seit 0.42) | `socket` (`AF_INET`, `SOCK_STREAM`), `connect`, `send`, `recv`, `setsockopt` (`SO_RCVTIMEO`), `htons/ntohs/htonl/ntohl`, `inet_pton`, `inet_addr`; `read`/`write`/`close` gehen auch auf Sockets. Bedient vom Netz-Server `"net"` |
+| `sys/socket.h`, `netinet/in.h`, `arpa/inet.h` (seit 0.42) | `socket` (`AF_INET`, `SOCK_STREAM`, seit 0.49 `SOCK_DGRAM`), `connect`, `send`, `recv`, `setsockopt` (`SO_RCVTIMEO`, wirkt auch auf `accept`; `SO_REUSEADDR` ohne Wirkung), `htons/ntohs/htonl/ntohl`, `inet_pton`, `inet_addr`; seit 0.49 `bind`, `listen`, `accept`, `sendto`, `recvfrom`, `getsockname`, `getpeername`, `MSG_DONTWAIT`, `inet_ntop`, `inet_ntoa`, `INADDR_ANY/LOOPBACK`; `read`/`write`/`close` gehen auch auf Sockets. Bedient vom Netz-Server `"net"`. Eine Sitzung pro laufendem Aufruf (Pool bis 4), Sockets gehören dem Prozess und werden bei `exit` geschlossen |
+| `netdb.h` (seit 0.49) | `getaddrinfo` (IPv4, numerischer Dienst, `AI_PASSIVE`, `AI_NUMERICHOST`), `freeaddrinfo`, `gai_strerror`, `gethostbyname` (statisches Ergebnis), `h_errno`. Punktadresse direkt, `localhost` lokal, sonst DNS-Anfrage (A-Records) über UDP an den DNS-Server aus DHCP oder `XERNEL_DNS=a.b.c.d[:port]` |
 | `errno.h` | `EPERM ENOENT EIO EBADF ENOMEM EACCES EFAULT EBUSY EEXIST ENOTDIR EISDIR EINVAL EMFILE EFBIG ENOSPC ESPIPE EPIPE ERANGE ENAMETOOLONG ENOSYS ENOTEMPTY`, seit 0.42 `ENOTSOCK EPROTONOSUPPORT EAFNOSUPPORT ECONNRESET EISCONN ENOTCONN ETIMEDOUT ECONNREFUSED EHOSTUNREACH` (klassische Unix-Werte, eine Quelle: `xstd::vfs::err`) |
 
 `stddef.h`, `stdint.h`, `stdarg.h`, `stdbool.h`, `limits.h` liefert clang selbst.
@@ -139,7 +140,7 @@ per `SPAWN`/`SPAWN_ENV` mit diesem Index.
 ## Was fehlt (ehrlich)
 
 `strtod`/`%a`/`long double`, `scanf`, `rename`, `dup`, Arbeitsverzeichnis, Pipes, Zeitzonen, `strftime`, `signal.h`,
-`setjmp`/`longjmp`, `math.h`, Locale/`wchar`. Sockets: nur TCP-Clients —
-kein `bind`/`listen`/`accept`, kein UDP, kein `poll` auf Sockets, kein DNS
-(`getaddrinfo`); ein Prozess hat eine Netz-Sitzung, ein blockierendes `recv`
-hält andere Threads beim Senden auf.
+`setjmp`/`longjmp`, `math.h`, Locale/`wchar`. Sockets: kein IPv6, kein
+`poll`/`select` auf Sockets, kein `shutdown()`, `getsockopt`, keine
+Dienstnamen (`"http"`) und kein `/etc/hosts` in `getaddrinfo`; mehr als vier
+gleichzeitig wartende Socket-Aufrufe eines Prozesses warten aufeinander.

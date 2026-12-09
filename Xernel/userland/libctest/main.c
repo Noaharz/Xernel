@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
+#include <netdb.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
@@ -405,8 +406,54 @@ static void test_files(void) {
 /* Slot in a child where the parent puts the endpoint it should use. */
 #define CHILD_EP_SLOT 40
 
+/* Child role "resolver": names through the DNS server the parent runs
+ * (XERNEL_DNS in our environment). Each failure has its own exit code. */
+static int resolver_child(void) {
+    struct addrinfo hints, *res = 0;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo("test.xernel", "80", &hints, &res) != 0 || !res) return 1;
+    struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+    if (sa->sin_addr.s_addr != inet_addr("10.1.2.3") || sa->sin_port != htons(80) || res->ai_socktype != SOCK_STREAM) return 2;
+    if (!res->ai_next || ((struct sockaddr_in *)res->ai_next->ai_addr)->sin_addr.s_addr != inet_addr("10.1.2.4")) return 3;
+    freeaddrinfo(res);
+    /* Unknown name: the server says NXDOMAIN. */
+    res = 0;
+    if (getaddrinfo("nix.xernel", 0, &hints, &res) != EAI_NONAME || res) return 4;
+    struct hostent *h = gethostbyname("TEST.xernel."); /* case and the root dot */
+    if (!h || h->h_length != 4 || memcmp(h->h_addr_list[0], "\x0a\x01\x02\x03", 4) != 0) return 5;
+    if (gethostbyname("nix.xernel") || h_errno != HOST_NOT_FOUND) return 6;
+    /* No DNS needed for these. */
+    if (getaddrinfo("localhost", "7", &hints, &res) != 0 ||
+        ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return 7;
+    freeaddrinfo(res);
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo("test.xernel", 0, &hints, &res) != EAI_NONAME) return 8;
+    if (getaddrinfo("192.168.1.9", "x", &hints, &res) != EAI_SERVICE) return 9;
+    hints.ai_flags = 0;
+    hints.ai_socktype = 0; /* both types */
+    if (getaddrinfo("192.168.1.9", 0, &hints, &res) != 0 || !res->ai_next ||
+        res->ai_socktype != SOCK_STREAM || res->ai_next->ai_socktype != SOCK_DGRAM || res->ai_next->ai_next) return 10;
+    freeaddrinfo(res);
+    return 0;
+}
+
 /* Child roles: run instead of the test suite when LIBCTEST_ROLE is set. */
 static int child_role(const char *role, int argc, char **argv) {
+    if (strcmp(role, "resolver") == 0) return resolver_child();
+    if (strcmp(role, "netuser") == 0) {
+        /* Take a port and end without closing: exit has to give it back. */
+        int u = socket(AF_INET, SOCK_DGRAM, 0), t = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(7100);
+        if (u < 0 || t < 0) return 1;
+        if (bind(u, (struct sockaddr *)&sa, sizeof sa) != 0) return 2;
+        if (bind(t, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(t, 1) != 0) return 3;
+        return 0;
+    }
     if (strcmp(role, "args") == 0) {
         /* Exactly what the parent passed, empty strings and spaces included. */
         static const char *want[] = {"kind", "eins", "", "drei mit leerzeichen"};
@@ -1019,6 +1066,229 @@ static size_t recv_all(int fd, unsigned char *buf, size_t n) {
     return got;
 }
 
+static struct sockaddr_in loop_addr(int port) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return sa;
+}
+
+/* UDP over loopback (since 0.49). */
+static void test_udp(void) {
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    check(a >= 3 && b >= 3, "socket(SOCK_DGRAM)");
+    struct sockaddr_in sa = loop_addr(7000), from, me;
+    check(bind(a, (struct sockaddr *)&sa, sizeof sa) == 0, "bind UDP 127.0.0.1:7000");
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+    errno = 0;
+    check(bind(c, (struct sockaddr *)&sa, sizeof sa) == -1 && errno == EADDRINUSE, "zweites bind auf 7000 -> EADDRINUSE");
+    close(c);
+    check(sendto(b, "ping", 4, 0, (struct sockaddr *)&sa, sizeof sa) == 4, "sendto 127.0.0.1:7000");
+    char buf[2048];
+    socklen_t fl = sizeof from, ml = sizeof me;
+    memset(&from, 0, sizeof from);
+    ssize_t n = recvfrom(a, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+    check(getsockname(b, (struct sockaddr *)&me, &ml) == 0, "getsockname UDP");
+    check(n == 4 && memcmp(buf, "ping", 4) == 0 && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+              from.sin_port == me.sin_port && fl == sizeof from,
+          "recvfrom: Daten und Absender stimmen");
+    check(sendto(a, "pong!", 5, 0, (struct sockaddr *)&from, fl) == 5 && recv(b, buf, sizeof buf, 0) == 5 &&
+              memcmp(buf, "pong!", 5) == 0,
+          "Antwort an den Absender zurueck");
+    /* Datagram boundaries hold; a short buffer cuts, the rest is gone. */
+    sendto(b, "eins", 4, 0, (struct sockaddr *)&sa, sizeof sa);
+    sendto(b, "zweizwei", 8, 0, (struct sockaddr *)&sa, sizeof sa);
+    check(recv(a, buf, 2, 0) == 2 && recv(a, buf, sizeof buf, 0) == 8 && memcmp(buf, "zweizwei", 8) == 0,
+          "Datagramm-Grenzen bleiben erhalten");
+    errno = 0;
+    check(recv(a, buf, sizeof buf, MSG_DONTWAIT) == -1 && errno == EAGAIN, "MSG_DONTWAIT ohne Daten -> EAGAIN");
+    static char big[2000];
+    errno = 0;
+    check(sendto(b, big, sizeof big, 0, (struct sockaddr *)&sa, sizeof sa) == -1 && errno == EMSGSIZE,
+          "2000-Byte-Datagramm -> EMSGSIZE");
+    /* Connected UDP: send/recv without addresses; others are not heard. */
+    check(connect(b, (struct sockaddr *)&sa, sizeof sa) == 0 && send(b, "verbunden", 9, 0) == 9 &&
+              recv(a, buf, sizeof buf, 0) == 9,
+          "verbundenes UDP: send ohne Adresse");
+    int d = socket(AF_INET, SOCK_DGRAM, 0);
+    ml = sizeof me;
+    getsockname(b, (struct sockaddr *)&me, &ml);
+    me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(d, "fremd", 5, 0, (struct sockaddr *)&me, sizeof me);
+    sendto(a, "echt", 4, 0, (struct sockaddr *)&me, sizeof me);
+    check(recv(b, buf, sizeof buf, 0) == 4 && memcmp(buf, "echt", 4) == 0, "verbundenes UDP hoert nur seinen Partner");
+    errno = 0;
+    check(send(d, "x", 1, 0) == -1 && errno == EDESTADDRREQ, "send auf unverbundenem UDP -> EDESTADDRREQ");
+    close(a);
+    close(b);
+    close(d);
+    c = socket(AF_INET, SOCK_DGRAM, 0);
+    check(bind(c, (struct sockaddr *)&sa, sizeof sa) == 0, "nach close ist Port 7000 wieder frei");
+    close(c);
+}
+
+/* The echo server thread: accept one connection, echo until EOF. */
+static int echo_listener;
+static void *echo_server(void *arg) {
+    (void)arg;
+    struct sockaddr_in peer;
+    socklen_t pl = sizeof peer;
+    int c = accept(echo_listener, (struct sockaddr *)&peer, &pl);
+    if (c < 0) return (void *)1L;
+    static unsigned char buf[4096];
+    ssize_t n;
+    while ((n = recv(c, buf, sizeof buf, 0)) > 0)
+        if (send(c, buf, (size_t)n, 0) != n) return (void *)2L;
+    close(c);
+    return n == 0 ? 0 : (void *)3L;
+}
+
+/* TCP servers over loopback (since 0.49). */
+static void test_tcp_server(void) {
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = loop_addr(8080), peer, me;
+    check(bind(l, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(l, 4) == 0, "bind + listen auf 127.0.0.1:8080");
+    struct timeval quick = {0, 200000};
+    setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, &quick, sizeof quick);
+    errno = 0;
+    check(accept(l, 0, 0) == -1 && errno == EAGAIN, "accept ohne Verbindung -> EAGAIN nach SO_RCVTIMEO");
+
+    /* Without a thread: connect completes against the backlog, accept later. */
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c, (struct sockaddr *)&sa, sizeof sa) == 0, "connect 127.0.0.1:8080 (in den Backlog)");
+    socklen_t pl = sizeof peer, ml = sizeof me;
+    int s = accept(l, (struct sockaddr *)&peer, &pl);
+    check(s >= 3, "accept liefert die Verbindung");
+    check(getsockname(c, (struct sockaddr *)&me, &ml) == 0 && peer.sin_port == me.sin_port &&
+              peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+          "accept meldet den Absender (= getsockname des Clients)");
+    struct sockaddr_in p2;
+    socklen_t p2l = sizeof p2;
+    check(getpeername(c, (struct sockaddr *)&p2, &p2l) == 0 && p2.sin_port == htons(8080), "getpeername: Port 8080");
+    char buf[64];
+    check(send(c, "hallo", 5, 0) == 5 && recv_all(s, (unsigned char *)buf, 5) == 5 && memcmp(buf, "hallo", 5) == 0,
+          "Client -> Server");
+    check(send(s, "zurueck", 7, 0) == 7 && recv_all(c, (unsigned char *)buf, 7) == 7, "Server -> Client");
+    close(s);
+    check(recv(c, buf, sizeof buf, 0) == 0, "Server schliesst -> Client liest EOF");
+    close(c);
+
+    /* With a thread blocked in accept while we connect and talk. */
+    echo_listener = l;
+    pthread_t t;
+    pthread_create(&t, 0, echo_server, 0);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c, (struct sockaddr *)&sa, sizeof sa) == 0, "connect, waehrend ein Thread in accept wartet");
+    enum { BIG = 20000 };
+    static unsigned char out[BIG], in[BIG];
+    for (int i = 0; i < BIG; i++) out[i] = (unsigned char)(i * 13 + 1);
+    struct timeval tv = {30, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    check(send(c, out, BIG, 0) == BIG && recv_all(c, in, BIG) == BIG && memcmp(in, out, BIG) == 0,
+          "20000 Bytes Echo ueber den eigenen Server (Verlust auch auf Loopback)");
+    close(c);
+    void *rv = (void *)9L;
+    pthread_join(t, &rv);
+    check(rv == 0, "Server-Thread: accept, Echo bis EOF, close");
+
+    /* A connection nobody accepted dies with the listener. */
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (struct sockaddr *)&sa, sizeof sa);
+    close(l);
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    errno = 0;
+    check(recv(c, buf, sizeof buf, 0) == -1 && errno == ECONNRESET, "Listener zu -> wartende Verbindung bekommt RST");
+    close(c);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    check(connect(c, (struct sockaddr *)&sa, sizeof sa) == -1 && errno == ECONNREFUSED, "connect auf geschlossenen Port -> ECONNREFUSED");
+    close(c);
+    int ud = socket(AF_INET, SOCK_DGRAM, 0);
+    errno = 0;
+    check(listen(ud, 1) == -1 && errno == EOPNOTSUPP, "listen auf UDP -> EOPNOTSUPP");
+    close(ud);
+}
+
+/* The DNS server thread: answers A queries on 127.0.0.1:5353 until told to
+ * stop ("test.xernel" = 10.1.2.3 and 10.1.2.4, everything else NXDOMAIN). */
+static volatile int dns_stop;
+static int dns_answered;
+static void *dns_server(void *arg) {
+    int u = *(int *)arg;
+    struct timeval quick = {0, 100000};
+    setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &quick, sizeof quick);
+    unsigned char q[512];
+    while (!dns_stop) {
+        struct sockaddr_in from;
+        socklen_t fl = sizeof from;
+        ssize_t n = recvfrom(u, q, sizeof q - 40, 0, (struct sockaddr *)&from, &fl);
+        if (n < 17) continue;
+        /* The question name, as text, lower case. */
+        char name[256];
+        size_t k = 0, i = 12;
+        while (i < (size_t)n && q[i] && k < 200) {
+            if (k) name[k++] = '.';
+            for (int j = 1; j <= q[i]; j++) name[k++] = (char)tolower(q[i + j]);
+            i += q[i] + 1u;
+        }
+        name[k] = 0;
+        size_t end = i + 5; /* the zero, type, class */
+        q[2] = 0x81;
+        q[3] = 0x80;
+        if (strcmp(name, "test.xernel") == 0) {
+            q[7] = 2; /* two answers, the name as a pointer to the question */
+            for (int a = 0; a < 2; a++) {
+                unsigned char rr[16] = {0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 1, 2, (unsigned char)(3 + a)};
+                memcpy(q + end, rr, 16);
+                end += 16;
+            }
+        } else {
+            q[3] = 0x83; /* NXDOMAIN */
+        }
+        sendto(u, q, end, 0, (struct sockaddr *)&from, fl);
+        dns_answered++;
+    }
+    return 0;
+}
+
+static void test_dns(void) {
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in sa = loop_addr(5353);
+    check(bind(u, (struct sockaddr *)&sa, sizeof sa) == 0, "DNS-Testserver auf 127.0.0.1:5353");
+    pthread_t t;
+    dns_stop = 0;
+    pthread_create(&t, 0, dns_server, &u);
+    xernel_slot_t child;
+    char *env[] = {"LIBCTEST_ROLE=resolver", "XERNEL_NAMES=6", "XERNEL_DNS=127.0.0.1:5353", 0};
+    long pid = xernel_spawn("libctest.elf", env, XERNEL_SPAWN_SUSPENDED, &child);
+    int ok = pid > 0 && xernel_cap_grant(child, 6, 6) == 0 && xernel_resume(child) == 0;
+    check(ok, "Resolver-Kind gestartet");
+    long st = ok ? xernel_wait(child) : -1;
+    if (ok) xernel_slot_free(child);
+    dns_stop = 1;
+    pthread_join(t, 0);
+    close(u);
+    check(st == 0, "getaddrinfo/gethostbyname ueber DNS (zwei A-Records, NXDOMAIN, localhost, numerisch)");
+    if (st != 0) printf("   [libctest] Resolver-Kind: Exit %ld\n", st);
+    /* Sockets and sessions of an ended process come back. */
+    int all = 1;
+    for (int i = 0; i < 16 && all; i++) {
+        char *nenv[] = {"LIBCTEST_ROLE=netuser", "XERNEL_NAMES=6", 0};
+        all = xernel_spawn("libctest.elf", nenv, XERNEL_SPAWN_SUSPENDED, &child) > 0 && xernel_cap_grant(child, 6, 6) == 0 &&
+              xernel_resume(child) == 0;
+        long code = all ? xernel_wait(child) : -1;
+        if (all) xernel_slot_free(child);
+        if (code != 0) {
+            printf("   [libctest] netuser %d: Exit %ld\n", i, code);
+            all = 0;
+        }
+    }
+    check(all, "16 Kinder nacheinander: Port 7100 und Sitzung kommen beim Ende zurueck");
+    printf("   [libctest] Netz-Server: UDP, eigener TCP-Server (listen/accept), DNS (%d Anfragen beantwortet)\n", dns_answered);
+}
+
 /* Sockets through the network server (since 0.42). SLIRP runs `cat` as a
  * TCP echo server at 10.0.2.100:9 (xtask guestfwd). */
 static void test_network(void) {
@@ -1117,6 +1387,9 @@ int main(int argc, char **argv, char **envp) {
     test_backpressure();
     test_call_lifetime();
     test_network();
+    test_udp();
+    test_tcp_server();
+    test_dns();
 
     printf("   [libctest] %d/%d Pruefungen bestanden\n", checks - failures, checks);
     return failures;

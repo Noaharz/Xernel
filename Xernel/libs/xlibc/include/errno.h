@@ -30,8 +30,13 @@ int *__errno_location(void);
 #define ENOTEMPTY    39
 #define EDEADLK      35
 #define ENOTSOCK     88
+#define EDESTADDRREQ 89
+#define EMSGSIZE     90
 #define EPROTONOSUPPORT 93
+#define EOPNOTSUPP   95
 #define EAFNOSUPPORT 97
+#define EADDRINUSE   98
+#define EADDRNOTAVAIL 99
 #define ECONNRESET  104
 #define EISCONN     106
 #define ENOTCONN    107

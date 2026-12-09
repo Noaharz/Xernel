@@ -1,0 +1,270 @@
+================================================================================
+0.49.0 — UDP-SOCKETS, TCP-SERVER (LISTEN/ACCEPT) UND DNS
+================================================================================
+
+Zeitraum:      2026-12-09
+Ergebnis:      Programme auf Xernel koennen jetzt nicht nur Verbindungen
+               aufbauen, sondern auch annehmen (bind/listen/accept), UDP-
+               Datagramme senden und empfangen und Namen aufloesen
+               (getaddrinfo/gethostbyname ueber einen eigenen DNS-Resolver).
+               Loopback (127.0.0.1 und die eigene Adresse) geht nie auf die
+               Leitung. Alle Sitzungen eines Prozesses teilen seine Sockets;
+               ein Thread in accept haelt die anderen nicht mehr auf, und
+               beim Prozessende kommen Sockets und Sitzungen zurueck.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESE PRIMITIVE
+--------------------------------------------------------------------------------
+
+Seit 0.42 war Xernel im Netz nur Client: TCP connect, send, recv. Das
+reicht fuer "hol etwas von dort", aber nicht fuer das meiste, was ein
+Fundament tragen muss:
+
+  - Jeder Dienst (Web, SSH, ein Debug-Port, ein Metrik-Endpunkt) braucht
+    listen/accept.
+  - DNS, NTP, DHCP-Clients, Spiele, Messwerte reden UDP.
+  - Kein Programm spricht in Adressen; ohne getaddrinfo laeuft praktisch
+    kein portierter C-Code.
+
+Dabei sind drei Dinge allgemein und nicht fuer einen Nutzer gebaut:
+
+  1. Loopback. Ohne ihn kann ein Programm nicht mit einem Dienst auf
+     derselben Maschine reden, und Tests haengen an der Umgebung. Mit ihm
+     sind die neuen Tests deterministisch (SLIRP beantwortet kein
+     eingehendes TCP und hat keinen festen DNS-Inhalt).
+  2. Sitzungsgruppen. Bisher hatte ein Prozess genau eine Sitzung, und
+     xlibc sperrte sie fuer jeden Aufruf. Ein accept, das wartet, haette
+     jeden anderen Thread des Prozesses angehalten. Ein Server mit einem
+     Thread pro Verbindung waere unmoeglich gewesen.
+  3. Aufraeumen beim Ende. Sockets und Sitzungen eines beendeten
+     Prozesses blieben bis 0.48 am Server belegt (hoechstens 7
+     Sitzungen). Mit vielen kurzen Programmen war das Netz damit bald fuer
+     alle zu.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+Protokoll (libs/xstd/src/net.rs) — neue Ops, alles weiter ein CALL mit
+drei Argumenten und dem geteilten Frame der Sitzung:
+
+  OP_SOCKET     kind (KIND_TCP / KIND_UDP)
+  OP_BIND       sock, ipv4, port (0 = beliebig)     -> EADDRINUSE/EADDRNOTAVAIL
+  OP_LISTEN     sock, backlog (1..16)
+  OP_ACCEPT     sock, timeout_ms                    -> neuer Socket, Partner
+                                                       in Frame[0..8]
+  OP_SENDTO     sock, len, ip<<16|port              (UDP, max. 1472 Bytes)
+  OP_RECVFROM   sock, max, timeout_ms               -> n, Partner in [0..8],
+                                                       Daten ab Frame[8]
+  OP_NAME       sock, 0 = lokal / 1 = Partner       -> ip<<16|port
+  OP_GROUP_CLOSE                                    alle Sockets + Sitzungen
+                                                    der Gruppe weg
+  OP_INFO       0 IP, 1 DNS, 2 Gateway, 3 Netzmaske
+
+  Zeitlimit 0 = ewig, NO_WAIT (u64::MAX) = nur versuchen (MSG_DONTWAIT).
+
+Netz-Server (servers/netstack/src/main.rs), der Treiber-Teil ist unveraendert:
+
+  - Neue Zustaende Listen, SynRcvd, Udp. Ein SYN ohne passende Verbindung
+    sucht einen Listener auf dem Zielport (passive_open): ist im Backlog
+    Platz, entsteht ein Kind-Socket in SynRcvd, und es geht ein SYN+ACK
+    raus (Wiederholung per Timer, bei einem wiederholten SYN sofort). Das
+    ACK macht es Est und haengt es an die Accept-Warteschlange des
+    Listeners. Ist kein Listener da, folgt ein RST nach RFC 793. Daran
+    erkennt connect auf Loopback ECONNREFUSED.
+  - Schliesst man den Listener, bekommen nicht angenommene Verbindungen
+    ein RST.
+  - UDP: eine Datagramm-Warteschlange pro Socket (hoechstens 64). Ein
+    verbundener UDP-Socket hoert nur seinen Partner.
+  - Loopback: Pakete an 127/8 oder an die eigene Adresse landen in einer
+    Warteschlange und laufen beim naechsten poll durch frame_input wie
+    Pakete von der Leitung. Absender ist dann 127.0.0.1, und auch die
+    Pseudo-Header-Pruefsumme nimmt die echte Quelladresse. Ist die
+    Warteschlange nicht leer, wartet die Hauptschleife nicht.
+  - ARP: ein Paket, dessen naechster Hop noch keine MAC hat, wird nicht
+    mehr verworfen. Es wartet bis zu 2 s auf die Antwort (wichtig fuer das
+    erste UDP-Paket an eine neue Adresse).
+  - DHCP fragt auch nach Option 6 und merkt sich den DNS-Server.
+  - Sitzungen: OP_SESSION auf dem unbadged Dienst-Cap oeffnet eine neue
+    Gruppe; auf einem Sitzungs-Cap eine weitere Sitzung derselben Gruppe.
+    Sockets gehoeren der Gruppe. Ein wartender Aufruf merkt sich die
+    Sitzung (Pend.sess), in deren Frame die Antwort gehoert. Badges sind
+    gen<<8|slot; ein Cap einer beendeten Sitzung wird abgewiesen, auch wenn
+    der Platz neu vergeben ist. Die Frames bleiben pro Platz erhalten und
+    werden genullt weitergegeben, denn ein UNMAP gibt es noch nicht.
+  - Platz: 24 Sockets (Slots 12..35 fuer geparkte Reply-Caps), 13
+    Sitzungen (Slots 36..63). Das Budget des Netz-Servers steigt in init
+    von 128 auf 256 KiB.
+
+xlibc (libs/xlibc/src/net.rs, include/sys/socket.h, netinet/in.h,
+arpa/inet.h, neu include/netdb.h):
+
+  - Sitzungs-Pool: jeder Aufruf nimmt sich eine freie Sitzung (try_lock).
+    Sind alle belegt, oeffnet er eine weitere derselben Gruppe (hoechstens
+    4); erst dann wartet er. _Exit schickt OP_GROUP_CLOSE.
+  - bind, listen, accept, sendto, recvfrom (recv = recvfrom ohne Adresse),
+    getsockname, getpeername, MSG_DONTWAIT, SO_REUSEADDR (ohne Wirkung),
+    inet_ntop, inet_ntoa, INADDR_ANY/LOOPBACK.
+  - Resolver: eine Punktadresse gilt direkt, "localhost" ist 127.0.0.1,
+    alles andere geht als A-Anfrage ueber einen eigenen UDP-Socket an den
+    Server aus XERNEL_DNS=a.b.c.d[:port], sonst an den aus DHCP. Er macht
+    drei Versuche zu je 1 s, prueft ID und Absender, versteht
+    Namenskompression und unterscheidet NXDOMAIN (EAI_NONAME) von Fehlern
+    (EAI_FAIL/EAI_AGAIN).
+  - Darauf bauen getaddrinfo (ein Eintrag pro Adresse und Socket-Typ),
+    freeaddrinfo, gai_strerror, gethostbyname mit h_errno.
+  - Neue errno: EADDRINUSE, EADDRNOTAVAIL, EMSGSIZE, EDESTADDRREQ,
+    EOPNOTSUPP. Sie stehen einmal in xstd::vfs::err.
+
+
+Nebenbei gefunden: ein alter Fehler in der TCP-Neuuebertragung (seit 0.42).
+retransmit_first schickte bis zu einem MSS ab snd_una, auch Bytes, die noch
+nie gesendet waren (sie lagen schon in unacked, hinter snd_nxt). Der
+Empfaenger bestaetigte sie, das ACK zeigte hinter snd_nxt, und der Sender
+verwarf es zu Recht als ungueltig. Von da an wiederholte er dasselbe
+Segment, bis die Verbindung aufgab. Das passiert, wenn ein Segment am
+Fensterende kuerzer als ein MSS war und zum aeltesten unbestaetigten wird.
+Gegen SLIRP war das selten. Im Loopback-Echo-Test, wo beide Seiten im
+selben Stack verlieren, scheiterte einer von etwa sieben Laeufen ("20000
+Bytes Echo ueber den eigenen Server", sieben Zeitueberschreitungen
+hintereinander auf einem Socket). Jetzt wird nur neu uebertragen, was
+schon einmal gesendet war.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+  [net] bereit als "net": IP 10.0.2.15 per DHCP, Gateway 10.0.2.2, DNS
+        10.0.2.3, nur eigene Ports, Fehlerinjektion: jedes 7. Datensegment
+        geht verloren
+  [libctest] Netz-Server: UDP, eigener TCP-Server (listen/accept), DNS
+             (4 Anfragen beantwortet)
+  [libctest] 242/242 Pruefungen bestanden
+  ...
+  [libctest] 243/243 Pruefungen bestanden
+  xtask: boot-test PASSED
+
+Die neuen Pruefungen in userland/libctest/main.c:
+
+  test_udp:
+    - bind auf 127.0.0.1:7000; ein zweites bind dort gibt EADDRINUSE.
+    - sendto/recvfrom mit richtigem Absender; die Antwort geht zurueck.
+    - Datagramm-Grenzen bleiben erhalten (ein kurzer Puffer schneidet ab).
+    - MSG_DONTWAIT gibt EAGAIN, 2000 Bytes geben EMSGSIZE.
+    - Verbundenes UDP hoert nur seinen Partner; send ohne Partner gibt
+      EDESTADDRREQ.
+    - Nach close ist der Port wieder frei.
+  test_tcp_server:
+    - accept mit SO_RCVTIMEO gibt EAGAIN.
+    - connect landet im Backlog, accept holt die Verbindung spaeter ab;
+      die Partneradresse ist gleich dem getsockname des Clients, und
+      getpeername stimmt.
+    - Daten fliessen in beide Richtungen; EOF nach close des Servers.
+    - Dann ein Thread, der in accept wartet, waehrend der Haupt-Thread
+      verbindet und 20000 Bytes Echo austauscht. Die Fehlerinjektion
+      wirkt auch auf Loopback, die Neuuebertragung laeuft also auf beiden
+      Seiten.
+    - Listener zu: die wartende Verbindung bekommt ECONNRESET, connect
+      danach ECONNREFUSED.
+    - listen auf UDP gibt EOPNOTSUPP.
+  test_dns:
+    - Ein Thread der Testsuite spielt einen DNS-Server auf
+      127.0.0.1:5353: "test.xernel" ergibt 10.1.2.3 und 10.1.2.4, alles
+      andere NXDOMAIN.
+    - Ein Kind mit XERNEL_DNS=127.0.0.1:5353 prueft getaddrinfo (zwei
+      Adressen, Port, Typ), NXDOMAIN, gethostbyname (gross geschrieben,
+      mit Punkt am Ende), h_errno, localhost, AI_NUMERICHOST, numerische
+      Dienste, beide Socket-Typen.
+    - 16 Kinder nacheinander binden UDP-Port 7100 und lauschen auf TCP
+      7100, dann enden sie ohne close. Jedes naechste muss den Port wieder
+      bekommen.
+
+Gegenproben (je absichtlich gebrochen, danach zurueckgesetzt):
+  A  Der Test-DNS-Server antwortet 10.1.2.9: "FEHLER: getaddrinfo/...",
+     Resolver-Kind Exit 2, boot-test FAILED.
+  B  passive_open nimmt nie an: zehn FEHLER (connect in den Backlog,
+     accept, Echo, RST ...), FAILED. Haengen bleibt dabei nichts, auch
+     der Thread in accept nicht (SO_RCVTIMEO).
+  C  _Exit ohne net::shutdown: "netuser 1: Exit 2" (Port 7100 noch
+     belegt), FAILED.
+
+Laeufe nach dem letzten Fix: x86_64 mit 2 Kernen zweimal PASSED,
+AArch64 PASSED (je zwei Starts). Mit 1 Kern (vor dem Fix) PASSED.
+
+Mit 4 Kernen (x86_64) waren von vier Laeufen nur zwei gruen. Beide
+Fehler stammen NICHT aus 0.49. Sie treten im Boot-Test auf, bevor der
+Netz-Server startet, und der Kernel ist in 0.49 bis auf KERNEL_VERSION
+unveraendert:
+  - einmal "Kernel-Heap — FEHLER": der Heap schrumpfte nach dem
+    Wachstumstest auf 1280 statt 1024 KiB, alle Zaehler sonst gleich (kein
+    Leck, ein nicht zurueckgegebener Bereich);
+  - einmal ein Kernel-Panic: #PF beim Schreiben an 0x8 in Ring 0, mit
+    rsp = 0x80fdf8 (ein User-Stack) in einem Interrupt-Eintritt, beim
+    Start des Blocktreibers.
+Das sind offene Fehler aus 0.48 (SMP), die bei 2 Kernen bisher nicht
+aufgetreten sind. Sie sind der naechste Schritt.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+  - Nur IPv4. Keine IP-Fragmente, UDP-Nutzlast also hoechstens 1472 Bytes.
+    Kein ICMP "Port unreachable": ein UDP-Paket an einen geschlossenen
+    Port verschwindet still.
+  - DNS: nur A-Records, kein TCP-Fallback bei abgeschnittenen Antworten,
+    kein Cache, kein /etc/hosts, keine search-Domains, keine Dienstnamen
+    ("http") in getaddrinfo. gethostbyname und inet_ntoa nutzen statische
+    Puffer (wie in C ueblich, nicht threadsicher).
+  - Ein Prozess, der abstuerzt oder getoetet wird, schickt kein
+    OP_GROUP_CLOSE. Seine Sockets und Sitzungen bleiben belegt, bis der
+    Server neu startet. Richtig waere eine Benachrichtigung vom Kernel
+    beim Tod des Clients; dafuer fehlt noch ein Primitiv.
+  - Grenzen der Tabellen: 24 Sockets, 13 Sitzungen fuer alle Prozesse
+    zusammen, Backlog hoechstens 16. Ein voller Backlog verwirft SYNs (der
+    Client wiederholt).
+  - Kein TIME_WAIT. Ein Port ist nach close sofort wieder frei;
+    SO_REUSEADDR hat darum keine Wirkung.
+  - Kein poll/select auf Sockets (Ticket 3). Wer viele Verbindungen
+    bedient, nimmt heute einen Thread pro Verbindung. xlibc hat bis zu
+    vier Sitzungen; ab dem fuenften gleichzeitig wartenden Aufruf warten
+    Aufrufe aufeinander.
+  - Der Server bleibt ein einziger, pollender Prozess. Loopback-Verkehr
+    laeuft durch denselben Code wie Pakete von der Leitung, also mit
+    Pruefsummen und Fehlerinjektion. Das ist korrekt, aber nicht schnell.
+  - Die Echo-Zeit im Boot-Test schwankt stark, auf x86 etwa zwischen 0,4
+    und 9 s (in 0.42 einmal 3 s). Grund ist der absichtliche
+    Paketverlust: trifft er ein Segment, haengt die Zeit davon ab, wie
+    weit das exponentielle Back-off schon gestiegen ist.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/libs/xstd/src/net.rs         neue Ops, KIND_*, INFO_*, NO_WAIT, FROM_HDR,
+                                    UDP_MAX, addr/split, Gruppen-Doku
+Xernel/libs/xstd/src/vfs.rs         errno EDESTADDRREQ, EMSGSIZE, EOPNOTSUPP,
+                                    EADDRINUSE, EADDRNOTAVAIL
+Xernel/servers/netstack/src/main.rs Neuuebertragung nur bis snd_nxt (Fehler
+                                    seit 0.42), Listen/SynRcvd/Udp, passive_open, RST,
+                                    Accept-Warteschlange, UDP, Loopback,
+                                    ARP-Warteschlange, DNS aus DHCP,
+                                    Sitzungsgruppen, OP_GROUP_CLOSE,
+                                    24 Sockets / 13 Sitzungen
+Xernel/libs/xlibc/src/net.rs        Sitzungs-Pool, bind/listen/accept/sendto/
+                                    recvfrom/getsockname/getpeername,
+                                    inet_ntop/ntoa, Resolver, getaddrinfo,
+                                    gethostbyname
+Xernel/libs/xlibc/src/stdlib.rs     _Exit schliesst die Netz-Gruppe
+Xernel/libs/xlibc/src/errno.rs      neue errno mit Meldungen
+Xernel/libs/xlibc/include/...       sys/socket.h, netinet/in.h, arpa/inet.h,
+                                    errno.h, neu netdb.h
+Xernel/userland/init/src/main.rs    NET_BUDGET 256 KiB
+Xernel/userland/libctest/main.c     test_udp, test_tcp_server, test_dns,
+                                    Rollen "resolver" und "netuser"
+Xernel/kernel/src/syscall.rs        KERNEL_VERSION 0.49.0
+docs/book/src/status.md, xlibc.md, AGENTS.md

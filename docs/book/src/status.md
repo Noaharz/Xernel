@@ -179,6 +179,18 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   nutzen `socket/connect/send/recv/close` aus xlibc. Der Boot-Test verliert
   absichtlich jedes 7. Datensegment und überträgt trotzdem 20000 Bytes
   unverändert hin und zurück.
+- **UDP, TCP-Server und DNS (seit 0.49):** der Netz-Server kann jetzt
+  auch annehmen: `bind`/`listen`/`accept` (passives Öffnen mit SYN+ACK und
+  dessen Wiederholung, Backlog, RST auf geschlossene Ports, beim Schließen
+  des Listeners bekommen nicht angenommene Verbindungen ein RST), UDP-Sockets
+  (`sendto`/`recvfrom`, verbundenes UDP), Loopback (127.0.0.0/8 und die
+  eigene Adresse gehen nie auf die Leitung), eine Warteschlange für Pakete,
+  deren ARP-Auflösung noch läuft, und DHCP merkt sich jetzt auch den
+  DNS-Server. Sitzungen bilden **Gruppen**: alle Sitzungen eines Prozesses
+  teilen seine Sockets, xlibc hält bis zu vier davon, sodass ein Thread in
+  `accept` die anderen nicht aufhält; beim Prozessende schließt `OP_GROUP_
+  CLOSE` alle Sockets. xlibc bringt `getaddrinfo`/`gethostbyname` mit einem
+  eigenen DNS-Resolver (A-Records über UDP, Kompression, drei Versuche).
 - **Dauerhafte Dateien (seit 0.41):** der virtio-blk-Treiber ist ein eigener
   Prozess (`drivers/virtio`, veröffentlicht als `"blk"`) und bekommt per
   `IOPORT_DERIVE` nur die Ports seines Geräts. Der Datei-Server legt `/data`
@@ -298,6 +310,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.35.0 Apps+crashd | **Fremde Programme unter dem vollen System:** `xtask run --app` (appN.elf per IMAGE_FIND, Exit-Code = Testurteil); **`crashd`** (C auf xlibc) schreibt Absturzberichte nach `/var/crash`; die Fault-Meldung trägt die Badge des Fault-Caps; C-API `xernel_cap_mint`, `<xernel/crashd.h>` |
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
+| 0.49.0 UDP/Server/DNS | **UDP-Sockets, TCP-Server, Namensauflösung:** Netz-Server mit `OP_BIND/LISTEN/ACCEPT/SENDTO/RECVFROM/NAME/GROUP_CLOSE`, passives TCP-Öffnen (SYN-RCVD, Backlog, RST für geschlossene Ports), UDP mit Datagramm-Warteschlange, Loopback (127/8, eigene IP), ARP-Warteschlange, DNS-Server aus DHCP (Option 6), `OP_INFO` für IP/DNS/Gateway/Netzmaske; Sitzungsgruppen (Sockets gehören dem Prozess, nicht der Sitzung), Sitzungen samt Sockets enden mit dem Prozess; xlibc `bind/listen/accept/sendto/recvfrom/getsockname/getpeername`, `MSG_DONTWAIT`, `inet_ntop/inet_ntoa`, `netdb.h` mit `getaddrinfo/freeaddrinfo/gai_strerror/gethostbyname` (eigener Resolver, `XERNEL_DNS`), Sitzungs-Pool; neue errno `EADDRINUSE/EADDRNOTAVAIL/EMSGSIZE/EDESTADDRREQ/EOPNOTSUPP`; Netz-Budget 256 KiB; Tests: UDP, TCP-Server mit Thread über Loopback (20000 Bytes Echo trotz Verlust), DNS gegen einen Testserver, 16 Kinder geben Ports zurück |
 | 0.48.0 SMP Stufe 2 | **Alle Kerne führen Prozesse aus:** große Kernel-Sperre an jedem Kernel-Eintritt aus User-Mode (Syscall, Preemption, User-Fault), freigegeben vor der Rückkehr und im Leerlauf; aktueller Prozess pro CPU (`Scheduler.cpus`), eine CPU wählt nie einen Prozess, der anderswo läuft; Leerlauf-Schleife pro CPU auf ihrem Boot-Stack im Kernel-Adressraum (so kann ein blockierter Prozess auf jeder CPU weiterlaufen und ein toter sofort abgebaut werden); Weck-IPI (x86 Vektor 0xF0, Arm SGI 0); x86: GDT/TSS/IST-Stacks/GS-Bereich pro CPU, LAPIC-Timer pro Kern, Zweitkerne auf der Kernel-Seitentabelle, TSC-Uhr, `FXSAVE` im Kontextwechsel; Arm: `TPIDR_EL1` = CPU-Index, Redistributor + Timer pro Kern, MAIR/TTBR1 vom Startkern; `SYSINFO(13)` = aktuelle CPU, xlibc `sched_getcpu`, `sysconf(_SC_NPROCESSORS_ONLN)` = CPUs online; Test: Ping-Pong ohne Syscall auf zwei CPUs zugleich, schneller als ein Tick pro Runde; xtask `XERNEL_CPUS` |
 | 0.47.0 SMP Stufe 1 | **Zweitkerne starten:** über Limines MP-Antwort bekommt jeder Zweitkern einen Einsprungpunkt, meldet sich (`smp::arrived`) und parkt mit gesperrten Interrupts; der Kernel wartet höchstens 1 s; `SYSINFO(12)` = CPUs, die Xernel-Code erreicht haben; init prüft online == vorhanden. Noch kein Scheduling auf mehreren Kernen |
 | 0.46.0 Rückstau | **Send-Backpressure:** ein Endpoint hält höchstens 64 gesendete Nachrichten; `SEND` auf einen vollen wartet echt (`BlockReason::Space`), geweckt vom Empfänger, der eine nimmt, oder vom Tod des Endpoints (dann Fehler); `SEND_TIMEOUT` (63, 0 = nur versuchen); xlibc `xernel_send_timeout`, `XERNEL_QUEUE_MAX`. Vorher wuchs die Warteschlange ohne Grenze im Kernel-Heap |
@@ -344,13 +357,21 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   schreibt den ganzen Teilbaum neu (gut bis wenige MiB, Regionen je 2 MiB
   auf der 4-MiB-Testplatte); nur `/data` ist dauerhaft; kein `rename`, keine
   Rechte, keine Zeitstempel
-- **Netz:** nur TCP-Clients (kein `listen`/`accept`, keine UDP-Sockets, kein
-  DNS, kein IPv6); keine Staukontrolle über das feste Fenster von 8 Segmenten
-  hinaus; Prüfsummen eingehender Pakete werden nicht geprüft; Sockets eines
-  gestorbenen Clients bleiben bis zum Neustart des Servers belegt (höchstens
-  16); der Server pollt die Netzwerkkarte im Millisekundentakt
+- **Netz:** kein IPv6, keine IP-Fragmente (UDP höchstens 1472 Bytes), kein
+  ICMP „Port unreachable“, kein `poll`/`select` auf Sockets; DNS nur
+  A-Records, kein TCP-Fallback, keine `/etc/hosts`, keine Dienstnamen; keine
+  Staukontrolle über das feste Fenster von 8 Segmenten hinaus; kein
+  TIME_WAIT; Prüfsummen eingehender Pakete werden nicht geprüft; ein Prozess,
+  der abstürzt oder getötet wird (statt `exit`), lässt seine Sockets am
+  Server liegen (höchstens 24 Sockets, 13 Sitzungen); der Server pollt die
+  Netzwerkkarte im Millisekundentakt
 - **Blocktreiber pollt** (kein Interrupt-Cap bis jetzt), nur das alte
   virtio-Interface (I/O-Port), eine Anfrage zur Zeit
+- **SMP mit 4 Kernen nicht stabil (gefunden in 0.49):** auf x86_64 mit
+  `XERNEL_CPUS=4` scheitert etwa jeder zweite Boot-Test: einmal ein
+  Kernel-Panic (#PF in Ring 0 auf einem User-Stack, Interrupt-Eintritt),
+  einmal ein Kernel-Heap, der nicht ganz zurückschrumpft. Mit 2 Kernen
+  (Standard) und auf AArch64 bisher grün.
 - **SMP mit einer großen Kernel-Sperre (0.48):** Kernel-Code läuft immer
   nur auf einer CPU zur Zeit — korrekt und einfach, aber Syscall-lastige
   Last skaliert nicht mit den Kernen (feinere Sperren pro Objekt wären der

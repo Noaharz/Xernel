@@ -19,7 +19,11 @@ struct sockaddr_in {
 };
 
 #define IPPROTO_TCP 6
-#define INADDR_NONE ((in_addr_t)0xffffffff)
+#define IPPROTO_UDP 17
+#define INADDR_ANY       ((in_addr_t)0x00000000)
+#define INADDR_LOOPBACK  ((in_addr_t)0x7f000001) /* host order: htonl() it */
+#define INADDR_NONE      ((in_addr_t)0xffffffff)
+#define INET_ADDRSTRLEN  16
 
 uint16_t htons(uint16_t v);
 uint16_t ntohs(uint16_t v);

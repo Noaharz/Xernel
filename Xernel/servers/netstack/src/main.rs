@@ -1,8 +1,10 @@
 #![no_std]
 #![no_main]
 
-//! Network server: virtio-net driver + Ethernet/ARP/IPv4/ICMP/UDP(DHCP)/TCP,
-//! served as `"net"` over the socket protocol in `xstd::net`.
+//! Network server: virtio-net driver + Ethernet/ARP/IPv4/ICMP/UDP/TCP,
+//! served as `"net"` over the socket protocol in `xstd::net`: TCP clients
+//! and servers (`listen`/`accept`), UDP sockets, loopback (127.0.0.0/8 and
+//! our own address never touch the wire), DHCP with router and DNS server.
 //!
 //! Authority, all handed in by the parent: slot 6 name service, slot 7
 //! budget, slot 8 an `IoPort` cap for **this NIC's registers only**, and
@@ -34,11 +36,12 @@ const NAMES: u64 = 6;
 const SERVICE_EP: u64 = 9;
 const SCRATCH: u64 = 10;
 const REPLY: u64 = 11;
-/// Kept reply caps of waiting calls: one per socket.
+/// Kept reply caps of waiting calls: one per socket (slots 12..36).
 const PEND_SLOTS: u64 = 12;
-const MAX_SOCKS: usize = 16;
-const CLIENT_SLOTS: u64 = 32;
-const MAX_CLIENTS: usize = 8;
+const MAX_SOCKS: usize = 24;
+/// Per session a frame cap and a badged cap (slots 36..64).
+const CLIENT_SLOTS: u64 = 36;
+const MAX_CLIENTS: usize = 14;
 
 const VIO_DEVICE_FEATURES: u16 = 0x00;
 const VIO_GUEST_FEATURES: u16 = 0x04;
@@ -263,22 +266,31 @@ impl Nic {
     }
 }
 
+
 // --------------------------------------------------------------- the stack
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum St {
     Free,
+    /// TCP, created, not connected or listening yet.
     Fresh,
     Arp,
     SynSent,
+    /// TCP, passive open in progress (we answered a SYN on a listener).
+    SynRcvd,
+    Listen,
     Est,
     FinWait,
     Closed,
+    /// UDP: open (bound to `lport`; `rport != 0` = connected).
+    Udp,
 }
 
 #[derive(Clone, Copy)]
 struct Pend {
     op: u64,
+    /// The session whose frame receives the answer.
+    sess: usize,
     deadline: u64,
     max: usize,
     len: usize,
@@ -286,6 +298,7 @@ struct Pend {
 
 struct Sock {
     st: St,
+    /// Group (process) the socket belongs to.
     owner: usize,
     lport: u16,
     rip: [u8; 4],
@@ -307,6 +320,13 @@ struct Sock {
     timer: u64,
     tries: u32,
     pend: Option<Pend>,
+    /// Passive open: the listener this connection came in on, until accepted.
+    parent: Option<usize>,
+    /// Listener: established connections not accepted yet, oldest first.
+    acceptq: VecDeque<usize>,
+    backlog: usize,
+    /// UDP: received datagrams (source address, port, payload).
+    dgrams: VecDeque<([u8; 4], u16, Vec<u8>)>,
 }
 
 impl Sock {
@@ -332,8 +352,25 @@ impl Sock {
             timer: 0,
             tries: 0,
             pend: None,
+            parent: None,
+            acceptq: VecDeque::new(),
+            backlog: 0,
+            dgrams: VecDeque::new(),
         }
     }
+
+    fn is_udp(&self) -> bool {
+        self.st == St::Udp
+    }
+}
+
+/// A packet waiting for the MAC address of its next hop.
+struct ArpWait {
+    hop: [u8; 4],
+    dst: [u8; 4],
+    proto: u8,
+    payload: Vec<u8>,
+    expires: u64,
 }
 
 struct Stack {
@@ -341,11 +378,25 @@ struct Stack {
     ip: [u8; 4],
     mask: [u8; 4],
     gw: [u8; 4],
+    dns: [u8; 4],
     arp: Vec<([u8; 4], [u8; 6])>,
+    arp_wait: Vec<ArpWait>,
+    /// Frames to ourselves (127.0.0.0/8 and our own address) — they never
+    /// touch the wire.
+    loopback: VecDeque<Vec<u8>>,
     ip_id: u16,
     next_port: u16,
     socks: Vec<Sock>,
+    /// Per session slot: its shared frame. Kept when the session ends and
+    /// handed (zeroed) to the next one in the slot — there is no UNMAP yet.
     frames: [u64; MAX_CLIENTS],
+    /// Per session slot: in use.
+    live: [bool; MAX_CLIENTS],
+    /// Per session: its group (the session that opened the group).
+    groups: [usize; MAX_CLIENTS],
+    /// Per session: the badge its cap carries (`generation << 8 | b`) — a
+    /// cap of an ended session never reaches the next one in its place.
+    badges: [u64; MAX_CLIENTS],
     /// The last DHCP reply seen (only used while configuring).
     dhcp: Option<Vec<u8>>,
     /// Fault injection for tests (`XERNEL_NET_DROP=n`): lose every n-th TCP
@@ -359,6 +410,10 @@ struct Stack {
 fn seq_lt(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
+
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+const MAX_BACKLOG: usize = 16;
+const MAX_DGRAMS: usize = 64;
 
 impl Stack {
     fn mac_of(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
@@ -374,11 +429,35 @@ impl Stack {
         }
     }
 
+    fn is_local(&self, ip: [u8; 4]) -> bool {
+        ip[0] == 127 || (ip == self.ip && self.ip != [0; 4])
+    }
+
+    /// Our source address towards `dst`: loopback talks from 127.0.0.1.
+    fn src_for(&self, dst: [u8; 4]) -> [u8; 4] {
+        if dst[0] == 127 {
+            LOOPBACK
+        } else {
+            self.ip
+        }
+    }
+
     fn learn(&mut self, ip: [u8; 4], mac: [u8; 6]) {
         if let Some(e) = self.arp.iter_mut().find(|e| e.0 == ip) {
             e.1 = mac;
         } else {
             self.arp.push((ip, mac));
+        }
+        // Packets that waited for this address can go now.
+        let mut k = 0;
+        while k < self.arp_wait.len() {
+            if self.arp_wait[k].hop == ip {
+                let w = self.arp_wait.swap_remove(k);
+                let src = self.src_for(w.dst);
+                self.ip_send_to(mac, src, w.dst, w.proto, &w.payload);
+            } else {
+                k += 1;
+            }
         }
     }
 
@@ -401,7 +480,7 @@ impl Stack {
         self.eth(dst, 0x0806, &a);
     }
 
-    fn ip_send_to(&mut self, mac: [u8; 6], src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> bool {
+    fn ip_packet(&mut self, src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
         let total = 20 + payload.len();
         let mut p = vec![0u8; 20];
         p[0] = 0x45;
@@ -416,39 +495,76 @@ impl Stack {
         let c = checksum(&[&p]);
         p[10..12].copy_from_slice(&c.to_be_bytes());
         p.extend_from_slice(payload);
+        p
+    }
+
+    fn ip_send_to(&mut self, mac: [u8; 6], src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> bool {
+        let p = self.ip_packet(src, dst, proto, payload);
         self.eth(mac, 0x0800, &p)
     }
 
+    /// Send an IP packet: to ourselves through the loopback queue, to others
+    /// via ARP — a packet whose next hop is not resolved yet waits for the
+    /// answer (at most 2 s) instead of being lost.
     fn ip_send(&mut self, dst: [u8; 4], proto: u8, payload: &[u8]) -> bool {
-        match self.mac_of(self.next_hop(dst)) {
-            Some(mac) => self.ip_send_to(mac, self.ip, dst, proto, payload),
-            None => false,
+        let src = self.src_for(dst);
+        if self.is_local(dst) {
+            if self.loopback.len() >= 256 {
+                return false;
+            }
+            let mut f = Vec::with_capacity(34 + payload.len());
+            f.extend_from_slice(&self.nic.mac);
+            f.extend_from_slice(&self.nic.mac);
+            f.extend_from_slice(&0x0800u16.to_be_bytes());
+            let p = self.ip_packet(src, dst, proto, payload);
+            f.extend_from_slice(&p);
+            self.loopback.push_back(f);
+            return true;
         }
+        let hop = self.next_hop(dst);
+        match self.mac_of(hop) {
+            Some(mac) => self.ip_send_to(mac, src, dst, proto, payload),
+            None => {
+                if self.arp_wait.len() < 32 {
+                    self.arp_wait.push(ArpWait { hop, dst, proto, payload: payload.to_vec(), expires: now_ms() + 2000 });
+                }
+                self.arp_send(1, [0; 6], hop, [0xFF; 6]);
+                true
+            }
+        }
+    }
+
+    /// A TCP segment from `lport` to `rip:rport` (no socket needed: RSTs).
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_raw(&mut self, rip: [u8; 4], lport: u16, rport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[u8]) {
+        let mut t = vec![0u8; 20];
+        t[0..2].copy_from_slice(&lport.to_be_bytes());
+        t[2..4].copy_from_slice(&rport.to_be_bytes());
+        t[4..8].copy_from_slice(&seq.to_be_bytes());
+        t[8..12].copy_from_slice(&ack.to_be_bytes());
+        t[12] = 5 << 4;
+        t[13] = flags;
+        t[14..16].copy_from_slice(&wnd.to_be_bytes());
+        t.extend_from_slice(data);
+        let src = self.src_for(rip);
+        let pseudo = [&src[..], &rip[..], &[0, 6], &(t.len() as u16).to_be_bytes()[..]].concat();
+        let c = checksum(&[&pseudo, &t]);
+        t[16..18].copy_from_slice(&c.to_be_bytes());
+        self.ip_send(rip, 6, &t);
     }
 
     fn tcp_segment(&mut self, i: usize, flags: u8, seq: u32, data: &[u8]) {
         let s = &self.socks[i];
         let wnd = (RX_CAP - s.rx.len()).min(0xFFFF) as u16;
-        let mut t = vec![0u8; 20];
-        t[0..2].copy_from_slice(&s.lport.to_be_bytes());
-        t[2..4].copy_from_slice(&s.rport.to_be_bytes());
-        t[4..8].copy_from_slice(&seq.to_be_bytes());
-        t[8..12].copy_from_slice(&s.rcv_nxt.to_be_bytes());
-        t[12] = 5 << 4;
-        t[13] = flags | if flags & TCP_SYN == 0 { TCP_ACK } else { 0 };
-        t[14..16].copy_from_slice(&wnd.to_be_bytes());
-        t.extend_from_slice(data);
-        let rip = s.rip;
+        let (rip, lport, rport, ack) = (s.rip, s.lport, s.rport, s.rcv_nxt);
+        let flags = flags | if flags & TCP_SYN == 0 { TCP_ACK } else { 0 };
         if !data.is_empty() && self.drop_every != 0 {
             self.tx_data += 1;
             if self.tx_data % self.drop_every == 0 {
                 return; // "lost on the wire"
             }
         }
-        let pseudo = [&self.ip[..], &rip[..], &[0, 6], &(t.len() as u16).to_be_bytes()[..]].concat();
-        let c = checksum(&[&pseudo, &t]);
-        t[16..18].copy_from_slice(&c.to_be_bytes());
-        self.ip_send(rip, 6, &t);
+        self.tcp_raw(rip, lport, rport, seq, ack, flags, wnd, data);
     }
 
     /// Send what the window allows from `snd_nxt` on.
@@ -484,14 +600,26 @@ impl Stack {
                 self.tcp_segment(i, TCP_FIN, seq, &[]);
             }
         } else {
-            let data = s.unacked[..s.unacked.len().min(MSS)].to_vec();
+            // Only what was sent before: bytes past `snd_nxt` would be
+            // acknowledged beyond `snd_nxt`, an ACK we must (and do) refuse —
+            // the same segment would then be resent forever.
+            let sent = s.snd_nxt.wrapping_sub(s.snd_una) as usize;
+            let n = s.unacked.len().min(MSS).min(sent);
+            if n == 0 {
+                return;
+            }
+            let data = s.unacked[..n].to_vec();
             self.tcp_segment(i, TCP_PSH, seq, &data);
         }
         self.retransmits += 1;
     }
 
+    fn iss(&self, port: u16) -> u32 {
+        (now_ms() as u32).wrapping_mul(2_654_435_761) ^ u32::from(port).wrapping_mul(40_503)
+    }
+
     fn start_syn(&mut self, i: usize) {
-        let iss = (now_ms() as u32).wrapping_mul(2_654_435_761) ^ u32::from(self.socks[i].lport);
+        let iss = self.iss(self.socks[i].lport);
         let s = &mut self.socks[i];
         s.snd_una = iss;
         s.snd_nxt = iss.wrapping_add(1);
@@ -515,22 +643,53 @@ impl Stack {
         self.complete(i, -e);
     }
 
-    /// Try to satisfy a waiting RECV on socket `i`.
+    /// Bytes of session `sess`'s frame.
+    fn frame(&self, sess: usize) -> &'static mut [u8] {
+        // SAFETY: every live session's frame is FRAME_BYTES long and mapped
+        // for the life of the session.
+        unsafe { core::slice::from_raw_parts_mut(self.frames[sess] as *mut u8, FRAME_BYTES) }
+    }
+
+    fn write_peer(&self, sess: usize, ip: [u8; 4], port: u16) {
+        let f = self.frame(sess);
+        f[..4].copy_from_slice(&ip);
+        f[4..6].copy_from_slice(&port.to_be_bytes());
+        f[6..8].fill(0);
+    }
+
+    /// Try to satisfy a waiting RECV/RECVFROM on socket `i`.
     fn try_recv(&mut self, i: usize) {
         let Some(p) = self.socks[i].pend else {
             return;
         };
-        if p.op != net::OP_RECV {
+        if p.op != net::OP_RECV && p.op != net::OP_RECVFROM {
+            return;
+        }
+        let from = p.op == net::OP_RECVFROM;
+        let off = if from { net::FROM_HDR } else { 0 };
+        let room = p.max.min(FRAME_BYTES - off);
+        if self.socks[i].is_udp() {
+            let Some((ip, port, data)) = self.socks[i].dgrams.pop_front() else {
+                return;
+            };
+            if from {
+                self.write_peer(p.sess, ip, port);
+            }
+            let n = data.len().min(room);
+            self.frame(p.sess)[off..off + n].copy_from_slice(&data[..n]);
+            self.complete(i, n as i64);
             return;
         }
         let s = &mut self.socks[i];
         if !s.rx.is_empty() {
-            let n = p.max.min(s.rx.len()).min(FRAME_BYTES);
-            let frame = self.frames[s.owner];
-            // SAFETY: the owner's frame is FRAME_BYTES long and mapped.
-            let out = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, FRAME_BYTES) };
-            for (k, b) in s.rx.drain(..n).enumerate() {
-                out[k] = b;
+            let n = room.min(s.rx.len());
+            let (rip, rport) = (s.rip, s.rport);
+            let out = self.frame(p.sess);
+            for (k, b) in self.socks[i].rx.drain(..n).enumerate() {
+                out[off + k] = b;
+            }
+            if from {
+                self.write_peer(p.sess, rip, rport);
             }
             self.complete(i, n as i64);
             // The window opened: tell the peer.
@@ -542,6 +701,63 @@ impl Stack {
             let e = s.error;
             self.complete(i, -e);
         }
+    }
+
+    /// Hand an established connection to a waiting ACCEPT on listener `l`.
+    fn try_accept(&mut self, l: usize) {
+        let Some(p) = self.socks[l].pend.filter(|p| p.op == net::OP_ACCEPT) else {
+            return;
+        };
+        let Some(c) = self.socks[l].acceptq.pop_front() else {
+            return;
+        };
+        self.socks[c].parent = None;
+        self.write_peer(p.sess, self.socks[c].rip, self.socks[c].rport);
+        self.complete(l, c as i64);
+    }
+
+    /// A connection that came in on a listener ends before it was accepted.
+    fn drop_child(&mut self, c: usize) {
+        if let Some(l) = self.socks[c].parent.take() {
+            self.socks[l].acceptq.retain(|&k| k != c);
+        }
+        self.socks[c] = Sock::new();
+    }
+
+    /// Free socket slot (state Free and no reply cap parked on it).
+    fn free_slot(&self) -> Option<usize> {
+        self.socks.iter().position(|s| s.st == St::Free && s.pend.is_none())
+    }
+
+    /// Someone opens a connection to `dport`: answer with SYN+ACK if a
+    /// listener there has room in its backlog, else refuse with RST.
+    fn passive_open(&mut self, src: [u8; 4], sport: u16, dport: u16, seq: u32, wnd: u32) -> bool {
+        let Some(l) = self.socks.iter().position(|s| s.st == St::Listen && s.lport == dport) else {
+            return false;
+        };
+        let waiting = self.socks.iter().filter(|s| s.parent == Some(l)).count();
+        if waiting >= self.socks[l].backlog {
+            return true; // full: drop the SYN, the peer retries (as BSD does)
+        }
+        let Some(c) = self.free_slot() else {
+            return true;
+        };
+        let iss = self.iss(sport);
+        let mut s = Sock::new();
+        s.st = St::SynRcvd;
+        s.owner = self.socks[l].owner;
+        s.lport = dport;
+        s.rip = src;
+        s.rport = sport;
+        s.rcv_nxt = seq.wrapping_add(1);
+        s.snd_una = iss;
+        s.snd_nxt = iss.wrapping_add(1);
+        s.peer_wnd = wnd;
+        s.parent = Some(l);
+        s.timer = now_ms() + RTO_MS * 2;
+        self.socks[c] = s;
+        self.tcp_segment(c, TCP_SYN | TCP_ACK, iss, &[]);
+        true
     }
 
     fn tcp_input(&mut self, src: [u8; 4], t: &[u8]) {
@@ -564,13 +780,31 @@ impl Stack {
             }
         }
         let Some(i) = self.socks.iter().position(|s| {
-            !matches!(s.st, St::Free | St::Fresh | St::Arp) && s.lport == dport && s.rport == sport && s.rip == src
+            !matches!(s.st, St::Free | St::Fresh | St::Arp | St::Listen | St::Udp)
+                && s.lport == dport
+                && s.rport == sport
+                && s.rip == src
         }) else {
+            if flags & TCP_RST != 0 {
+                return;
+            }
+            if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 && self.passive_open(src, sport, dport, seq, wnd) {
+                return;
+            }
+            // Nobody here: refuse (RFC 793 "reset generation").
+            let len = data.len() as u32 + u32::from(flags & TCP_SYN != 0) + u32::from(flags & TCP_FIN != 0);
+            if flags & TCP_ACK != 0 {
+                self.tcp_raw(src, dport, sport, ack, 0, TCP_RST, 0, &[]);
+            } else {
+                self.tcp_raw(src, dport, sport, 0, seq.wrapping_add(len), TCP_RST | TCP_ACK, 0, &[]);
+            }
             return;
         };
         if flags & TCP_RST != 0 {
             let e = if self.socks[i].st == St::SynSent { nerr::ECONNREFUSED } else { nerr::ECONNRESET };
-            if self.socks[i].st == St::FinWait {
+            if self.socks[i].parent.is_some() {
+                self.drop_child(i);
+            } else if self.socks[i].st == St::FinWait {
                 self.socks[i].st = St::Free;
             } else {
                 self.fail(i, e);
@@ -589,6 +823,27 @@ impl Stack {
                 self.complete(i, 0);
             }
             return;
+        }
+        if self.socks[i].st == St::SynRcvd {
+            if flags & TCP_SYN != 0 {
+                // Our SYN+ACK was lost: say it again.
+                let iss = self.socks[i].snd_una;
+                self.tcp_segment(i, TCP_SYN | TCP_ACK, iss, &[]);
+                return;
+            }
+            if flags & TCP_ACK == 0 || ack != self.socks[i].snd_nxt {
+                return;
+            }
+            let s = &mut self.socks[i];
+            s.snd_una = ack;
+            s.peer_wnd = wnd;
+            s.st = St::Est;
+            s.tries = 0;
+            if let Some(l) = s.parent {
+                self.socks[l].acceptq.push_back(i);
+                self.try_accept(l);
+            }
+            // Data may ride on this very ACK: go on below.
         }
         let s = &mut self.socks[i];
         if flags & TCP_ACK != 0 && seq_lt(s.snd_una, ack) && !seq_lt(s.snd_nxt, ack) {
@@ -660,6 +915,44 @@ impl Stack {
         }
     }
 
+    fn udp_input(&mut self, src: [u8; 4], u: &[u8]) {
+        if u.len() < 8 {
+            return;
+        }
+        let (sport, dport) = (be16(u, 0), be16(u, 2));
+        let len = usize::from(be16(u, 4)).clamp(8, u.len());
+        let Some(i) = self.socks.iter().position(|s| s.st == St::Udp && s.lport == dport) else {
+            return; // no ICMP "port unreachable" yet
+        };
+        let s = &mut self.socks[i];
+        // A connected UDP socket only hears its peer.
+        if s.rport != 0 && (s.rip != src || s.rport != sport) {
+            return;
+        }
+        if s.dgrams.len() >= MAX_DGRAMS {
+            return; // full: datagrams may be lost, that is UDP
+        }
+        s.dgrams.push_back((src, sport, u[8..len].to_vec()));
+        self.try_recv(i);
+    }
+
+    fn udp_send(&mut self, i: usize, dst: [u8; 4], dport: u16, data: &[u8]) -> bool {
+        let lport = self.socks[i].lport;
+        let mut u = vec![0u8; 8];
+        u[0..2].copy_from_slice(&lport.to_be_bytes());
+        u[2..4].copy_from_slice(&dport.to_be_bytes());
+        u[4..6].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+        u.extend_from_slice(data);
+        let src = self.src_for(dst);
+        let pseudo = [&src[..], &dst[..], &[0, 17], &(u.len() as u16).to_be_bytes()[..]].concat();
+        let c = match checksum(&[&pseudo, &u]) {
+            0 => 0xFFFF,
+            c => c,
+        };
+        u[6..8].copy_from_slice(&c.to_be_bytes());
+        self.ip_send(dst, 17, &u)
+    }
+
     fn frame_input(&mut self, f: &[u8]) {
         if f.len() < 14 {
             return;
@@ -698,9 +991,15 @@ impl Stack {
         }
         let (proto, src, dst) = (p[9], [p[12], p[13], p[14], p[15]], [p[16], p[17], p[18], p[19]]);
         let body = &p[ihl..total];
+        if proto == 17 && body.len() >= 8 && be16(body, 2) == 68 && self.dhcp_pending() {
+            self.dhcp = Some(body[8..].to_vec());
+            return;
+        }
+        let ours = self.is_local(dst) || (proto == 17 && dst == [255; 4]);
+        if !ours {
+            return;
+        }
         match proto {
-            17 if body.len() >= 8 && be16(body, 2) == 68 => self.dhcp = Some(body[8..].to_vec()),
-            _ if dst != self.ip => {}
             1 if body.len() >= 8 && body[0] == 8 => {
                 // Echo request to us: answer it (we are a host on the net).
                 let mut r = body.to_vec();
@@ -712,8 +1011,14 @@ impl Stack {
                 self.ip_send(src, 1, &r);
             }
             6 => self.tcp_input(src, body),
+            17 => self.udp_input(src, body),
             _ => {}
         }
+    }
+
+    /// Still configuring (DHCP replies are for us, not for a socket).
+    fn dhcp_pending(&self) -> bool {
+        self.ip == [0; 4]
     }
 
     fn poll(&mut self) {
@@ -726,16 +1031,27 @@ impl Stack {
         for f in frames {
             self.frame_input(&f);
         }
+        // Loopback: what we sent to ourselves, and the answers to that.
+        let mut budget = 512;
+        while let Some(f) = self.loopback.pop_front() {
+            self.frame_input(&f);
+            budget -= 1;
+            if budget == 0 {
+                break;
+            }
+        }
     }
 
     fn timers(&mut self) {
         let now = now_ms();
+        self.arp_wait.retain(|w| w.expires > now);
         for i in 0..self.socks.len() {
             let s = &self.socks[i];
             let (state, tries, timer, pend, rip) = (s.st, s.tries, s.timer, s.pend, s.rip);
             let in_flight = s.snd_una != s.snd_nxt;
             if let Some(p) = pend {
-                if p.op == net::OP_RECV && now >= p.deadline {
+                let waits = matches!(p.op, net::OP_RECV | net::OP_RECVFROM | net::OP_ACCEPT);
+                if waits && now >= p.deadline {
                     self.complete(i, -err::EAGAIN);
                     continue;
                 }
@@ -758,6 +1074,13 @@ impl Stack {
                     let iss = self.socks[i].snd_una;
                     self.tcp_segment(i, TCP_SYN, iss, &[]);
                 }
+                St::SynRcvd if tries >= 4 => self.drop_child(i),
+                St::SynRcvd => {
+                    self.socks[i].tries += 1;
+                    self.socks[i].timer = now + RTO_MS * 2;
+                    let iss = self.socks[i].snd_una;
+                    self.tcp_segment(i, TCP_SYN | TCP_ACK, iss, &[]);
+                }
                 St::FinWait if tries >= MAX_TRIES => self.socks[i].st = St::Free,
                 St::Est if in_flight && tries >= MAX_TRIES => self.fail(i, nerr::ETIMEDOUT),
                 St::Est | St::FinWait if in_flight => {
@@ -779,6 +1102,51 @@ impl Stack {
         }
     }
 
+    /// Close socket `i` (its waiting call, if any, fails with EBADF).
+    fn close(&mut self, i: usize) {
+        self.complete(i, -err::EBADF);
+        let now = now_ms();
+        match self.socks[i].st {
+            St::Est => {
+                self.socks[i].fin_out = true;
+                self.socks[i].st = St::FinWait;
+                self.socks[i].timer = now + RTO_MS;
+                self.push(i);
+            }
+            St::Listen => {
+                // Connections nobody accepted are refused now.
+                let kids: Vec<usize> = (0..self.socks.len()).filter(|&c| self.socks[c].parent == Some(i)).collect();
+                for c in kids {
+                    let seq = self.socks[c].snd_nxt;
+                    self.tcp_segment(c, TCP_RST, seq, &[]);
+                    self.socks[c] = Sock::new();
+                }
+                self.socks[i] = Sock::new();
+            }
+            _ => self.socks[i] = Sock::new(),
+        }
+    }
+
+    /// An ephemeral port nobody of this kind uses.
+    fn ephemeral(&mut self, udp: bool) -> u16 {
+        loop {
+            self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 };
+            let p = self.next_port;
+            if !self.socks.iter().any(|s| s.st != St::Free && s.is_udp() == udp && s.lport == p) {
+                return p;
+            }
+        }
+    }
+
+    /// Local address of socket `i`.
+    fn local_ip(&self, i: usize) -> [u8; 4] {
+        if self.socks[i].rip[0] == 127 {
+            LOOPBACK
+        } else {
+            self.ip
+        }
+    }
+
     // ------------------------------------------------------------ DHCP
 
     fn dhcp_msg(&self, kind: u8, xid: u32, offer: Option<([u8; 4], [u8; 4])>) -> Vec<u8> {
@@ -797,6 +1165,8 @@ impl Stack {
             b.extend_from_slice(&[54, 4]);
             b.extend_from_slice(&server);
         }
+        // Ask for netmask, router, DNS server.
+        b.extend_from_slice(&[55, 3, 1, 3, 6]);
         b.push(255);
         let mut u = vec![0u8; 8];
         u[0..2].copy_from_slice(&68u16.to_be_bytes());
@@ -822,7 +1192,8 @@ impl Stack {
         None
     }
 
-    /// DISCOVER -> OFFER -> REQUEST -> ACK; adopt address, mask and router.
+    /// DISCOVER -> OFFER -> REQUEST -> ACK; adopt address, mask, router and
+    /// DNS server.
     fn dhcp(&mut self) -> bool {
         for attempt in 0..3u32 {
             let xid = 0x5845_524e ^ attempt; // "XERN"
@@ -841,13 +1212,16 @@ impl Stack {
             let Some(ack) = self.dhcp_wait(xid, 5, 1500) else {
                 continue;
             };
-            self.ip = [ack[16], ack[17], ack[18], ack[19]];
             if let Some(m) = dhcp_opt(&ack, 1).filter(|o| o.len() == 4) {
                 self.mask.copy_from_slice(m);
             }
             if let Some(g) = dhcp_opt(&ack, 3).filter(|o| o.len() >= 4) {
                 self.gw.copy_from_slice(&g[..4]);
             }
+            if let Some(d) = dhcp_opt(&ack, 6).filter(|o| o.len() >= 4) {
+                self.dns.copy_from_slice(&d[..4]);
+            }
+            self.ip = [ack[16], ack[17], ack[18], ack[19]];
             return true;
         }
         false
@@ -898,46 +1272,128 @@ fn defer(st: &mut Stack, i: usize, p: Pend) -> Option<i64> {
     None
 }
 
-/// One request on a session; `None` = answered later.
+fn deadline(now: u64, timeout_ms: u64) -> u64 {
+    match timeout_ms {
+        0 => u64::MAX,
+        net::NO_WAIT => now,
+        t => now.saturating_add(t),
+    }
+}
+
+/// After trying a waiting call once: with no time to wait, fail it now.
+fn settle(st: &mut Stack, i: usize, now: u64) {
+    if st.socks[i].pend.is_some_and(|p| p.deadline <= now) {
+        st.complete(i, -err::EAGAIN);
+    }
+}
+
+/// One request on session `b`; `None` = answered later.
 fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
     let (a, x, y) = net::unpack(&m.data[..24]);
-    if m.word == net::OP_SOCKET {
-        let Some(i) = st.socks.iter().position(|s| s.st == St::Free && s.pend.is_none()) else {
-            return Some(-err::EMFILE);
-        };
-        st.next_port = if st.next_port >= 65000 { 49152 } else { st.next_port + 1 };
-        let mut s = Sock::new();
-        s.st = St::Fresh;
-        s.owner = b;
-        s.lport = st.next_port;
-        st.socks[i] = s;
-        return Some(i as i64);
-    }
-    if m.word == net::OP_INFO {
-        return Some(i64::from(u32::from_be_bytes(st.ip)));
+    let group = st.groups[b];
+    match m.word {
+        net::OP_SOCKET => {
+            let udp = match a {
+                net::KIND_TCP => false,
+                net::KIND_UDP => true,
+                _ => return Some(-err::EPROTONOSUPPORT),
+            };
+            let Some(i) = st.free_slot() else {
+                return Some(-err::EMFILE);
+            };
+            let mut s = Sock::new();
+            s.st = if udp { St::Udp } else { St::Fresh };
+            s.owner = group;
+            s.lport = st.ephemeral(udp);
+            st.socks[i] = s;
+            return Some(i as i64);
+        }
+        net::OP_INFO => {
+            let ip = match a {
+                net::INFO_IP => st.ip,
+                net::INFO_DNS => st.dns,
+                net::INFO_GATEWAY => st.gw,
+                net::INFO_NETMASK => st.mask,
+                _ => return Some(-err::EINVAL),
+            };
+            return Some(i64::from(u32::from_be_bytes(ip)));
+        }
+        _ => {}
     }
     let i = a as usize;
-    if i >= MAX_SOCKS || st.socks[i].owner != b || matches!(st.socks[i].st, St::Free | St::FinWait) {
+    if i >= MAX_SOCKS || st.socks[i].owner != group || st.socks[i].parent.is_some() || matches!(st.socks[i].st, St::Free | St::FinWait) {
         return Some(-err::EBADF);
+    }
+    if m.word == net::OP_CLOSE {
+        st.close(i);
+        return Some(0);
     }
     if st.socks[i].pend.is_some() {
         return Some(-err::EBUSY);
     }
     let now = now_ms();
+    let udp = st.socks[i].is_udp();
     match m.word {
+        net::OP_BIND => {
+            if !matches!(st.socks[i].st, St::Fresh | St::Udp) || st.socks[i].rport != 0 {
+                return Some(-err::EINVAL);
+            }
+            let ip = (x as u32).to_be_bytes();
+            if ip != [0; 4] && !st.is_local(ip) {
+                return Some(-nerr::EADDRNOTAVAIL);
+            }
+            let port = y as u16;
+            if port != 0 {
+                let taken = st.socks.iter().enumerate().any(|(k, s)| k != i && s.st != St::Free && s.is_udp() == udp && s.lport == port);
+                if taken {
+                    return Some(-nerr::EADDRINUSE);
+                }
+                st.socks[i].lport = port;
+            }
+            Some(0)
+        }
+        net::OP_LISTEN => {
+            if udp {
+                return Some(-nerr::EOPNOTSUPP);
+            }
+            if !matches!(st.socks[i].st, St::Fresh | St::Listen) {
+                return Some(-err::EINVAL);
+            }
+            st.socks[i].st = St::Listen;
+            st.socks[i].backlog = (x as usize).clamp(1, MAX_BACKLOG);
+            Some(0)
+        }
+        net::OP_ACCEPT => {
+            if st.socks[i].st != St::Listen {
+                return Some(-err::EINVAL);
+            }
+            let r = defer(st, i, Pend { op: net::OP_ACCEPT, sess: b, deadline: deadline(now, x), max: 0, len: 0 });
+            if r.is_some() {
+                return r;
+            }
+            st.try_accept(i);
+            settle(st, i, now);
+            None
+        }
         net::OP_CONNECT => {
+            let ip = (x as u32).to_be_bytes();
+            if udp {
+                // A default peer; nothing goes on the wire.
+                st.socks[i].rip = ip;
+                st.socks[i].rport = y as u16;
+                return Some(0);
+            }
             if st.socks[i].st != St::Fresh {
                 return Some(-nerr::EISCONN);
             }
-            let ip = (x as u32).to_be_bytes();
             st.socks[i].rip = ip;
             st.socks[i].rport = y as u16;
-            let r = defer(st, i, Pend { op: net::OP_CONNECT, deadline: u64::MAX, max: 0, len: 0 });
+            let r = defer(st, i, Pend { op: net::OP_CONNECT, sess: b, deadline: u64::MAX, max: 0, len: 0 });
             if r.is_some() {
                 return r;
             }
             let hop = st.next_hop(ip);
-            if st.mac_of(hop).is_some() {
+            if st.is_local(ip) || st.mac_of(hop).is_some() {
                 st.start_syn(i);
             } else {
                 st.socks[i].st = St::Arp;
@@ -946,7 +1402,28 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
             }
             None
         }
-        net::OP_SEND => {
+        net::OP_SEND | net::OP_SENDTO if udp => {
+            let (ip, port) = if m.word == net::OP_SENDTO {
+                let (ip, port) = net::split(y);
+                (ip.to_be_bytes(), port)
+            } else {
+                (st.socks[i].rip, st.socks[i].rport)
+            };
+            if port == 0 {
+                return Some(-nerr::EDESTADDRREQ);
+            }
+            let len = x as usize;
+            if len > net::UDP_MAX {
+                return Some(-nerr::EMSGSIZE);
+            }
+            let data = st.frame(b)[..len].to_vec();
+            if st.udp_send(i, ip, port, &data) {
+                Some(len as i64)
+            } else {
+                Some(-err::EAGAIN)
+            }
+        }
+        net::OP_SEND | net::OP_SENDTO => {
             let s = &st.socks[i];
             if s.st != St::Est || s.fin_out {
                 return Some(-if s.error != 0 { s.error } else { nerr::ENOTCONN });
@@ -955,51 +1432,93 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
             if len == 0 {
                 return Some(0);
             }
-            // SAFETY: the session frame is FRAME_BYTES long and mapped.
-            let data = unsafe { core::slice::from_raw_parts(st.frames[b] as *const u8, len) };
+            let data = st.frame(b)[..len].to_vec();
             let s = &mut st.socks[i];
             let idle = s.unacked.is_empty();
-            s.unacked.extend_from_slice(data);
+            s.unacked.extend_from_slice(&data);
             if idle {
                 s.tries = 0;
                 s.timer = now + RTO_MS;
             }
-            let r = defer(st, i, Pend { op: net::OP_SEND, deadline: u64::MAX, max: 0, len });
+            let r = defer(st, i, Pend { op: net::OP_SEND, sess: b, deadline: u64::MAX, max: 0, len });
             if r.is_some() {
                 return r;
             }
             st.push(i);
             None
         }
-        net::OP_RECV => {
+        net::OP_RECV | net::OP_RECVFROM => {
             let s = &st.socks[i];
-            if !matches!(s.st, St::Est | St::Closed) && s.rx.is_empty() {
+            if !udp && !matches!(s.st, St::Est | St::Closed) && s.rx.is_empty() {
                 return Some(-nerr::ENOTCONN);
             }
-            let deadline = if y == 0 { u64::MAX } else { now.saturating_add(y) };
-            let r = defer(st, i, Pend { op: net::OP_RECV, deadline, max: x as usize, len: 0 });
+            let r = defer(st, i, Pend { op: m.word, sess: b, deadline: deadline(now, y), max: x as usize, len: 0 });
             if r.is_some() {
                 return r;
             }
             st.try_recv(i);
-            if st.socks[i].pend.is_some() && st.socks[i].st == St::Closed {
+            if !udp && st.socks[i].pend.is_some() && st.socks[i].st == St::Closed {
                 let e = st.socks[i].error;
                 st.complete(i, if e != 0 { -e } else { 0 });
             }
+            settle(st, i, now);
             None
         }
-        net::OP_CLOSE => {
-            if st.socks[i].st == St::Est {
-                st.socks[i].fin_out = true;
-                st.socks[i].st = St::FinWait;
-                st.socks[i].timer = now + RTO_MS;
-                st.push(i);
+        net::OP_NAME => {
+            let s = &st.socks[i];
+            if x == 0 {
+                Some(net::addr(u32::from_be_bytes(st.local_ip(i)), s.lport) as i64)
+            } else if s.rport != 0 && matches!(s.st, St::Est | St::Udp | St::FinWait | St::Closed) {
+                Some(net::addr(u32::from_be_bytes(s.rip), s.rport) as i64)
             } else {
-                st.socks[i].st = St::Free;
+                Some(-nerr::ENOTCONN)
             }
-            Some(0)
         }
         _ => Some(-err::ENOSYS),
+    }
+}
+
+/// Open a session (and, from an unbadged cap, a new group): badge slot,
+/// fresh frame. Returns the session number.
+fn open_session(st: &mut Stack, group: Option<usize>) -> Result<usize, i64> {
+    let Some(b) = (net::FIRST_CLIENT_BADGE as usize..MAX_CLIENTS).find(|&b| !st.live[b]) else {
+        return Err(-err::EMFILE);
+    };
+    let badge = (((st.badges[b] >> 8) + 1) << 8) | b as u64;
+    if ipc::mint(SERVICE_EP, badge_slot(b), badge).is_err() {
+        return Err(-err::EIO);
+    }
+    if st.frames[b] == 0 {
+        match shm::alloc(net::FRAME_PAGES, frame_slot(b)) {
+            Ok(va) => st.frames[b] = va,
+            Err(_) => {
+                let _ = ipc::cap_delete(badge_slot(b));
+                return Err(-err::ENOMEM);
+            }
+        }
+    } else {
+        st.frame(b).fill(0);
+    }
+    st.live[b] = true;
+    st.badges[b] = badge;
+    st.groups[b] = group.unwrap_or(b);
+    Ok(b)
+}
+
+/// End group `g`: close its sockets, free its sessions.
+fn close_group(st: &mut Stack, g: usize) {
+    for i in 0..MAX_SOCKS {
+        if st.socks[i].st != St::Free && st.socks[i].owner == g && st.socks[i].parent.is_none() {
+            st.close(i);
+        }
+    }
+    for b in 0..MAX_CLIENTS {
+        if st.live[b] && st.groups[b] == g {
+            // The badge changes with the next session in this slot: a cap
+            // of this one is refused from now on.
+            st.live[b] = false;
+            let _ = ipc::cap_delete(badge_slot(b));
+        }
     }
 }
 
@@ -1039,11 +1558,17 @@ pub extern "C" fn _start() -> ! {
         ip: [0; 4],
         mask: [255, 255, 255, 0],
         gw: [0; 4],
+        dns: [0; 4],
         arp: Vec::new(),
+        arp_wait: Vec::new(),
+        loopback: VecDeque::new(),
         ip_id: 0,
         next_port: 49152,
         socks: (0..MAX_SOCKS).map(|_| Sock::new()).collect(),
         frames: [0; MAX_CLIENTS],
+        live: [false; MAX_CLIENTS],
+        groups: [0; MAX_CLIENTS],
+        badges: [0; MAX_CLIENTS],
         dhcp: None,
         drop_every: env::get(b"XERNEL_NET_DROP").and_then(parse).map_or(0, |n| n as u32),
         tx_data: 0,
@@ -1062,6 +1587,8 @@ pub extern "C" fn _start() -> ! {
     log_ip(st.ip);
     log(" per DHCP, Gateway ");
     log_ip(st.gw);
+    log(", DNS ");
+    log_ip(st.dns);
     log(", nur eigene Ports");
     if st.drop_every != 0 {
         log(", Fehlerinjektion: jedes ");
@@ -1076,47 +1603,48 @@ pub extern "C" fn _start() -> ! {
         st.timers();
         let _ = ipc::cap_delete(SCRATCH);
         let _ = ipc::cap_delete(REPLY);
-        match ipc::recv_timeout(SERVICE_EP, &mut m, SCRATCH, REPLY, Some(1_000_000)) {
+        // Loopback traffic waiting: look again at once.
+        let wait = if st.loopback.is_empty() { 1_000_000 } else { 0 };
+        match ipc::recv_timeout(SERVICE_EP, &mut m, SCRATCH, REPLY, Some(wait)) {
             Ok(true) => {}
             Ok(false) => continue,
             Err(_) => process::exit(1),
         }
-        let b = m.badge as usize;
-        if b == 0 {
+        if m.badge == 0 {
             if m.word != net::OP_SESSION {
                 answer(-err::EPERM, ipc::NO_CAP);
                 continue;
             }
-            let Some(b) = (net::FIRST_CLIENT_BADGE as usize..MAX_CLIENTS).find(|&b| st.frames[b] == 0) else {
-                answer(-err::EMFILE, ipc::NO_CAP);
-                continue;
-            };
-            if ipc::mint(SERVICE_EP, badge_slot(b), b as u64).is_err() {
-                answer(-err::EIO, ipc::NO_CAP);
-                continue;
-            }
-            match shm::alloc(net::FRAME_PAGES, frame_slot(b)) {
-                Ok(va) => {
-                    st.frames[b] = va;
-                    answer(b as i64, badge_slot(b));
-                }
-                Err(_) => {
-                    let _ = ipc::cap_delete(badge_slot(b));
-                    answer(-err::ENOMEM, ipc::NO_CAP);
-                }
+            match open_session(&mut st, None) {
+                Ok(b) => answer(b as i64, badge_slot(b)),
+                Err(e) => answer(e, ipc::NO_CAP),
             }
             continue;
         }
-        if b >= MAX_CLIENTS || st.frames[b] == 0 {
+        let b = (m.badge & 0xFF) as usize;
+        if b >= MAX_CLIENTS || !st.live[b] || st.badges[b] != m.badge {
             answer(-err::EPERM, ipc::NO_CAP);
             continue;
         }
-        if m.word == net::OP_ATTACH_FRAME {
-            answer(0, frame_slot(b));
-            continue;
-        }
-        if let Some(w) = request(&mut st, b, &m) {
-            answer(w, ipc::NO_CAP);
+        match m.word {
+            net::OP_ATTACH_FRAME => answer(0, frame_slot(b)),
+            net::OP_SESSION => {
+                let g = st.groups[b];
+                match open_session(&mut st, Some(g)) {
+                    Ok(b2) => answer(b2 as i64, badge_slot(b2)),
+                    Err(e) => answer(e, ipc::NO_CAP),
+                }
+            }
+            net::OP_GROUP_CLOSE => {
+                let g = st.groups[b];
+                answer(0, ipc::NO_CAP);
+                close_group(&mut st, g);
+            }
+            _ => {
+                if let Some(w) = request(&mut st, b, &m) {
+                    answer(w, ipc::NO_CAP);
+                }
+            }
         }
     }
 }

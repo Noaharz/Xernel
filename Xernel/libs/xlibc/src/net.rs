@@ -1,29 +1,44 @@
-//! Sockets: `sys/socket.h`, `netinet/in.h`, `arpa/inet.h` — a client of the
-//! network server speaking `xstd::net`.
+//! Sockets: `sys/socket.h`, `netinet/in.h`, `arpa/inet.h`, `netdb.h` — a
+//! client of the network server speaking `xstd::net`.
 //!
 //! Like files, sockets are not a kernel concept: xlibc looks up `"net"` at the
 //! name service (via `XERNEL_NAMES`) on first use, opens a session and maps
 //! its shared frame. Socket descriptors share the descriptor table with files
 //! (`crate::fs`), so `read`/`write`/`close` work on them too.
 //!
-//! Today: IPv4 TCP clients (`socket`, `connect`, `send`, `recv`, `close`,
-//! `SO_RCVTIMEO`). No `bind`/`listen`/`accept`, no UDP sockets yet.
+//! IPv4: TCP clients and servers (`connect`, `bind`/`listen`/`accept`), UDP
+//! (`sendto`/`recvfrom`, connected UDP), `getsockname`/`getpeername`,
+//! `MSG_DONTWAIT`, `SO_RCVTIMEO`; names via `getaddrinfo`/`gethostbyname`
+//! (a DNS resolver over UDP, see [`resolve`]).
+//!
+//! **Sessions (since 0.49):** a call that waits (`accept`, `recv`) occupies
+//! its session — the frame is the session's. So the process keeps a small
+//! pool: a call takes a free session, or opens another one of the same group
+//! (the server lets every session of the group use every socket of it). A
+//! thread blocked in `accept` no longer stops the others.
 
 use crate::errno;
 use crate::types::{c_char, c_int, c_void, size_t, ssize_t};
 use crate::Global;
 use xstd::ipc::{self, Msg};
 use xstd::net::{self, FRAME_BYTES};
+use xstd::sync::RawMutex;
 
 pub const AF_INET: c_int = 2;
+pub const AF_UNSPEC: c_int = 0;
 pub const SOCK_STREAM: c_int = 1;
+pub const SOCK_DGRAM: c_int = 2;
 pub const IPPROTO_TCP: c_int = 6;
+pub const IPPROTO_UDP: c_int = 17;
 pub const SOL_SOCKET: c_int = 1;
+pub const SO_REUSEADDR: c_int = 2;
 pub const SO_RCVTIMEO: c_int = 20;
+pub const MSG_DONTWAIT: c_int = 0x40;
 
 pub type socklen_t = u32;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct sockaddr_in {
     pub sin_family: u16,
     pub sin_port: u16,
@@ -39,35 +54,35 @@ struct Session {
     frame: u64,
 }
 
-/// 0 = not tried, 1 = connected, 2 = no network service.
-static STATE: Global<(u8, Session)> = Global::new((0, Session { req: 0, frame: 0 }));
-/// One call at a time per process: the frame is the session's.
-static NET_LOCK: xstd::sync::RawMutex = xstd::sync::RawMutex::new();
+/// Sessions a process opens at most (each costs the server a slot).
+const POOL: usize = 4;
 
-struct Guard;
-
-impl Guard {
-    fn new() -> Self {
-        NET_LOCK.lock();
-        Self
-    }
+struct Pool {
+    /// 0 = not tried, 1 = connected, 2 = no network service.
+    state: u8,
+    open: usize,
+    sess: [Session; POOL],
 }
 
-impl Drop for Guard {
-    fn drop(&mut self) {
-        NET_LOCK.unlock();
-    }
+static STATE: Global<Pool> = Global::new(Pool { state: 0, open: 0, sess: [Session { req: 0, frame: 0 }; POOL] });
+/// Guards `STATE` (opening sessions), never held across a network call.
+static POOL_LOCK: RawMutex = RawMutex::new();
+/// One per session: held for the length of a call (the frame is the
+/// session's).
+static BUSY: [RawMutex; POOL] = [const { RawMutex::new() }; POOL];
+
+fn slot_free(s: u64) {
+    crate::xernel::xernel_slot_free(s);
 }
 
-fn open_session() -> Option<Session> {
-    let names = crate::fs::names_slot()?;
-    let tmp = crate::xernel::xernel_slot_alloc();
+/// `OP_SESSION` on `via` (the name-service cap: a new group; a session cap:
+/// one more session of its group), then map the session's frame.
+fn open_session(via: u64) -> Option<Session> {
     let req = crate::xernel::xernel_slot_alloc();
     let frame = crate::xernel::xernel_slot_alloc();
     let ok = (|| {
-        xstd::names::lookup(names, b"net", tmp).ok()?;
         let mut m = Msg::new(net::OP_SESSION);
-        ipc::call(tmp, &mut m, ipc::NO_CAP, req).ok()?;
+        ipc::call(via, &mut m, ipc::NO_CAP, req).ok()?;
         if (m.word as i64) < 0 {
             return None;
         }
@@ -75,45 +90,109 @@ fn open_session() -> Option<Session> {
         ipc::call(req, &mut m, ipc::NO_CAP, frame).ok()?;
         xstd::shm::map(frame).ok()
     })();
-    crate::xernel::xernel_slot_free(tmp);
     match ok {
         Some(va) => Some(Session { req, frame: va }),
         None => {
-            crate::xernel::xernel_slot_free(req);
-            crate::xernel::xernel_slot_free(frame);
+            slot_free(req);
+            slot_free(frame);
             None
         }
     }
 }
 
-/// Callers hold the [`Guard`].
-fn session() -> Result<Session, c_int> {
-    // SAFETY: under NET_LOCK.
-    let st = unsafe { &mut *STATE.get() };
-    if st.0 == 0 {
-        st.0 = 2;
-        if let Some(s) = open_session() {
-            st.1 = s;
-            st.0 = 1;
-        }
-    }
-    if st.0 == 1 {
-        Ok(st.1)
-    } else {
-        Err(errno::ENOSYS)
+fn open_first() -> Option<Session> {
+    let names = crate::fs::names_slot()?;
+    let tmp = crate::xernel::xernel_slot_alloc();
+    let s = xstd::names::lookup(names, b"net", tmp).ok().and_then(|()| open_session(tmp));
+    slot_free(tmp);
+    s
+}
+
+/// A session held for one call; released on drop.
+struct Lease {
+    k: usize,
+    s: Session,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        BUSY[self.k].unlock();
     }
 }
 
-fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u64, c_int> {
-    let s = session()?;
-    let mut m = Msg::with_data(op, &net::args(a, b, c));
-    ipc::call(s.req, &mut m, ipc::NO_CAP, ipc::NO_CAP).map_err(|_| errno::EIO)?;
-    let w = m.word as i64;
-    if w < 0 {
-        Err(w.unsigned_abs() as c_int)
-    } else {
-        Ok(w as u64)
+impl Lease {
+    fn call(&self, op: u64, a: u64, b: u64, c: u64) -> Result<u64, c_int> {
+        let mut m = Msg::with_data(op, &net::args(a, b, c));
+        ipc::call(self.s.req, &mut m, ipc::NO_CAP, ipc::NO_CAP).map_err(|_| errno::EIO)?;
+        let w = m.word as i64;
+        if w < 0 {
+            Err(w.unsigned_abs() as c_int)
+        } else {
+            Ok(w as u64)
+        }
     }
+
+    fn frame(&self) -> *mut u8 {
+        self.s.frame as *mut u8
+    }
+}
+
+/// Take a session for one call: a free one, else a new one of our group,
+/// else wait for the first.
+fn lease() -> Result<Lease, c_int> {
+    POOL_LOCK.lock();
+    // SAFETY: under POOL_LOCK.
+    let p = unsafe { &mut *STATE.get() };
+    if p.state == 0 {
+        p.state = 2;
+        if let Some(s) = open_first() {
+            p.sess[0] = s;
+            p.open = 1;
+            p.state = 1;
+        }
+    }
+    if p.state != 1 {
+        POOL_LOCK.unlock();
+        return Err(errno::ENOSYS);
+    }
+    for k in 0..p.open {
+        if BUSY[k].try_lock() {
+            let s = p.sess[k];
+            POOL_LOCK.unlock();
+            return Ok(Lease { k, s });
+        }
+    }
+    if p.open < POOL {
+        if let Some(s) = open_session(p.sess[0].req) {
+            let k = p.open;
+            p.sess[k] = s;
+            p.open += 1;
+            BUSY[k].lock();
+            POOL_LOCK.unlock();
+            return Ok(Lease { k, s });
+        }
+    }
+    let s = p.sess[0];
+    POOL_LOCK.unlock();
+    BUSY[0].lock();
+    Ok(Lease { k: 0, s })
+}
+
+/// At exit (`_Exit`): close every socket of this process at the server and
+/// free its sessions there.
+pub(crate) fn shutdown() {
+    // SAFETY: the process is ending; nobody else opens sessions now.
+    let p = unsafe { &mut *STATE.get() };
+    if p.state == 1 {
+        let mut m = Msg::new(net::OP_GROUP_CLOSE);
+        let _ = ipc::call(p.sess[0].req, &mut m, ipc::NO_CAP, ipc::NO_CAP);
+        p.state = 2;
+    }
+}
+
+/// One call on a leased session.
+fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u64, c_int> {
+    lease()?.call(op, a, b, c)
 }
 
 fn fail<T>(e: c_int, v: T) -> T {
@@ -121,119 +200,282 @@ fn fail<T>(e: c_int, v: T) -> T {
     v
 }
 
+/// Read a `sockaddr_in` from C.
+unsafe fn read_addr(addr: *const c_void, len: socklen_t) -> Result<(u32, u16), c_int> {
+    if addr.is_null() || (len as usize) < core::mem::size_of::<sockaddr_in>() {
+        return Err(errno::EINVAL);
+    }
+    // SAFETY: C contract — `addr` points at `len` readable bytes.
+    let sa = unsafe { core::ptr::read_unaligned(addr.cast::<sockaddr_in>()) };
+    if c_int::from(sa.sin_family) != AF_INET {
+        return Err(errno::EAFNOSUPPORT);
+    }
+    Ok((u32::from_be(sa.sin_addr), u16::from_be(sa.sin_port)))
+}
+
+/// Write a `sockaddr_in` to C (`addr`/`len` may be null: nothing written).
+unsafe fn write_addr(addr: *mut c_void, len: *mut socklen_t, ip: u32, port: u16) {
+    if addr.is_null() || len.is_null() {
+        return;
+    }
+    let sa = sockaddr_in { sin_family: AF_INET as u16, sin_port: port.to_be(), sin_addr: ip.to_be(), sin_zero: [0; 8] };
+    // SAFETY: C contract — `*len` bytes at `addr` are writable.
+    unsafe {
+        let n = (*len as usize).min(core::mem::size_of::<sockaddr_in>());
+        core::ptr::copy_nonoverlapping((&raw const sa).cast::<u8>(), addr.cast::<u8>(), n);
+        *len = core::mem::size_of::<sockaddr_in>() as socklen_t;
+    }
+}
+
+/// The peer address the server put at the start of the frame.
+fn frame_peer(f: *const u8) -> (u32, u16) {
+    // SAFETY: the frame is FRAME_BYTES long.
+    let b = unsafe { core::slice::from_raw_parts(f, 8) };
+    (u32::from_be_bytes([b[0], b[1], b[2], b[3]]), u16::from_be_bytes([b[4], b[5]]))
+}
+
+/// Receive timeout for one call: `MSG_DONTWAIT` = only try.
+fn timeout(sock_timeout: u64, flags: c_int) -> u64 {
+    if flags & MSG_DONTWAIT != 0 {
+        net::NO_WAIT
+    } else {
+        sock_timeout
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn socket(domain: c_int, ty: c_int, proto: c_int) -> c_int {
     if domain != AF_INET {
         return fail(errno::EAFNOSUPPORT, -1);
     }
-    if ty != SOCK_STREAM || (proto != 0 && proto != IPPROTO_TCP) {
-        return fail(errno::EPROTONOSUPPORT, -1);
-    }
-    let h = {
-        let _g = Guard::new();
-        match call(net::OP_SOCKET, 0, 0, 0) {
-            Ok(h) => h,
-            Err(e) => return fail(e, -1),
-        }
+    let kind = match (ty, proto) {
+        (SOCK_STREAM, 0 | IPPROTO_TCP) => net::KIND_TCP,
+        (SOCK_DGRAM, 0 | IPPROTO_UDP) => net::KIND_UDP,
+        _ => return fail(errno::EPROTONOSUPPORT, -1),
     };
+    let h = match call(net::OP_SOCKET, kind, 0, 0) {
+        Ok(h) => h,
+        Err(e) => return fail(e, -1),
+    };
+    adopt(h)
+}
+
+/// A new server socket handle becomes a descriptor.
+fn adopt(h: u64) -> c_int {
     match crate::fs::socket_fd(h) {
         Ok(fd) => fd,
         Err(e) => {
-            let _g = Guard::new();
             let _ = call(net::OP_CLOSE, h, 0, 0);
             fail(e, -1)
         }
     }
 }
 
+fn handle(fd: c_int) -> Result<(u64, u64), c_int> {
+    crate::fs::socket_of(fd)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: socklen_t) -> c_int {
-    let (h, _) = match crate::fs::socket_of(fd) {
-        Ok(s) => s,
-        Err(e) => return fail(e, -1),
-    };
-    if addr.is_null() || (len as usize) < core::mem::size_of::<sockaddr_in>() {
-        return fail(errno::EINVAL, -1);
-    }
-    // SAFETY: C contract — `addr` points at `len` readable bytes.
-    let sa = unsafe { core::ptr::read_unaligned(addr.cast::<sockaddr_in>()) };
-    if c_int::from(sa.sin_family) != AF_INET {
-        return fail(errno::EAFNOSUPPORT, -1);
-    }
-    let ip = u32::from_be(sa.sin_addr);
-    let port = u16::from_be(sa.sin_port);
-    let _g = Guard::new();
-    match call(net::OP_CONNECT, h, u64::from(ip), u64::from(port)) {
+    let r = (|| {
+        let (h, _) = handle(fd)?;
+        // SAFETY: forwarded C contract.
+        let (ip, port) = unsafe { read_addr(addr, len) }?;
+        call(net::OP_CONNECT, h, u64::from(ip), u64::from(port))
+    })();
+    match r {
         Ok(_) => 0,
         Err(e) => fail(e, -1),
     }
 }
 
-/// Send all `n` bytes; returns when the peer has acknowledged them.
+/// Give the socket a local address (`INADDR_ANY` or one of ours; port 0 =
+/// any free one).
 #[no_mangle]
-pub unsafe extern "C" fn send(fd: c_int, buf: *const c_void, n: size_t, _flags: c_int) -> ssize_t {
-    let (h, _) = match crate::fs::socket_of(fd) {
+pub unsafe extern "C" fn bind(fd: c_int, addr: *const c_void, len: socklen_t) -> c_int {
+    let r = (|| {
+        let (h, _) = handle(fd)?;
+        // SAFETY: forwarded C contract.
+        let (ip, port) = unsafe { read_addr(addr, len) }?;
+        call(net::OP_BIND, h, u64::from(ip), u64::from(port))
+    })();
+    match r {
+        Ok(_) => 0,
+        Err(e) => fail(e, -1),
+    }
+}
+
+/// Accept connections (at most `backlog`, 1..=16, waiting to be accepted).
+#[no_mangle]
+pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
+    let r = handle(fd).and_then(|(h, _)| call(net::OP_LISTEN, h, backlog.max(0) as u64, 0));
+    match r {
+        Ok(_) => 0,
+        Err(e) => fail(e, -1),
+    }
+}
+
+/// The next established connection (waits; `SO_RCVTIMEO` limits it:
+/// `EAGAIN`). The peer's address goes to `addr`.
+#[no_mangle]
+pub unsafe extern "C" fn accept(fd: c_int, addr: *mut c_void, len: *mut socklen_t) -> c_int {
+    let (h, t) = match handle(fd) {
         Ok(s) => s,
         Err(e) => return fail(e, -1),
     };
-    let _g = Guard::new();
-    let s = match session() {
+    let r = (|| {
+        let l = lease()?;
+        let c = l.call(net::OP_ACCEPT, h, t, 0)?;
+        Ok::<_, c_int>((c, frame_peer(l.frame())))
+    })();
+    match r {
+        Ok((c, (ip, port))) => {
+            // SAFETY: forwarded C contract.
+            unsafe { write_addr(addr, len, ip, port) };
+            adopt(c)
+        }
+        Err(e) => fail(e, -1),
+    }
+}
+
+/// Copy `buf` through the frame in pieces and send each with `op`.
+unsafe fn send_with(fd: c_int, buf: *const c_void, n: size_t, op: u64, to: u64) -> ssize_t {
+    let (h, _) = match handle(fd) {
         Ok(s) => s,
+        Err(e) => return fail(e, -1),
+    };
+    let l = match lease() {
+        Ok(l) => l,
         Err(e) => return fail(e, -1),
     };
     let mut done = 0usize;
-    while done < n {
+    loop {
         let k = (n - done).min(FRAME_BYTES);
         // SAFETY: C contract — `buf` holds `n` bytes; the frame FRAME_BYTES.
-        unsafe { core::ptr::copy_nonoverlapping(buf.cast::<u8>().add(done), s.frame as *mut u8, k) };
-        match call(net::OP_SEND, h, k as u64, 0) {
+        unsafe { core::ptr::copy_nonoverlapping(buf.cast::<u8>().add(done), l.frame(), k) };
+        match l.call(op, h, k as u64, to) {
             Ok(w) => done += w as usize,
             Err(e) if done == 0 => return fail(e, -1),
             Err(_) => break,
+        }
+        if done >= n {
+            break;
         }
     }
     done as ssize_t
 }
 
-/// Up to `n` bytes; blocks until some arrive (or `SO_RCVTIMEO` passes:
-/// `EAGAIN`). 0 = the peer closed.
+/// TCP: send all `n` bytes; returns when the peer has acknowledged them.
+/// UDP (connected): one datagram.
 #[no_mangle]
-pub unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, n: size_t, _flags: c_int) -> ssize_t {
-    let (h, timeout) = match crate::fs::socket_of(fd) {
+pub unsafe extern "C" fn send(fd: c_int, buf: *const c_void, n: size_t, _flags: c_int) -> ssize_t {
+    // SAFETY: forwarded C contract.
+    unsafe { send_with(fd, buf, n, net::OP_SEND, 0) }
+}
+
+/// UDP: one datagram to `addr` (at most 1472 bytes: `EMSGSIZE`). On a TCP
+/// socket the address is ignored (POSIX).
+#[no_mangle]
+pub unsafe extern "C" fn sendto(fd: c_int, buf: *const c_void, n: size_t, flags: c_int, addr: *const c_void, len: socklen_t) -> ssize_t {
+    if addr.is_null() {
+        // SAFETY: forwarded C contract.
+        return unsafe { send(fd, buf, n, flags) };
+    }
+    // SAFETY: forwarded C contract.
+    let (ip, port) = match unsafe { read_addr(addr, len) } {
+        Ok(a) => a,
+        Err(e) => return fail(e, -1),
+    };
+    // SAFETY: forwarded C contract.
+    unsafe { send_with(fd, buf, n, net::OP_SENDTO, net::addr(ip, port)) }
+}
+
+/// Up to `n` bytes; blocks until some arrive (or `SO_RCVTIMEO` passes /
+/// `MSG_DONTWAIT`: `EAGAIN`). TCP: 0 = the peer closed. UDP: one datagram,
+/// cut to `n`.
+#[no_mangle]
+pub unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, n: size_t, flags: c_int) -> ssize_t {
+    // SAFETY: forwarded C contract.
+    unsafe { recvfrom(fd, buf, n, flags, core::ptr::null_mut(), core::ptr::null_mut()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, n: size_t, flags: c_int, addr: *mut c_void, len: *mut socklen_t) -> ssize_t {
+    let (h, t) = match handle(fd) {
         Ok(s) => s,
         Err(e) => return fail(e, -1),
     };
     if n == 0 {
         return 0;
     }
-    let _g = Guard::new();
-    let s = match session() {
-        Ok(s) => s,
+    let l = match lease() {
+        Ok(l) => l,
         Err(e) => return fail(e, -1),
     };
-    match call(net::OP_RECV, h, n.min(FRAME_BYTES) as u64, timeout) {
+    let max = n.min(FRAME_BYTES - net::FROM_HDR) as u64;
+    match l.call(net::OP_RECVFROM, h, max, timeout(t, flags)) {
         Ok(got) => {
             let got = (got as usize).min(n);
-            // SAFETY: the server wrote `got` bytes at the frame start; C
-            // contract — `buf` holds `n` bytes.
-            unsafe { core::ptr::copy_nonoverlapping(s.frame as *const u8, buf.cast::<u8>(), got) };
+            let (ip, port) = frame_peer(l.frame());
+            // SAFETY: the server wrote `got` bytes after the header; C
+            // contract — `buf` holds `n` bytes, `addr`/`len` as given.
+            unsafe {
+                core::ptr::copy_nonoverlapping(l.frame().add(net::FROM_HDR), buf.cast::<u8>(), got);
+                write_addr(addr, len, ip, port);
+            }
             got as ssize_t
         }
         Err(e) => fail(e, -1),
     }
 }
 
+unsafe fn name_of(fd: c_int, which: u64, addr: *mut c_void, len: *mut socklen_t) -> c_int {
+    if addr.is_null() || len.is_null() {
+        return fail(errno::EINVAL, -1);
+    }
+    match handle(fd).and_then(|(h, _)| call(net::OP_NAME, h, which, 0)) {
+        Ok(w) => {
+            let (ip, port) = net::split(w);
+            // SAFETY: forwarded C contract.
+            unsafe { write_addr(addr, len, ip, port) };
+            0
+        }
+        Err(e) => fail(e, -1),
+    }
+}
+
+/// Our own address and port of the socket.
+#[no_mangle]
+pub unsafe extern "C" fn getsockname(fd: c_int, addr: *mut c_void, len: *mut socklen_t) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { name_of(fd, 0, addr, len) }
+}
+
+/// The peer's address (`ENOTCONN` if there is none).
+#[no_mangle]
+pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut c_void, len: *mut socklen_t) -> c_int {
+    // SAFETY: forwarded C contract.
+    unsafe { name_of(fd, 1, addr, len) }
+}
+
 /// Called by `close()` for a socket descriptor.
 pub(crate) fn close_handle(h: u64) -> c_int {
-    let _g = Guard::new();
     match call(net::OP_CLOSE, h, 0, 0) {
         Ok(_) => 0,
         Err(e) => fail(e, -1),
     }
 }
 
+/// `SO_RCVTIMEO` (receive and accept timeout); `SO_REUSEADDR` is accepted
+/// and has no effect — there is no TIME_WAIT that would hold a port.
 #[no_mangle]
 pub unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, opt: c_int, val: *const c_void, len: socklen_t) -> c_int {
+    if level == SOL_SOCKET && opt == SO_REUSEADDR {
+        return match handle(fd) {
+            Ok(_) => 0,
+            Err(e) => fail(e, -1),
+        };
+    }
     if level != SOL_SOCKET || opt != SO_RCVTIMEO || val.is_null() || (len as usize) < core::mem::size_of::<timeval>() {
         return fail(errno::EINVAL, -1);
     }
@@ -269,13 +511,8 @@ pub extern "C" fn ntohl(v: u32) -> u32 {
     u32::from_be(v)
 }
 
-/// Dotted quad -> address in network byte order; `None` if malformed.
-unsafe fn parse_ipv4(s: *const c_char) -> Option<u32> {
-    if s.is_null() {
-        return None;
-    }
-    // SAFETY: C contract — NUL-terminated.
-    let b = unsafe { core::slice::from_raw_parts(s.cast::<u8>(), crate::types::cstr_len(s)) };
+/// Dotted quad -> address (host order); `None` if malformed.
+fn parse_ipv4_bytes(b: &[u8]) -> Option<u32> {
     let mut out = [0u8; 4];
     let mut parts = b.split(|&c| c == b'.');
     for o in &mut out {
@@ -285,7 +522,21 @@ unsafe fn parse_ipv4(s: *const c_char) -> Option<u32> {
         }
         *o = p.iter().try_fold(0u16, |a, &d| Some(a * 10 + u16::from(d - b'0'))).filter(|&v| v <= 255)? as u8;
     }
-    parts.next().is_none().then(|| u32::from_ne_bytes(out))
+    parts.next().is_none().then(|| u32::from_be_bytes(out))
+}
+
+unsafe fn cbytes<'a>(s: *const c_char) -> &'a [u8] {
+    // SAFETY: C contract — NUL-terminated.
+    unsafe { core::slice::from_raw_parts(s.cast::<u8>(), crate::types::cstr_len(s)) }
+}
+
+/// Dotted quad -> address in network byte order; `None` if malformed.
+unsafe fn parse_ipv4(s: *const c_char) -> Option<u32> {
+    if s.is_null() {
+        return None;
+    }
+    // SAFETY: forwarded C contract.
+    parse_ipv4_bytes(unsafe { cbytes(s) }).map(u32::to_be)
 }
 
 /// `inet_pton(AF_INET, src, dst)`: 1 = ok, 0 = not an address.
@@ -311,4 +562,433 @@ pub unsafe extern "C" fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_vo
 pub unsafe extern "C" fn inet_addr(src: *const c_char) -> u32 {
     // SAFETY: forwarded C contract.
     unsafe { parse_ipv4(src) }.unwrap_or(u32::MAX)
+}
+
+/// Write `ip` (host order) as a dotted quad plus NUL; the length without it.
+fn format_ipv4(ip: u32, out: &mut [u8; 16]) -> usize {
+    let mut n = 0;
+    for (k, b) in ip.to_be_bytes().iter().enumerate() {
+        if k > 0 {
+            out[n] = b'.';
+            n += 1;
+        }
+        let mut digits = [0u8; 3];
+        let mut d = 0;
+        let mut v = *b;
+        loop {
+            digits[d] = b'0' + v % 10;
+            d += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            out[n] = digits[d];
+            n += 1;
+        }
+    }
+    out[n] = 0;
+    n
+}
+
+/// `inet_ntop(AF_INET, src, dst, size)`: dotted quad, or null (`ENOSPC`).
+#[no_mangle]
+pub unsafe extern "C" fn inet_ntop(af: c_int, src: *const c_void, dst: *mut c_char, size: socklen_t) -> *const c_char {
+    if af != AF_INET {
+        return fail(errno::EAFNOSUPPORT, core::ptr::null());
+    }
+    // SAFETY: C contract — `src` is an in_addr.
+    let ip = u32::from_be(unsafe { core::ptr::read_unaligned(src.cast::<u32>()) });
+    let mut buf = [0u8; 16];
+    let n = format_ipv4(ip, &mut buf);
+    if (size as usize) < n + 1 {
+        return fail(errno::ENOSPC, core::ptr::null());
+    }
+    // SAFETY: C contract — `dst` holds `size` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.cast::<u8>(), n + 1) };
+    dst
+}
+
+static NTOA: Global<[u8; 16]> = Global::new([0; 16]);
+
+/// `inet_ntoa`: dotted quad in a static buffer (not thread-safe, as in C).
+#[no_mangle]
+pub extern "C" fn inet_ntoa(a: u32) -> *const c_char {
+    // SAFETY: the static buffer; C makes no promise across calls.
+    let buf = unsafe { &mut *NTOA.get() };
+    format_ipv4(u32::from_be(a), buf);
+    buf.as_ptr().cast()
+}
+
+// ------------------------------------------------------------- DNS resolver
+
+/// `getaddrinfo` error codes (`netdb.h`).
+pub const EAI_AGAIN: c_int = -3;
+pub const EAI_FAIL: c_int = -4;
+pub const EAI_FAMILY: c_int = -6;
+pub const EAI_MEMORY: c_int = -10;
+pub const EAI_NONAME: c_int = -2;
+pub const EAI_SERVICE: c_int = -8;
+pub const EAI_SOCKTYPE: c_int = -7;
+pub const EAI_SYSTEM: c_int = -11;
+pub const AI_PASSIVE: c_int = 1;
+pub const AI_NUMERICHOST: c_int = 4;
+
+/// At most this many addresses per name.
+const MAX_ADDRS: usize = 8;
+
+/// The DNS server: `XERNEL_DNS=a.b.c.d[:port]` in the environment, else the
+/// one DHCP named. Host order.
+fn dns_server() -> Option<(u32, u16)> {
+    if let Some(v) = xstd::env::get(b"XERNEL_DNS") {
+        let (host, port) = match v.iter().position(|&c| c == b':') {
+            Some(k) => (&v[..k], core::str::from_utf8(&v[k + 1..]).ok()?.parse::<u16>().ok()?),
+            None => (v, 53),
+        };
+        return Some((parse_ipv4_bytes(host)?, port));
+    }
+    match call(net::OP_INFO, net::INFO_DNS, 0, 0) {
+        Ok(ip) if ip != 0 => Some((ip as u32, 53)),
+        _ => None,
+    }
+}
+
+/// Encode `name` as DNS labels into `q`; the new length.
+fn put_name(q: &mut [u8], mut n: usize, name: &[u8]) -> Option<usize> {
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    for label in name.split(|&c| c == b'.') {
+        if label.is_empty() || label.len() > 63 || n + 1 + label.len() >= q.len() {
+            return None;
+        }
+        q[n] = label.len() as u8;
+        q[n + 1..n + 1 + label.len()].copy_from_slice(label);
+        n += 1 + label.len();
+    }
+    q[n] = 0;
+    Some(n + 1)
+}
+
+/// Skip a (possibly compressed) name at `i`; the offset after it.
+fn skip_name(m: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let l = *m.get(i)?;
+        if l & 0xC0 == 0xC0 {
+            return Some(i + 2);
+        }
+        if l == 0 {
+            return Some(i + 1);
+        }
+        i += 1 + usize::from(l);
+    }
+}
+
+/// The A records of a DNS answer to query `id`.
+fn parse_answer(m: &[u8], id: u16, out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
+    if m.len() < 12 || u16::from_be_bytes([m[0], m[1]]) != id || m[2] & 0x80 == 0 {
+        return Err(EAI_AGAIN); // not ours: keep waiting
+    }
+    match m[3] & 0x0F {
+        0 => {}
+        3 => return Err(EAI_NONAME),
+        _ => return Err(EAI_FAIL),
+    }
+    let qd = u16::from_be_bytes([m[4], m[5]]);
+    let an = u16::from_be_bytes([m[6], m[7]]);
+    let mut i = 12;
+    for _ in 0..qd {
+        i = skip_name(m, i).ok_or(EAI_FAIL)? + 4;
+    }
+    let mut n = 0;
+    for _ in 0..an {
+        i = skip_name(m, i).ok_or(EAI_FAIL)?;
+        let rr = m.get(i..i + 10).ok_or(EAI_FAIL)?;
+        let (ty, class) = (u16::from_be_bytes([rr[0], rr[1]]), u16::from_be_bytes([rr[2], rr[3]]));
+        let len = usize::from(u16::from_be_bytes([rr[8], rr[9]]));
+        let data = m.get(i + 10..i + 10 + len).ok_or(EAI_FAIL)?;
+        if ty == 1 && class == 1 && len == 4 && n < MAX_ADDRS {
+            out[n] = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            n += 1;
+        }
+        i += 10 + len;
+    }
+    if n == 0 {
+        Err(EAI_NONAME) // the name exists, but has no IPv4 address
+    } else {
+        Ok(n)
+    }
+}
+
+/// Ask the DNS server for the A records of `name` over UDP: up to three
+/// tries, one second each. Host order.
+fn dns_query(name: &[u8], out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
+    let (server, port) = dns_server().ok_or(EAI_FAIL)?;
+    let id = (xstd::time::monotonic_ns().unwrap_or(0) as u16) ^ 0x5845;
+    let mut q = [0u8; 300];
+    q[0..2].copy_from_slice(&id.to_be_bytes());
+    q[2] = 0x01; // recursion desired
+    q[5] = 1; // one question
+    let n = put_name(&mut q, 12, name).ok_or(EAI_NONAME)?;
+    q[n..n + 4].copy_from_slice(&[0, 1, 0, 1]); // type A, class IN
+    let qlen = n + 4;
+    let h = call(net::OP_SOCKET, net::KIND_UDP, 0, 0).map_err(|_| EAI_SYSTEM)?;
+    let r = (|| {
+        let l = lease().map_err(|_| EAI_SYSTEM)?;
+        for _ in 0..3 {
+            // SAFETY: the frame holds FRAME_BYTES; the query is shorter.
+            unsafe { core::ptr::copy_nonoverlapping(q.as_ptr(), l.frame(), qlen) };
+            l.call(net::OP_SENDTO, h, qlen as u64, net::addr(server, port)).map_err(|_| EAI_SYSTEM)?;
+            let end = xstd::time::monotonic_ns().unwrap_or(0) + 1_000_000_000;
+            loop {
+                let left = end.saturating_sub(xstd::time::monotonic_ns().unwrap_or(0)) / 1_000_000;
+                if left == 0 {
+                    break;
+                }
+                let Ok(got) = l.call(net::OP_RECVFROM, h, 512, left) else {
+                    break; // timed out: ask again
+                };
+                let (from, from_port) = frame_peer(l.frame());
+                if from != server || from_port != port {
+                    continue;
+                }
+                // SAFETY: the server wrote `got` bytes after the header.
+                let m = unsafe { core::slice::from_raw_parts(l.frame().add(net::FROM_HDR), got as usize) };
+                match parse_answer(m, id, out) {
+                    Err(EAI_AGAIN) => continue,
+                    r => return r,
+                }
+            }
+        }
+        Err(EAI_AGAIN)
+    })();
+    let _ = call(net::OP_CLOSE, h, 0, 0);
+    r
+}
+
+/// Addresses of `name` (host order): a dotted quad as is, `localhost`
+/// without asking anyone, everything else via DNS.
+fn resolve(name: &[u8], numeric_only: bool, out: &mut [u32; MAX_ADDRS]) -> Result<usize, c_int> {
+    if let Some(ip) = parse_ipv4_bytes(name) {
+        out[0] = ip;
+        return Ok(1);
+    }
+    if numeric_only {
+        return Err(EAI_NONAME);
+    }
+    if name.eq_ignore_ascii_case(b"localhost") || name.eq_ignore_ascii_case(b"localhost.") {
+        out[0] = 0x7F00_0001;
+        return Ok(1);
+    }
+    dns_query(name, out)
+}
+
+#[repr(C)]
+pub struct addrinfo {
+    pub ai_flags: c_int,
+    pub ai_family: c_int,
+    pub ai_socktype: c_int,
+    pub ai_protocol: c_int,
+    pub ai_addrlen: socklen_t,
+    pub ai_addr: *mut sockaddr_in,
+    pub ai_canonname: *mut c_char,
+    pub ai_next: *mut addrinfo,
+}
+
+/// One allocation per entry: the `addrinfo` followed by its `sockaddr_in`.
+#[repr(C)]
+struct AiBlock {
+    ai: addrinfo,
+    sa: sockaddr_in,
+}
+
+/// `getaddrinfo(node, service, hints, res)`: IPv4 only. `service` must be
+/// numeric. One entry per address and (without a socket type in `hints`)
+/// per type, stream first.
+#[no_mangle]
+pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const addrinfo, res: *mut *mut addrinfo) -> c_int {
+    if res.is_null() || (node.is_null() && service.is_null()) {
+        return EAI_NONAME;
+    }
+    // SAFETY: C contract — `hints` is null or an addrinfo.
+    let (flags, family, socktype, protocol) = match unsafe { hints.as_ref() } {
+        Some(h) => (h.ai_flags, h.ai_family, h.ai_socktype, h.ai_protocol),
+        None => (0, AF_UNSPEC, 0, 0),
+    };
+    if family != AF_UNSPEC && family != AF_INET {
+        return EAI_FAMILY;
+    }
+    let types: &[(c_int, c_int)] = match socktype {
+        0 => &[(SOCK_STREAM, IPPROTO_TCP), (SOCK_DGRAM, IPPROTO_UDP)],
+        SOCK_STREAM => &[(SOCK_STREAM, IPPROTO_TCP)],
+        SOCK_DGRAM => &[(SOCK_DGRAM, IPPROTO_UDP)],
+        _ => return EAI_SOCKTYPE,
+    };
+    let port = if service.is_null() {
+        0
+    } else {
+        // SAFETY: C contract — NUL-terminated.
+        match core::str::from_utf8(unsafe { cbytes(service) }).ok().and_then(|s| s.parse::<u16>().ok()) {
+            Some(p) => p,
+            None => return EAI_SERVICE,
+        }
+    };
+    let mut addrs = [0u32; MAX_ADDRS];
+    let n = if node.is_null() {
+        addrs[0] = if flags & AI_PASSIVE != 0 { 0 } else { 0x7F00_0001 };
+        1
+    } else {
+        // SAFETY: C contract — NUL-terminated.
+        match resolve(unsafe { cbytes(node) }, flags & AI_NUMERICHOST != 0, &mut addrs) {
+            Ok(n) => n,
+            Err(e) => return e,
+        }
+    };
+    let mut head: *mut addrinfo = core::ptr::null_mut();
+    let mut tail: *mut *mut addrinfo = &mut head;
+    for &ip in &addrs[..n] {
+        for &(ty, proto) in types {
+            let b = crate::malloc::calloc(1, core::mem::size_of::<AiBlock>()).cast::<AiBlock>();
+            if b.is_null() {
+                // SAFETY: the list built so far.
+                unsafe { freeaddrinfo(head) };
+                return EAI_MEMORY;
+            }
+            // SAFETY: a fresh, zeroed, suitably aligned block.
+            unsafe {
+                (*b).sa = sockaddr_in { sin_family: AF_INET as u16, sin_port: port.to_be(), sin_addr: ip.to_be(), sin_zero: [0; 8] };
+                (*b).ai = addrinfo {
+                    ai_flags: flags,
+                    ai_family: AF_INET,
+                    ai_socktype: ty,
+                    ai_protocol: if protocol != 0 { protocol } else { proto },
+                    ai_addrlen: core::mem::size_of::<sockaddr_in>() as socklen_t,
+                    ai_addr: &raw mut (*b).sa,
+                    ai_canonname: core::ptr::null_mut(),
+                    ai_next: core::ptr::null_mut(),
+                };
+                *tail = &raw mut (*b).ai;
+                tail = &raw mut (*b).ai.ai_next;
+            }
+        }
+    }
+    // SAFETY: C contract — `res` is writable.
+    unsafe { *res = head };
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn freeaddrinfo(mut ai: *mut addrinfo) {
+    while !ai.is_null() {
+        // SAFETY: entries come from `getaddrinfo` (the addrinfo is the start
+        // of its block).
+        let next = unsafe { (*ai).ai_next };
+        // SAFETY: as above.
+        unsafe { crate::malloc::free(ai.cast()) };
+        ai = next;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn gai_strerror(e: c_int) -> *const c_char {
+    let s: &[u8] = match e {
+        0 => b"Success\0",
+        EAI_AGAIN => b"Temporary failure in name resolution\0",
+        EAI_FAIL => b"Non-recoverable failure in name resolution\0",
+        EAI_FAMILY => b"Address family not supported\0",
+        EAI_MEMORY => b"Out of memory\0",
+        EAI_NONAME => b"Name or service not known\0",
+        EAI_SERVICE => b"Service not supported\0",
+        EAI_SOCKTYPE => b"Socket type not supported\0",
+        EAI_SYSTEM => b"System error\0",
+        _ => b"Unknown error\0",
+    };
+    s.as_ptr().cast()
+}
+
+#[repr(C)]
+pub struct hostent {
+    pub h_name: *mut c_char,
+    pub h_aliases: *mut *mut c_char,
+    pub h_addrtype: c_int,
+    pub h_length: c_int,
+    pub h_addr_list: *mut *mut c_char,
+}
+
+struct HostBuf {
+    name: [u8; 256],
+    addrs: [u32; MAX_ADDRS],
+    list: [*mut c_char; MAX_ADDRS + 1],
+    aliases: [*mut c_char; 1],
+    h: hostent,
+}
+
+static HOST: Global<HostBuf> = Global::new(HostBuf {
+    name: [0; 256],
+    addrs: [0; MAX_ADDRS],
+    list: [core::ptr::null_mut(); MAX_ADDRS + 1],
+    aliases: [core::ptr::null_mut(); 1],
+    h: hostent {
+        h_name: core::ptr::null_mut(),
+        h_aliases: core::ptr::null_mut(),
+        h_addrtype: 0,
+        h_length: 0,
+        h_addr_list: core::ptr::null_mut(),
+    },
+});
+
+/// `h_errno` values.
+pub const HOST_NOT_FOUND: c_int = 1;
+pub const TRY_AGAIN: c_int = 2;
+pub const NO_RECOVERY: c_int = 3;
+
+static H_ERRNO: Global<c_int> = Global::new(0);
+
+#[no_mangle]
+pub extern "C" fn __h_errno_location() -> *mut c_int {
+    H_ERRNO.get()
+}
+
+/// The old interface: one static result (not thread-safe, as in C).
+#[no_mangle]
+pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut hostent {
+    if name.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: C contract — NUL-terminated.
+    let bytes = unsafe { cbytes(name) };
+    let mut addrs = [0u32; MAX_ADDRS];
+    let n = match resolve(bytes, false, &mut addrs) {
+        Ok(n) => n,
+        Err(e) => {
+            // SAFETY: the h_errno global.
+            unsafe {
+                *H_ERRNO.get() = match e {
+                    EAI_NONAME => HOST_NOT_FOUND,
+                    EAI_AGAIN => TRY_AGAIN,
+                    _ => NO_RECOVERY,
+                }
+            };
+            return core::ptr::null_mut();
+        }
+    };
+    // SAFETY: the static result buffer; C makes no promise across calls.
+    let hb = unsafe { &mut *HOST.get() };
+    let k = bytes.len().min(255);
+    hb.name[..k].copy_from_slice(&bytes[..k]);
+    hb.name[k] = 0;
+    for i in 0..n {
+        hb.addrs[i] = addrs[i].to_be();
+        hb.list[i] = (&raw mut hb.addrs[i]).cast();
+    }
+    hb.list[n] = core::ptr::null_mut();
+    hb.aliases[0] = core::ptr::null_mut();
+    hb.h = hostent {
+        h_name: hb.name.as_mut_ptr().cast(),
+        h_aliases: hb.aliases.as_mut_ptr(),
+        h_addrtype: AF_INET,
+        h_length: 4,
+        h_addr_list: hb.list.as_mut_ptr(),
+    };
+    &raw mut hb.h
 }

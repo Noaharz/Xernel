@@ -96,7 +96,8 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
                        bedient die Daten-Platte als "blk" (Protokoll in
                        libs/xstd/src/blk.rs); vfs legt /data darauf
   servers/netstack/    der Netz-Server (seit 0.42): virtio-net + ARP/IPv4/
-                       ICMP/DHCP/TCP, Sockets als "net" (Protokoll in
+                       ICMP/DHCP/TCP/UDP, Loopback, TCP-Server (seit 0.49),
+                       Sockets als "net" (Protokoll in
                        libs/xstd/src/net.rs, C-Seite libs/xlibc/src/net.rs)
   servers/  drivers/   sonst noch STUBS (rootserver, disp, pm)
                        — die geplante Mikrokernel-Zerlegung.
@@ -291,7 +292,7 @@ Die schweren *Konzepte* sind erledigt; das hier ist überwiegend Muster-Arbeit.
 | # | Ticket | Schwierigkeit | Dateien | Fertig, wenn … |
 |---|--------|---------------|---------|----------------|
 | ~~1~~ | ~~Netz-Service-Prozess~~ **ERLEDIGT (0.42.0)**: `servers/netstack` als eigenes Image | — | — | — |
-| ~~2~~ | ~~Socket-Protokoll~~ **ERLEDIGT (0.42.0)**: `xstd::net` + xlibc-Sockets. Offen: `listen/accept`, UDP-Sockets, `poll` auf Sockets, DNS | — | — | — |
+| ~~2~~ | ~~Socket-Protokoll~~ **ERLEDIGT (0.42.0, 0.49.0)**: `xstd::net` + xlibc-Sockets, seit 0.49 `listen/accept`, UDP, DNS (`getaddrinfo`). Offen: `poll` auf Sockets, IPv6 | — | — | — |
 | 3 | **Readiness-Set**: bei vielen Sockets eine Bitmaske im Notification-Wort ODER ein Shared-Memory-Ready-Ring; ein `WAIT` deckt N Sockets ab | hoch | syscall.rs, init/main.rs | `WAIT` liefert, welche von mehreren Verbindungen lesbar sind |
 | ~~4~~ | ~~Echte Wait-Queues statt busy-yield~~ **ERLEDIGT (0.23.0)**: `Blocked`-State + `block_on`/`wake`, `RECV`/`WAIT` schlafen wirklich | — | — | — |
 | 5 | **Server-Crates füllen**: Datei-Service nach `servers/vfs`, Netz nach `servers/netstack` ziehen. Mehrere Images gehen seit 0.30 (`SPAWN(1)` lädt `libctest.elf`); es fehlt ein Namens-Lookup für Images | mittel | servers/*, xtask, process.rs | ein Server läuft als eigenes Image und bedient init |
@@ -349,7 +350,7 @@ nicht pushen, melden.
 - **Untyped-Budget** (pid 0: 4 MiB seit 0.43) deckt DMA, `FRAME_ALLOC` und
   Kernel-Stacks (SPAWN/THREAD_CREATE) zusammen ab. Wer zu viel allokiert, bekommt `[cap] DENY … budget exhausted`.
   Die Dienste bekommen ihren Teil per `UNTYPED_SPLIT` (vfs 96 KiB, blk 56 KiB,
-  net 128 KiB). Ein einzelner DMA-Puffer über 1 MiB wird unabhängig vom
+  net 256 KiB seit 0.49). Ein einzelner DMA-Puffer über 1 MiB wird unabhängig vom
   Budget verweigert (Prüfung in `cap_demo`).
 - **Blockieren ist echt (seit 0.23.0).** `RECV`/`WAIT` parken den Prozess
   (`State::Blocked`) und kehren erst zurück, wenn ein `wake` ihn weckt — `SEND`
@@ -414,6 +415,16 @@ nicht pushen, melden.
   nichts über Neuübertragung. Fehlerinjektion so bauen, dass sie nicht
   periodisch mit dem Protokoll schwingt (Go-Back-N mit 7 Segmenten traf
   sonst jedes Mal dasselbe Loch).
+- **Netz-Sitzungen sind Gruppen (seit 0.49).** Sockets gehören der Gruppe
+  (dem Prozess), nicht der Sitzung; die Antwort eines wartenden Aufrufs
+  landet im Frame der Sitzung, die ihn gestellt hat (`Pend.sess`). Eine
+  Sitzung trägt höchstens einen Aufruf zur Zeit — xlibc nimmt darum für
+  jeden Aufruf eine freie Sitzung aus seinem Pool. Sitzungs-Badges tragen eine Generation
+  (`gen << 8 | slot`); ein beendetes Sitzungs-Cap wird abgewiesen. xlibcs
+  `_Exit` schickt `OP_GROUP_CLOSE`; wer am Server vorbei endet (Absturz,
+  KILL), lässt seine Sockets liegen. Loopback-Tests (127.0.0.1) sind
+  deterministisch, SLIRP-DNS nicht: DNS-Tests laufen gegen einen eigenen
+  UDP-Server und `XERNEL_DNS`.
 - **Format der Daten-Platte** steht zweimal: `servers/vfs/src/store.rs` und
   `simulate_torn_commit` in xtask. Wer das eine ändert, ändert das andere.
 - **`SEND` kann blockieren (seit 0.46).** Ein Endpoint hält höchstens 64
