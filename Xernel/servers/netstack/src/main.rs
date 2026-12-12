@@ -12,10 +12,14 @@
 //!
 //! One loop does everything: take received frames off the RX ring, run the
 //! TCP timers (ARP retries, SYN and data retransmission, receive timeouts),
-//! then wait up to a millisecond for a request. Requests that must wait for
+//! then wait for the NIC, a request or the next timer. Requests that must wait for
 //! the network keep their reply cap in a per-socket slot and are answered
 //! when the event happens — the server never blocks on one client.
-//! No interrupts yet: the NIC is polled.
+//!
+//! Since 0.54 the server sleeps: the NIC's interrupt and the service
+//! endpoint signal one notification, and the loop waits on it until the
+//! next timer is due. Without an interrupt (a platform the kernel cannot
+//! route) it falls back to polling every millisecond.
 
 extern crate alloc;
 
@@ -23,6 +27,7 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use xdriver::irq::{Status, Waiter, IRQ_BIT};
 use xstd::hw;
 use xstd::ipc::{self, Msg};
 use xstd::net::{self, err as nerr, FRAME_BYTES};
@@ -45,6 +50,13 @@ const CLIENT_SLOTS: u64 = 52;
 const MAX_CLIENTS: usize = 18;
 /// How often the server asks whether its clients still live.
 const LIVENESS_MS: u64 = 100;
+/// The NIC's interrupt: notification and handler cap (the two slots after
+/// the sessions).
+const IRQ_NOTIF: u64 = 124;
+const IRQ_HANDLER: u64 = 125;
+/// Notification bit for "a request arrived" (`ipc::bind` on SERVICE_EP).
+const REQ_BIT: u64 = 2;
+const _: () = assert!(REQ_BIT & IRQ_BIT == 0);
 
 const VIO_DEVICE_FEATURES: u16 = 0x00;
 const VIO_GUEST_FEATURES: u16 = 0x04;
@@ -53,6 +65,7 @@ const VIO_QUEUE_SIZE: u16 = 0x0C;
 const VIO_QUEUE_SELECT: u16 = 0x0E;
 const VIO_QUEUE_NOTIFY: u16 = 0x10;
 const VIO_STATUS: u16 = 0x12;
+const VIO_ISR: u16 = 0x13;
 const VIO_CONFIG: u16 = 0x14;
 const REG_SPAN: u16 = 0x40;
 const DESC_WRITE: u16 = 2;
@@ -140,12 +153,19 @@ impl Vq {
         let d = 16 * u64::from(n);
         let used_off = (d + 6 + 2 * u64::from(n) + 4095) & !4095;
         let (va, pa) = hw::dma_alloc(used_off + 6 + 8 * u64::from(n)).ok()?;
-        // This stack polls: the device must not interrupt (a held-up INTx
-        // line would storm whoever shares it). VRING_AVAIL_F_NO_INTERRUPT.
-        // SAFETY: avail.flags in our fresh queue memory.
-        unsafe { ((va + d) as *mut u16).write_volatile(1) };
+        let q = Self { desc: va, avail: va + d, used: va + used_off, n, next_avail: 0, seen_used: 0 };
+        // Polled until told otherwise: a device whose ISR nobody reads holds
+        // its INTx line up and storms whoever shares it.
+        q.set_interrupts(false);
         hw::port_out(io + VIO_QUEUE_PFN, 4, (pa >> 12) as u32).ok()?;
-        Some(Self { desc: va, avail: va + d, used: va + used_off, n, next_avail: 0, seen_used: 0 })
+        Some(q)
+    }
+
+    /// Whether the device interrupts when it uses a buffer of this queue
+    /// (VRING_AVAIL_F_NO_INTERRUPT cleared or set).
+    fn set_interrupts(&self, on: bool) {
+        // SAFETY: avail.flags in our queue memory.
+        unsafe { (self.avail as *mut u16).write_volatile(u16::from(!on)) };
     }
 
     fn set_desc(&self, i: u16, addr: u64, len: u32, flags: u16) {
@@ -196,10 +216,12 @@ struct Nic {
     tx: Vq,
     rx_buf: (u64, u64),
     tx_buf: (u64, u64),
+    /// Sleeps on the NIC's interrupt (RX only; TX completion is polled).
+    w: Waiter,
 }
 
 impl Nic {
-    fn init(io: u16) -> Option<Self> {
+    fn init(io: u16, pci: u64) -> Option<Self> {
         let out = |off: u16, size: u64, v: u32| hw::port_out(io + off, size, v).ok();
         out(VIO_STATUS, 1, 0)?;
         out(VIO_STATUS, 1, 1)?;
@@ -214,8 +236,10 @@ impl Nic {
         let tx = Vq::setup(io, 1)?;
         let rx_buf = hw::dma_alloc(BUF * u64::from(NRX)).ok()?;
         let tx_buf = hw::dma_alloc(BUF).ok()?;
+        let w = Waiter::attach(pci, Status::Port(io + VIO_ISR), IRQ_NOTIF, IRQ_HANDLER);
+        rx.set_interrupts(w.line.is_some());
         out(VIO_STATUS, 1, 7)?;
-        let mut nic = Self { io, mac, rx, tx, rx_buf, tx_buf };
+        let mut nic = Self { io, mac, rx, tx, rx_buf, tx_buf, w };
         for i in 0..NRX {
             nic.rx.set_desc(i, rx_buf.1 + BUF * u64::from(i), BUF as u32, DESC_WRITE);
             nic.rx.publish(i);
@@ -1192,10 +1216,14 @@ impl Stack {
         self.ip == [0; 4]
     }
 
-    fn poll(&mut self) {
+    /// Returns whether frames were left on the RX ring (a round takes at
+    /// most 64): then nobody may sleep, the interrupt for them is spent.
+    fn poll(&mut self) -> bool {
         let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut more = false;
         while self.nic.recv(&mut |f: &[u8]| frames.push(f.to_vec())) {
             if frames.len() >= 64 {
+                more = true;
                 break;
             }
         }
@@ -1211,6 +1239,7 @@ impl Stack {
                 break;
             }
         }
+        more
     }
 
     fn timers(&mut self) {
@@ -1272,6 +1301,33 @@ impl Stack {
                 _ => {}
             }
         }
+    }
+
+    /// When [`Stack::timers`] or [`Stack::polls_settle`] next have
+    /// something to do (ms, monotonic; `u64::MAX` = nothing waits on time).
+    /// Expiring ARP and fragment leftovers do not count: they are only
+    /// tidied, and that may wait.
+    fn next_due(&self) -> u64 {
+        let mut t = u64::MAX;
+        for s in &self.socks {
+            if let Some(p) = s.pend {
+                if matches!(p.op, net::OP_RECV | net::OP_RECVFROM | net::OP_ACCEPT) {
+                    t = t.min(p.deadline);
+                }
+            }
+            let in_flight = s.snd_una != s.snd_nxt;
+            match s.st {
+                St::Arp | St::SynSent | St::SynRcvd => t = t.min(s.timer),
+                St::Est | St::FinWait if in_flight => t = t.min(s.timer),
+                St::FinWait if s.tries >= MAX_TRIES => t = t.min(s.timer),
+                St::FinWait => t = t.min(s.timer.saturating_add(3000)),
+                _ => {}
+            }
+        }
+        for (_, deadline) in self.polls.iter().flatten() {
+            t = t.min(*deadline);
+        }
+        t
     }
 
     /// Close socket `i` (its waiting call, if any, fails with EBADF).
@@ -1430,7 +1486,8 @@ impl Stack {
                     return Some(b);
                 }
             }
-            process::yield_now();
+            let left = end.saturating_sub(now_ms());
+            self.nic.w.wait(left.max(1) * 1_000_000);
         }
         None
     }
@@ -1585,6 +1642,9 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
                 net::INFO_DNS => st.dns,
                 net::INFO_GATEWAY => st.gw,
                 net::INFO_NETMASK => st.mask,
+                net::INFO_INTERRUPTS => {
+                    return Some(if st.nic.w.line.is_some() { st.nic.w.interrupts as i64 } else { -err::EOPNOTSUPP });
+                }
                 _ => return Some(-err::EINVAL),
             };
             return Some(i64::from(u32::from_be_bytes(ip)));
@@ -1854,7 +1914,7 @@ pub extern "C" fn _start() -> ! {
         log("[net] FEHLER: Port ausserhalb meines Geraets ist erreichbar\n");
         process::exit(1);
     }
-    let Some(nic) = Nic::init(io) else {
+    let Some(nic) = Nic::init(io, pci) else {
         log("[net] Netzwerkkarte laesst sich nicht initialisieren — Ende\n");
         process::exit(1);
     };
@@ -1890,10 +1950,17 @@ pub extern "C" fn _start() -> ! {
         log("[net] Anmeldung beim Namensdienst fehlgeschlagen — Ende\n");
         process::exit(1);
     }
+    // Requests signal the interrupt's notification too: one wait covers
+    // the NIC and the clients. Without that the server must poll.
+    let sleeps = st.nic.w.notification().is_some_and(|n| ipc::bind(SERVICE_EP, n, REQ_BIT).is_ok());
     // One write: init prints the next driver's start at the same time.
     let mut line = io::Line::new();
     line.str("[net] bereit als \"net\": IP ").ip(st.ip).str(" per DHCP, Gateway ").ip(st.gw);
     line.str(", DNS ").ip(st.dns).str(", nur eigene Ports");
+    match st.nic.w.line {
+        Some(l) if sleeps => line.str(", Interrupt Leitung ").num(u64::from(l)),
+        _ => line.str(", ohne Interrupt (abgefragt)"),
+    };
     if st.drop_every != 0 {
         line.str(", Fehlerinjektion: jedes ").num(u64::from(st.drop_every)).str(". Datensegment geht verloren");
     }
@@ -1902,7 +1969,7 @@ pub extern "C" fn _start() -> ! {
     let mut m = Msg::new(0);
     let mut next_check = 0;
     loop {
-        st.poll();
+        let rx_more = st.poll();
         st.timers();
         // A client that ended without saying goodbye (crash, KILL): its
         // sign of life tells, and its sockets and sessions go.
@@ -1918,11 +1985,24 @@ pub extern "C" fn _start() -> ! {
         st.polls_settle();
         let _ = ipc::cap_delete(SCRATCH);
         let _ = ipc::cap_delete(REPLY);
-        // Loopback traffic waiting: look again at once.
-        let wait = if st.loopback.is_empty() { 1_000_000 } else { 0 };
+        // Loopback traffic waiting: look again at once. Else, polled: wait
+        // a millisecond for a request; with the interrupt: take a request
+        // if one is there, otherwise sleep until the NIC, a client or the
+        // next timer wakes us.
+        let wait = if !st.loopback.is_empty() || sleeps { 0 } else { 1_000_000 };
+        let busy = rx_more || !st.loopback.is_empty();
         match ipc::recv_timeout(SERVICE_EP, &mut m, SCRATCH, REPLY, Some(wait)) {
             Ok(true) => {}
-            Ok(false) => continue,
+            Ok(false) => {
+                if sleeps && !busy {
+                    let due = st.next_due().min(next_check);
+                    let ms = due.saturating_sub(now_ms()).min(LIVENESS_MS);
+                    if ms > 0 {
+                        st.nic.w.wait(ms * 1_000_000);
+                    }
+                }
+                continue;
+            }
             Err(_) => process::exit(1),
         }
         if m.badge == 0 {

@@ -2174,13 +2174,16 @@ fn irq_check() -> bool {
     // SYSINFO 14 / 15 (xabi::nr::info::IRQ_HANDLERS / IRQS_TAKEN).
     let handlers = syscall3(SYS_SYSINFO, 14, 0, 0);
     let taken = syscall3(SYS_SYSINFO, 15, 0, 0);
-    let want = 1 + u64::from(!slot_empty(GPU_PROC_SLOT)) + u64::from(!slot_empty(SND_PROC_SLOT));
+    let want = 1
+        + u64::from(!slot_empty(NET_PROC_SLOT))
+        + u64::from(!slot_empty(GPU_PROC_SLOT))
+        + u64::from(!slot_empty(SND_PROC_SLOT));
     let ok = handlers == want && taken > 0;
     print(" Treiber-Interrupts: ");
     print_u64(handlers);
     print(" Handler (erwartet ");
     print_u64(want);
-    print(": blk, gpu, snd), ");
+    print(": blk, net, gpu, snd), ");
     print_u64(taken);
     print(if ok { " Interrupts genommen\n" } else { " Interrupts genommen — FEHLER\n" });
     ok

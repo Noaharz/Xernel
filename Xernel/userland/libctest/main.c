@@ -1526,6 +1526,10 @@ static void test_network(void) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     long echo_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
     check(got == BIG && memcmp(in, out, BIG) == 0, "20000 Bytes Echo zurueck, unveraendert");
+    /* The server sleeps on the card's interrupt (since 0.54): after 20000
+     * bytes over the wire it must have taken some. */
+    long long irqs = (long long)xernel_net_interrupts();
+    check(irqs > 0, "Netzkarte meldet Empfang per Interrupt");
 
     /* read/write work on a socket descriptor too. */
     char c = 0;
@@ -1559,8 +1563,8 @@ static void test_network(void) {
     errno = 0;
     int rc = connect(r, (struct sockaddr *)&sa, sizeof sa);
     check(rc == -1 && (errno == ECONNREFUSED || errno == ETIMEDOUT), "connect ohne Gegenstelle -> Fehler statt Haengen");
-    printf("   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in %ld ms), zwei Verbindungen, connect ohne Gegenstelle -> %s\n",
-           echo_ms, strerror(errno));
+    printf("   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in %ld ms, %lld Interrupts der Netzkarte), zwei Verbindungen, connect ohne Gegenstelle -> %s\n",
+           echo_ms, irqs, strerror(errno));
     close(r);
 }
 

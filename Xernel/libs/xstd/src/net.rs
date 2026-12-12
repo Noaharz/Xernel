@@ -99,6 +99,9 @@ pub const INFO_IP: u64 = 0;
 pub const INFO_DNS: u64 = 1;
 pub const INFO_GATEWAY: u64 = 2;
 pub const INFO_NETMASK: u64 = 3;
+/// Interrupts the NIC has raised so far (since 0.54; `EOPNOTSUPP` when the
+/// server polls it). Not an address: the answer is the plain count.
+pub const INFO_INTERRUPTS: u64 = 4;
 
 /// One word for an IPv4 address (host order) and a port.
 pub fn addr(ip: u32, port: u16) -> u64 {

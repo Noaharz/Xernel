@@ -15,3 +15,4 @@ bench = false
 [dependencies]
 xabi = { path = "../../libs/xabi" }
 xstd = { path = "../../libs/xstd" }
+xdriver = { path = "../../libs/xdriver" }

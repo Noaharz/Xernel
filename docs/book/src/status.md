@@ -331,6 +331,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
 | 0.51.0 Grafik | **Grafiktreiber im User-Space (virtio-gpu, 2D):** moderner virtio-PCI-Transport in `libs/xdriver` (PCI-Capabilities, Register-BAR per MMIO, Split-Virtqueue); `drivers/gpu` bedient den Bildschirm als Dienst `"gpu"` (Protokoll `xstd::gpu`: Sitzung, Größe, Bildspeicher als geteilter `Frame`, Flush eines Rechtecks); drei neue Kernel-Primitive: `IOMEM_DERIVE` (66, nur das eigene Register-BAR), `FRAME_PHYS` (67, das Gerät liest den geteilten Bildspeicher ohne Kopie), `PCI_COMMAND` (68, das eigene Gerät ein- und ausschalten); Root-Budget 16 MiB, `FRAME_ALLOC` bis 8 MiB; Beweis: xtask photographiert die virtio-gpu-Ausgabe per QMP und prüft Pixel |
 | 0.52.0 Ton | **Tontreiber im User-Space (virtio-sound, PCM-Ausgabe):** `drivers/snd` als Dienst `"snd"` (Protokoll `xstd::snd`: Sitzung, Format, geteilter Sample-Frame, `WRITE`, `DRAIN`); Virtqueues in `xdriver` mit mehreren Anfragen gleichzeitig (`submit`/`poll`, freie Descriptor-Liste); Ring aus 8 Perioden zu 4 KiB; init startet GPU und Ton über denselben Weg (`modern_driver_start`); keine neuen Syscalls; Beweis: QEMU nimmt die Ausgabe als WAV auf, xtask vergleicht jedes Sample mit dem berechneten Testton (440/880 Hz) |
+| 0.54.0 Netz-Interrupt | **Netz-Server schläft auf dem Interrupt der Netzwerkkarte:** statt jede Millisekunde nachzusehen, wartet `servers/netstack` auf eine Notification, an der der Interrupt der Karte (Bit 1, `IRQ_ATTACH`) und der Dienst-Endpunkt (Bit 2, `EP_BIND`) hängen — höchstens bis zum nächsten fälligen TCP-/ARP-/`poll`-Zeitlimit bzw. 100 ms; nur die Empfangs-Queue unterbricht, Senden wird weiter abgefragt; ohne Interrupt der alte 1-ms-Takt; `xdriver::irq::Waiter::wait` liefert die genommenen Bits, `notification()`; `OP_INFO`/`INFO_INTERRUPTS` (4) und xlibc `xernel_net_interrupts()`; libctest verlangt Interrupts nach dem 20000-Byte-Echo; init erwartet 4 Interrupt-Handler; keine neuen Syscalls |
 | 0.53.0 Interrupts | **Geräte-Interrupts für Treiber im User-Space:** `IRQ_ATTACH` (69) hängt die INTx-Leitung eines eigenen PCI-Geräts an eine Notification (`IrqHandler`-Cap), `IRQ_ACK` (70) gibt sie wieder frei; Leitungen sind teilbar, maskiert bis alle Handler quittiert haben; der Hardware-Handler maskiert nur und merkt vor, zugestellt wird unter der Kernel-Sperre (Verdrängung bzw. Leerlauf); x86: IO-APIC GSI 16–23 (ICH9), Arm: GIC SPI 3–6; `xdriver::irq::Waiter` (Interrupt oder Abfrage); blk, gpu und snd schlafen auf ihrem Interrupt, abfragende Queues setzen `NO_INTERRUPT`; SYSINFO 14/15 |
 | 0.50.1 Kommandozeile | **Fehlerinjektion nur noch im Test:** init startete den Netz-Server bei jedem Boot mit `XERNEL_NET_DROP=7` — jedes 7. TCP-Datensegment ging auch im Normalbetrieb verloren, Verbindungen nach draußen stockten bis zu ~9 s. Jetzt Boot-Parameter über die Kernel-Kommandozeile (`CMDLINE=`, `SYSINFO_STR(2)`), nur `xtask --test` setzt `net_drop=7` und prüft, dass er wirkt |
 | 0.50.0 Lebenszeichen/poll | **SMP-Absturz behoben, Lebenszeichen, `poll`/`select`, Fragmente:** der Kontextwechsel erzwingt den GS-Zustand „im Kernel“ (ein Zweitkern setzte geparkte Prozesse im User-Zustand fort → `#PF` an 0x8 in Ring 0, mit 4 Kernen jeder zweite Lauf); Heap-Prüfung erlaubt einen durch Fragmentierung gehaltenen Wachstumsschritt (kein Byte mehr in Benutzung); `TOKEN_NEW` (64) / `TOKEN_STATUS` (65) mit neuem Cap-Typ `Token` (15) — Server merken das Ende ihrer Clients auch bei Absturz und KILL; CSpace 128 Slots; Netz-Server: Sitzungen mit Lebenszeichen, `OP_POLL` (wartet im Server), `OP_SHUTDOWN`, `OP_STATUS`, ICMP „Port unreachable“ senden und auswerten, IP-Fragmentierung und Zusammensetzen (UDP bis 8192 Bytes), 40 Sockets / 18 Sitzungen; xlibc `poll`, `select`, `shutdown`, `getsockopt` (`SO_ERROR/SO_TYPE/SO_RCVTIMEO`), `fcntl` + `O_NONBLOCK`, `SOCK_NONBLOCK`, `/etc/hosts`, DNS-Cache mit TTL, Dienstnamen, `xernel_token_new/alive`, `ENOPROTOOPT` |
@@ -397,8 +398,10 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   `connect` warten auch bei `O_NONBLOCK`; keine Staukontrolle über das feste
   Fenster von 8 Segmenten hinaus; kein TIME_WAIT; Prüfsummen eingehender
   Pakete werden nicht geprüft; höchstens 40 Sockets und 18 Sitzungen für alle
-  Prozesse; Fragmente nur bis 16 KiB pro Datagramm; der Server pollt die
-  Netzwerkkarte im Millisekundentakt
+  Prozesse; Fragmente nur bis 16 KiB pro Datagramm; seit 0.54 schläft der
+  Server auf dem Interrupt der Netzwerkkarte, wacht aber mindestens alle
+  100 ms auf (Lebenszeichen der Clients); TCP-Timer werden nur auf die
+  Millisekunde genau gerechnet
 - **Blocktreiber:** nur das alte virtio-Interface (I/O-Port), eine
   Anfrage zur Zeit (wartet seit 0.53 auf seinen Interrupt)
 - **Interrupt-Grenzen (0.53):** nur PCI-INTx auf Bus 0, mit fester
@@ -406,8 +409,9 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   `virt` (SPI 3–6) — kein ACPI-`_PRT`, kein Device Tree, kein MSI/MSI-X;
   alle Leitungen gehen an CPU 0; ein Handler lebt bis zum Prozessende
   (Löschen der Cap meldet ihn nicht ab); wer nie quittiert, legt eine
-  geteilte Leitung für die anderen still. Der Netz-Server und die
-  Demo-Platte in init fragen weiter ab (mit `NO_INTERRUPT`)
+  geteilte Leitung für die anderen still. Die Demo-Platte in init fragt
+  weiter ab (mit `NO_INTERRUPT`), der Netz-Server schläft seit 0.54 auf
+  seinem Interrupt
 - **SMP mit einer großen Kernel-Sperre (0.48):** Kernel-Code läuft immer
   nur auf einer CPU zur Zeit — korrekt und einfach, aber Syscall-lastige
   Last skaliert nicht mit den Kernen (feinere Sperren pro Objekt wären der

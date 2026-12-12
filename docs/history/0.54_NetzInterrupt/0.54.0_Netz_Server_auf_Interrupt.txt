@@ -1,0 +1,161 @@
+================================================================================
+0.54.0 — DER NETZ-SERVER SCHLAEFT AUF DEM INTERRUPT DER NETZWERKKARTE
+================================================================================
+
+Zeitraum:      2026-12-12
+Ergebnis:      Der letzte abfragende Treiber im System wartet jetzt auf
+               seinen Interrupt.
+               - servers/netstack sah bisher jede Millisekunde nach, ob
+                 Pakete oder Anfragen da sind - ~1000 Weckungen pro
+                 Sekunde, auch im Leerlauf.
+               - Jetzt schlaeft er auf EINER Notification, an der der
+                 Interrupt der Karte (Bit 1) und der Dienst-Endpunkt
+                 (Bit 2) haengen, hoechstens bis zum naechsten
+                 faelligen Zeitlimit bzw. 100 ms.
+               - Keine neuen Syscalls: IRQ_ATTACH/IRQ_ACK (0.53) und
+                 EP_BIND (0.50) reichen.
+
+
+--------------------------------------------------------------------------------
+WARUM
+--------------------------------------------------------------------------------
+
+0.53 hat Geraete-Interrupts fuer Treiber in Ring 3 gebaut; blk, gpu und
+snd schlafen seitdem darauf. Der Netz-Server blieb als offener Punkt in
+status.md ("der Server pollt die Netzwerkkarte im Millisekundentakt").
+
+Der Netz-Server ist schwieriger als die anderen Treiber: er wartet nicht
+nur auf sein Geraet, sondern gleichzeitig auf
+  - Pakete von der Karte,
+  - Anfragen von Clients (Dienst-Endpunkt),
+  - eigene Zeitlimits (TCP-Neuuebertragung, ARP, recv-/accept-/poll-
+    Fristen, Lebenszeichen der Clients alle 100 ms).
+
+Die allgemeine Antwort darauf gibt es schon: eine Notification ist das
+epoll-Primitiv. Interrupt und Endpunkt signalisieren verschiedene Bits
+derselben Notification, ein WAIT_TIMEOUT mit dem naechsten Zeitlimit
+deckt alle drei Quellen ab. Das Muster taugt fuer jeden Treiber, der
+zugleich ein Dienst ist.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+libs/xdriver/src/irq.rs
+  - IRQ_BIT (1): das Bit, das der Interrupt signalisiert.
+  - Waiter::notification(): die Notification, wenn ein Interrupt haengt -
+    ein Aufrufer kann weitere Quellen mit anderen Bits daran binden.
+  - Waiter::wait liefert jetzt die genommenen Bits. Status lesen und
+    IRQ_ACK nur, wenn Bit 1 dabei ist (vorher: bei jedem Bit).
+
+servers/netstack/src/main.rs
+  - Nic::init(io, pci): Waiter::attach(pci, Status::Port(io + 0x13),
+    Slot 124, Slot 125). Nur die Empfangs-Queue unterbricht
+    (rx.set_interrupts(true)); Senden wartet weiter kurz aktiv auf die
+    Fertigmeldung und behaelt NO_INTERRUPT.
+  - Nach der Anmeldung: ipc::bind(SERVICE_EP, notification, REQ_BIT=2).
+    Klappt eins davon nicht, bleibt alles beim alten 1-ms-Takt.
+  - Hauptschleife:
+        poll -> timers -> Lebenszeichen -> polls_settle
+        Anfrage mit Zeitlimit 0 holen
+        keine da?  -> schlafen bis min(next_due, naechste
+                      Lebenszeichen-Pruefung), hoechstens 100 ms
+  - Stack::next_due(): der fruehste Zeitpunkt, zu dem timers() oder
+    polls_settle() etwas zu tun hat (Socket-Timer je nach Zustand,
+    recv/accept-Fristen, OP_POLL-Fristen). Aufraeumen von ARP- und
+    Fragment-Resten zaehlt nicht, das darf warten.
+  - poll() meldet, ob es Pakete auf dem Ring gelassen hat (Grenze 64 pro
+    Runde). Dann schlaeft die Schleife nicht: der Interrupt fuer diese
+    Pakete ist schon verbraucht.
+  - dhcp_wait schlaeft ebenfalls auf dem Waiter statt yield_now.
+  - OP_INFO mit INFO_INTERRUPTS (4): Zahl der genommenen Interrupts,
+    EOPNOTSUPP, wenn der Server abfragt.
+
+xlibc: xernel_net_interrupts() (netdb.h), wie xernel_dns_cache_hits.
+
+init: irq_check erwartet jetzt 4 Handler (blk, net, gpu, snd).
+libctest: nach dem 20000-Byte-Echo muss xernel_net_interrupts() > 0 sein.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+x86_64 (2 Kerne):
+  [net] bereit als "net": IP 10.0.2.15 per DHCP, Gateway 10.0.2.2, DNS
+    10.0.2.3, nur eigene Ports, Interrupt Leitung 20, Fehlerinjektion:
+    jedes 7. Datensegment geht verloren
+   Treiber-Interrupts: 4 Handler (erwartet 4: blk, net, gpu, snd), 35
+    Interrupts genommen
+   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in
+    3032 ms, 8 Interrupts der Netzkarte), zwei Verbindungen, connect ohne
+    Gegenstelle -> Connection refused
+  xtask: boot-test PASSED
+
+x86_64 mit XERNEL_CPUS=4: PASSED.
+
+AArch64:
+  [net] bereit als "net": ... Interrupt Leitung 35, ...
+   Treiber-Interrupts: 4 Handler (erwartet 4: blk, net, gpu, snd), 34
+    Interrupts genommen
+   [libctest] Netz: Echo ueber TCP (11 + 20000 Bytes hin und zurueck in
+    817 ms, 11 Interrupts der Netzkarte), ...
+  xtask: boot-test PASSED
+
+Wenige Interrupts fuer 20000 Bytes sind richtig: die Karte meldet erst
+wieder, nachdem der Server ISR gelesen und quittiert hat; was bis dahin
+ankommt, holt eine Runde auf einmal ab.
+
+Gegenprobe: Empfangs-Queue mit NO_INTERRUPT (die Karte unterbricht nie):
+   [libctest] FEHLER: Netzkarte meldet Empfang per Interrupt
+   [libctest] Netz: Echo ... in 441 ms, 0 Interrupts der Netzkarte) ...
+  [xernel] boot-test: root exited with Some(1) — FAILED
+Bemerkenswert: das Echo klappt auch dann - jede Anfrage weckt den
+Server, und er sieht dabei auch nach Paketen. Ein Test nur auf
+"Netz funktioniert" haette die fehlenden Interrupts nicht bemerkt;
+darum fragt libctest die Zahl ab.
+
+Echo-Zeiten: sie streuen stark (x86 0,4-3,0 s, Arm 0,8-9,5 s). Das ist
+nicht neu: Laeufe aus der 0.53-Entwicklung, noch ohne Netz-Interrupt,
+zeigen dieselbe Streuung (x86 0,4-3,0 s, Arm 5,0-9,0 s). Ursache ist
+die Fehlerinjektion: geht ein Segment wiederholt verloren, wartet die
+Neuuebertragung exponentiell laenger (400 ms << Versuche). Die Zahl der
+Neuuebertragungen ist unveraendert (11-12 pro Start). Eine Diagnose
+("Pakete auf dem Ring nach Aufwachen ohne Interrupt") fand in einem
+ganzen Arm-Lauf genau einen Fall, passend zu einem Paket, das genau
+beim Ablauf des Zeitlimits ankam - kein verlorener Interrupt. Die
+Diagnose ist wieder entfernt.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Der Server wacht trotzdem mindestens alle 100 ms auf: die Lebens-
+  zeichen der Clients werden abgefragt, nicht gemeldet.
+- Senden wartet weiter aktiv auf die Fertigmeldung der Karte (ein
+  Sendepuffer, eine Anfrage zur Zeit).
+- Zeitlimits nur auf die Millisekunde genau.
+- Weiterhin nur INTx mit fester QEMU-Zuordnung (siehe 0.53), kein MSI.
+- Die Demo-Platte in init fragt weiter ab (Demo, kein Dienst).
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/libs/xdriver/src/irq.rs        IRQ_BIT, notification(), wait -> Bits
+Xernel/servers/netstack/Cargo.toml    Abhaengigkeit xdriver
+Xernel/servers/netstack/src/main.rs   Waiter in Nic, EP_BIND, next_due,
+                                      schlafende Hauptschleife, DHCP,
+                                      INFO_INTERRUPTS
+Xernel/libs/xstd/src/net.rs           INFO_INTERRUPTS (4)
+Xernel/libs/xlibc/src/net.rs          xernel_net_interrupts()
+Xernel/libs/xlibc/include/netdb.h     Deklaration
+Xernel/userland/libctest/main.c       Pruefung + Zahl in der Netz-Zeile
+Xernel/userland/init/src/main.rs      irq_check: 4 Handler
+Xernel/kernel/src/syscall.rs          KERNEL_VERSION 0.54.0
+docs/book/src/status.md               Phasenzeile, Grenzen
+docs/book/src/xlibc.md                xernel_net_interrupts
+AGENTS.md                             Falle: Interrupt + Anfragen zusammen

@@ -443,6 +443,13 @@ nicht pushen, melden.
   vor; `irq::deliver` stellt unter der Sperre zu (in `preempt` und in
   `cpu_loop`). Wer einen neuen Weg in den Leerlauf oder aus dem
   User-Mode baut, muss `deliver` dort auch rufen.
+  **Interrupt und Anfragen zusammen (seit 0.54, Vorbild netstack):** den
+  Dienst-Endpunkt per `ipc::bind` mit einem anderen Bit an
+  `Waiter::notification()` hängen; die Schleife nimmt erst eine Anfrage
+  mit Zeitlimit 0, und nur wenn keine da ist, schläft sie per
+  `Waiter::wait` bis zum nächsten fälligen Timer. Wer pro Runde nur einen
+  Teil des Empfangsrings abholt, darf danach NICHT schlafen — der
+  Interrupt für den Rest ist schon verbraucht.
 - **Ton-Test ist sample-genau (seit 0.52):** xtask vergleicht die
   WAV-Aufnahme Sample für Sample mit dem Testton aus init (`snd_demo`,
   440/880 Hz, Amplitude 16384). Wer den Testton ändert, ändert

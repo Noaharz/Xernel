@@ -55,5 +55,8 @@ struct hostent *gethostbyname(const char *name); /* static result */
 
 /* Xernel: how many names the DNS cache answered so far (for tests). */
 uint64_t xernel_dns_cache_hits(void);
+/* Xernel: interrupts the network card raised so far; -1 with errno
+ * EOPNOTSUPP when the network server polls it (since 0.54). */
+int64_t xernel_net_interrupts(void);
 
 #endif

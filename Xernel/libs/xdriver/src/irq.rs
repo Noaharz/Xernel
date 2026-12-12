@@ -23,6 +23,11 @@ pub enum Status {
     Port(u16),
 }
 
+/// The notification bit the interrupt signals. A caller may bind other
+/// sources (an endpoint, via `ipc::bind`) to the same notification with
+/// other bits and wait for all of them in one [`Waiter::wait`].
+pub const IRQ_BIT: u64 = 1;
+
 pub struct Waiter {
     irq: Option<(u64, u64)>,
     status: Status,
@@ -41,13 +46,18 @@ impl Waiter {
     pub fn attach(dev: u64, status: Status, notif_slot: u64, handler_slot: u64) -> Self {
         let line = notify::create(notif_slot)
             .ok()
-            .and_then(|()| hw::irq_attach(0, dev, 0, notif_slot, 1, handler_slot).ok());
+            .and_then(|()| hw::irq_attach(0, dev, 0, notif_slot, IRQ_BIT, handler_slot).ok());
         Self { irq: line.map(|_| (notif_slot, handler_slot)), status, line, interrupts: 0, idle: 0 }
     }
 
     /// A waiter that only polls.
     pub fn polling(status: Status) -> Self {
         Self { irq: None, status, line: None, interrupts: 0, idle: 0 }
+    }
+
+    /// The notification the interrupt signals, if attached.
+    pub fn notification(&self) -> Option<u64> {
+        self.irq.map(|(n, _)| n)
     }
 
     /// Read (and so clear) the device's interrupt status.
@@ -62,19 +72,21 @@ impl Waiter {
     /// Wait until the device may have something for us, at most
     /// `timeout_ns`. With an interrupt: sleep on it, then clear the
     /// device's status and acknowledge the line. Without: yield once.
-    pub fn wait(&mut self, timeout_ns: u64) {
+    /// Returns the notification bits taken (0 on timeout or when polling).
+    pub fn wait(&mut self, timeout_ns: u64) -> u64 {
         let Some((notif, handler)) = self.irq else {
             self.idle += 1;
             process::yield_now();
-            return;
+            return 0;
         };
         let bits = notify::wait_timeout(notif, Some(timeout_ns.max(1))).unwrap_or(0);
-        if bits == 0 {
+        if bits & IRQ_BIT == 0 {
             self.idle += 1;
-            return;
+            return bits;
         }
         self.interrupts += 1;
         let _ = self.take_status();
         let _ = hw::irq_ack(handler);
+        bits
     }
 }

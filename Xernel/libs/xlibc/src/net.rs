@@ -1174,6 +1174,16 @@ pub extern "C" fn xernel_dns_cache_hits() -> u64 {
     DNS_CACHE_HITS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Interrupts the network card has raised so far, -1 with `errno` when the
+/// network server polls it (`EOPNOTSUPP`) or is not reachable (since 0.54).
+#[no_mangle]
+pub extern "C" fn xernel_net_interrupts() -> i64 {
+    match call(net::OP_INFO, net::INFO_INTERRUPTS, 0, 0) {
+        Ok(n) => n as i64,
+        Err(e) => fail(e, -1),
+    }
+}
+
 /// Well-known service names (there is no `/etc/services`).
 const SERVICES: &[(&[u8], u16)] = &[
     (b"echo", 7),
