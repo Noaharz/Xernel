@@ -202,7 +202,7 @@ fn build_user(workspace: &Path, arch: Arch, release: bool) -> Result<PathBuf> {
     cmd.current_dir(workspace)
         .env("RUSTFLAGS", format!("-C link-arg=-T{}", linker.display()))
         .arg("build")
-        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names", "--package", "virtio", "--package", "netstack"])
+        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names", "--package", "virtio", "--package", "netstack", "--package", "gpu"])
         .arg("--target")
         .arg(&target_json)
         .arg("-Z")
@@ -361,6 +361,8 @@ fn build_iso(
     fs_err::copy(user_dir.join("virtio"), iso_root.join("boot").join("virtio.elf"))?;
     // The network server (since 0.42): NIC + TCP/IP, serves sockets as "net".
     fs_err::copy(user_dir.join("netstack"), iso_root.join("boot").join("netstack.elf"))?;
+    // The display driver (since 0.51): virtio-gpu, serves the screen as "gpu".
+    fs_err::copy(user_dir.join("gpu"), iso_root.join("boot").join("gpu.elf"))?;
     // Applications: appN.elf, found by init through IMAGE_FIND.
     let mut cfg = fs_err::read_to_string(workspace.join("boot").join("limine.cfg"))?;
     // Boot parameters for the test only (kernel command line, read by init
@@ -455,7 +457,9 @@ fn run_qemu(
     for boot in 1..=2u32 {
         eprintln!("xtask: boot-test, Start {boot} von 2 (dieselbe Daten-Platte)");
         let cmd = qemu_command(workspace, arch, &iso, &data, gdb, kvm, true)?;
-        let (code, output) = run_captured(cmd)?;
+        let shot = workspace.join("target").join(format!("screen-{}-{boot}.ppm", arch.triple()));
+        let _ = fs_err::remove_file(&shot);
+        let (code, output, shot_result) = run_captured(cmd, &qmp_socket(workspace, arch), &shot)?;
         let success = match arch {
             Arch::X86_64 => QEMU_TEST_SUCCESS,
             _ => 0, // semihosting SYS_EXIT passes the code through as is
@@ -468,6 +472,13 @@ fn run_qemu(
         if !output.contains(TEST_NET_DROP_LINE) {
             bail!("boot-test FAILED (Start {boot}: \"{TEST_NET_DROP_LINE}\" fehlt — Netz lief ohne Fehlerinjektion)");
         }
+        // The display driver drew the test picture and the screen shows it:
+        // QEMU's own screenshot of the virtio-gpu output, pixel by pixel.
+        if !output.contains(GPU_MARKER) {
+            bail!("boot-test FAILED (Start {boot}: \"{GPU_MARKER}\" fehlt — kein Testbild auf virtio-gpu)");
+        }
+        shot_result.and_then(|()| check_screen(&shot)).with_context(|| format!("boot-test FAILED (Start {boot}: Bildschirm)"))?;
+        eprintln!("xtask: Start {boot}: Bildschirm-Aufnahme von virtio-gpu zeigt das Testbild ({})", shot.display());
         let want = format!("Startzaehler /data/boots: {boot} ");
         if !output.contains(&want) {
             bail!("boot-test FAILED (Start {boot}: \"{}\" fehlt — /data hat den Neustart nicht ueberlebt)", want.trim_end());
@@ -487,15 +498,29 @@ fn run_qemu(
 
 /// Run QEMU with stdout passed through AND captured, bounded by the test
 /// timeout. Returns the exit code and everything the guest printed.
-fn run_captured(mut cmd: Command) -> Result<(Option<i32>, String)> {
+/// What init prints once the test picture is on the virtio-gpu screen.
+const GPU_MARKER: &str = "[gpu-test] Testbild steht";
+
+fn qmp_socket(workspace: &Path, arch: Arch) -> PathBuf {
+    workspace.join("target").join(format!("qmp-{}.sock", arch.triple()))
+}
+
+/// Run QEMU, echo and collect its serial output. When the guest prints
+/// [`GPU_MARKER`], take a screenshot of the virtio-gpu output (`gpu0`) over
+/// QMP into `shot`, while the guest goes on. Returns exit code, output and
+/// whether the screenshot was taken.
+fn run_captured(mut cmd: Command, qmp: &Path, shot: &Path) -> Result<(Option<i32>, String, Result<()>)> {
     use std::io::{Read, Write};
     cmd.stdout(Stdio::piped());
     let mut child = cmd.spawn().context("invoke qemu")?;
     let mut pipe = child.stdout.take().context("qemu stdout")?;
+    let (qmp, shot) = (qmp.to_path_buf(), shot.to_path_buf());
     let reader = std::thread::spawn(move || {
         let mut all = Vec::new();
         let mut buf = [0u8; 4096];
         let mut out = std::io::stdout();
+        let mut shot_result: Result<()> = Err(anyhow::anyhow!("keine Bildschirm-Aufnahme (Markierung nie gesehen)"));
+        let mut shot_taken = false;
         while let Ok(n) = pipe.read(&mut buf) {
             if n == 0 {
                 break;
@@ -503,8 +528,12 @@ fn run_captured(mut cmd: Command) -> Result<(Option<i32>, String)> {
             let _ = out.write_all(&buf[..n]);
             let _ = out.flush();
             all.extend_from_slice(&buf[..n]);
+            if !shot_taken && all.windows(GPU_MARKER.len()).any(|w| w == GPU_MARKER.as_bytes()) {
+                shot_taken = true;
+                shot_result = qmp_screendump(&qmp, &shot);
+            }
         }
-        String::from_utf8_lossy(&all).into_owned()
+        (String::from_utf8_lossy(&all).into_owned(), shot_result)
     });
     // A hung guest must fail the test, not hang it: bounded wait.
     let limit = std::time::Duration::from_secs(test_timeout_secs());
@@ -520,8 +549,88 @@ fn run_captured(mut cmd: Command) -> Result<(Option<i32>, String)> {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
-    let output = reader.join().unwrap_or_default();
-    Ok((status.code(), output))
+    let (output, shot_result) = reader.join().unwrap_or_else(|_| (String::new(), Err(anyhow::anyhow!("Leser abgestuerzt"))));
+    Ok((status.code(), output, shot_result))
+}
+
+/// `screendump` of the display `gpu0` over QEMU's QMP socket.
+fn qmp_screendump(sock: &Path, out: &Path) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let s = UnixStream::connect(sock).with_context(|| format!("QMP {}", sock.display()))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
+    let mut w = s.try_clone()?;
+    let mut r = BufReader::new(s);
+    // Read lines until the answer to the last command (events are skipped).
+    let answer = |r: &mut BufReader<UnixStream>| -> Result<String> {
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line)? == 0 {
+                bail!("QMP: Verbindung zu");
+            }
+            if line.contains("\"return\"") || line.contains("\"error\"") || line.contains("\"QMP\"") {
+                return Ok(line);
+            }
+        }
+    };
+    answer(&mut r)?; // greeting
+    writeln!(w, r#"{{"execute":"qmp_capabilities"}}"#)?;
+    answer(&mut r)?;
+    let file = out.to_str().context("Pfad")?.replace('\\', "\\\\").replace('"', "\\\"");
+    writeln!(w, r#"{{"execute":"screendump","arguments":{{"filename":"{file}","device":"gpu0"}}}}"#)?;
+    let line = answer(&mut r)?;
+    if !line.contains("\"return\"") {
+        bail!("QMP screendump: {}", line.trim());
+    }
+    Ok(())
+}
+
+/// The test picture init draws (`gpu_check`): four quadrants red, green,
+/// blue, white; a yellow 64x64 square in the middle, flushed on its own;
+/// a magenta 16x16 corner at the top left that was drawn but NOT flushed —
+/// the screen must still show red there.
+fn check_screen(path: &Path) -> Result<()> {
+    let data = fs_err::read(path)?;
+    // P6 header: "P6\n<w> <h>\n255\n", then RGB triples.
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while fields.len() < 4 && i < data.len() {
+        while i < data.len() && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < data.len() && !data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        fields.push(String::from_utf8_lossy(&data[start..i]).into_owned());
+    }
+    if fields.len() < 4 || fields[0] != "P6" || fields[3] != "255" {
+        bail!("{}: kein P6-Bild", path.display());
+    }
+    let (w, h): (usize, usize) = (fields[1].parse()?, fields[2].parse()?);
+    let pix = &data[i + 1..];
+    if pix.len() < w * h * 3 {
+        bail!("{}: Bild zu kurz", path.display());
+    }
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let o = (y * w + x) * 3;
+        [pix[o], pix[o + 1], pix[o + 2]]
+    };
+    let want = [
+        ("oben links (rot)", w / 4, h / 4, [255, 0, 0]),
+        ("oben rechts (gruen)", 3 * w / 4, h / 4, [0, 255, 0]),
+        ("unten links (blau)", w / 4, 3 * h / 4, [0, 0, 255]),
+        ("unten rechts (weiss)", 3 * w / 4, 3 * h / 4, [255, 255, 255]),
+        ("Mitte (gelb, eigener Flush)", w / 2, h / 2, [255, 255, 0]),
+        ("Ecke (nicht geflusht, muss rot bleiben)", 4, 4, [255, 0, 0]),
+    ];
+    for (what, x, y, rgb) in want {
+        let got = at(x, y);
+        if got != rgb {
+            bail!("Pixel {what} bei ({x},{y}) ist {got:?}, erwartet {rgb:?}");
+        }
+    }
+    Ok(())
 }
 
 fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool, kvm: bool, test: bool) -> Result<Command> {
@@ -560,7 +669,11 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
                 // gateway offline; `guestfwd` runs `cat` as a TCP echo server at
                 // 10.0.2.100:9, so the driver can do a real, offline TCP exchange.
                 .args(["-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:9-cmd:cat"])
-                .args(["-device", "virtio-net-pci,netdev=net0"]);
+                .args(["-device", "virtio-net-pci,netdev=net0"])
+                // A virtio-gpu display (since 0.51) for the user-space display
+                // driver. Without -display it still has a screen QEMU can
+                // photograph (QMP screendump, see run_captured).
+                .args(["-device", "virtio-gpu-pci,id=gpu0"]);
             if test {
                 cmd.args([
                     "-device",
@@ -598,6 +711,7 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
                 .args(["-device", "virtio-blk-pci,drive=disk1"])
                 .args(["-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:9-cmd:cat"])
                 .args(["-device", "virtio-net-pci,netdev=net0"])
+                .args(["-device", "virtio-gpu-pci,id=gpu0"])
                 .args(["-serial", "stdio", "-no-reboot", "-display", "none"])
                 .args(["-semihosting-config", "enable=on,target=native"]);
             if !test {
@@ -610,6 +724,12 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
         Arch::Riscv64 => {
             bail!("QEMU launch for {:?} not yet implemented", arch);
         }
+    }
+    if test {
+        // QMP for the screenshot of the test picture.
+        let sock = qmp_socket(workspace, arch);
+        let _ = fs_err::remove_file(&sock);
+        cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", sock.display()));
     }
     if gdb {
         cmd.args(["-s", "-S"]);

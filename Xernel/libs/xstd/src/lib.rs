@@ -12,6 +12,7 @@
 //! codes, `Error` grows with it.
 
 pub mod blk;
+pub mod gpu;
 pub mod heap;
 pub mod names;
 pub mod net;
@@ -62,6 +63,68 @@ pub mod io {
         // SAFETY: (ptr, len) describe a live, writable slice.
         let r = unsafe { syscall3(nr::READ_NB, 0, buf.as_mut_ptr() as u64, buf.len() as u64) };
         check(r).map(|n| n as usize)
+    }
+
+    /// A log line put together first and written with ONE `write` (since
+    /// 0.51): several processes print at the same time, and a line written
+    /// in pieces gets torn apart by the others. Too long a line is cut.
+    pub struct Line {
+        buf: [u8; 256],
+        n: usize,
+    }
+
+    impl Line {
+        pub const fn new() -> Self {
+            Self { buf: [0; 256], n: 0 }
+        }
+
+        pub fn str(&mut self, s: &str) -> &mut Self {
+            self.bytes(s.as_bytes())
+        }
+
+        pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
+            let k = b.len().min(self.buf.len() - self.n);
+            self.buf[self.n..self.n + k].copy_from_slice(&b[..k]);
+            self.n += k;
+            self
+        }
+
+        /// `v` in decimal.
+        pub fn num(&mut self, mut v: u64) -> &mut Self {
+            let mut d = [0u8; 20];
+            let mut i = d.len();
+            loop {
+                i -= 1;
+                d[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            self.bytes(&d[i..])
+        }
+
+        /// An IPv4 address, dotted.
+        pub fn ip(&mut self, ip: [u8; 4]) -> &mut Self {
+            for (i, b) in ip.iter().enumerate() {
+                if i > 0 {
+                    self.str(".");
+                }
+                self.num(u64::from(*b));
+            }
+            self
+        }
+
+        /// Write the line to `STDOUT`.
+        pub fn print(&self) {
+            let _ = write(STDOUT, &self.buf[..self.n]);
+        }
+    }
+
+    impl Default for Line {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 }
 
@@ -453,6 +516,40 @@ pub mod hw {
     pub fn ioport_derive(src: u64, dst: u64, base: u16, count: u16) -> Result<()> {
         // SAFETY: no pointers.
         check(unsafe { syscall6(nr::IOPORT_DERIVE, src, dst, u64::from(base), u64::from(count), 0, 0) }).map(|_| ())
+    }
+
+    /// Map device memory `[phys, phys + len)` uncached into the caller; needs
+    /// an `IoMem` cap covering it. Returns the virtual address of `phys`.
+    pub fn iomap(phys: u64, len: u64) -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::IOMAP, phys, len, 0) })
+    }
+
+    /// Put an `IoMem` cap for `[base, base + len)` (page-aligned) into `dst`,
+    /// derived from the `IoMem` cap in `src` (since 0.51).
+    pub fn iomem_derive(src: u64, dst: u64, base: u64, len: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall6(nr::IOMEM_DERIVE, src, dst, base, len, 0, 0) }).map(|_| ())
+    }
+
+    /// Physical address of the frame named by the `Frame` cap in `slot`, for
+    /// a device to read or write it (since 0.51). Needs device authority.
+    pub fn frame_phys(slot: u64) -> Result<u64> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::FRAME_PHYS, slot, 0, 0) })
+    }
+
+    /// PCI command register bits (since 0.51).
+    pub const PCI_CMD_IO: u64 = 1;
+    pub const PCI_CMD_MEM: u64 = 2;
+    pub const PCI_CMD_BUS_MASTER: u64 = 4;
+
+    /// Set I/O decoding, memory decoding and bus mastering of `bus:dev.func`
+    /// to `bits`. Needs a cap for one of the device's BARs. Returns the old
+    /// command register.
+    pub fn pci_command(bus: u64, dev: u64, func: u64, bits: u64) -> Result<u32> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall6(nr::PCI_COMMAND, bus, dev, func, bits, 0, 0) }).map(|v| v as u32)
     }
 }
 

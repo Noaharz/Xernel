@@ -307,6 +307,27 @@ pub const SYS_TOKEN_NEW: u64 = 64;
 /// answer cannot be about a successor.
 pub const SYS_TOKEN_STATUS: u64 = 65;
 
+/// `IOMEM_DERIVE(src_slot, dst_slot, base, len) -> 0` — a new `IoMem` cap
+/// for a page-aligned sub-range of the one in `src_slot` (since 0.51): the
+/// MMIO counterpart of `IOPORT_DERIVE`. A parent hands a driver exactly its
+/// device's register BAR, not the whole PCI memory window.
+pub const SYS_IOMEM_DERIVE: u64 = 66;
+
+/// `FRAME_PHYS(frame_slot) -> phys` — the physical address of the memory
+/// named by the `Frame` cap in `frame_slot` (since 0.51). Only for processes
+/// that hold device authority (an `IoMem` or `IoPort` cap): a driver can then
+/// let its device read a frame it shares with clients (zero-copy). Without a
+/// device a physical address is of no use, only a leak of the memory layout.
+pub const SYS_FRAME_PHYS: u64 = 67;
+
+/// `PCI_COMMAND(bus, dev, func, bits) -> old` — set bits 0..2 of the PCI
+/// command register (I/O decoding, memory decoding, bus master) of a device
+/// to `bits` (since 0.51). Allowed only if the caller's caps already cover
+/// one of the device's BARs: who may drive a device may switch it on and
+/// off. All other config space stays read-only to user space — a free
+/// config write could move a BAR over RAM. Returns the old command value.
+pub const SYS_PCI_COMMAND: u64 = 68;
+
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
 // drift apart — a mismatch is a compile error, not a wrong syscall at runtime.
@@ -343,15 +364,18 @@ const _: () = {
     assert!(SYS_REALTIME == nr::REALTIME && SYS_REALTIME_SET == nr::REALTIME_SET);
     assert!(SYS_SEND_TIMEOUT == nr::SEND_TIMEOUT);
     assert!(SYS_TOKEN_NEW == nr::TOKEN_NEW && SYS_TOKEN_STATUS == nr::TOKEN_STATUS);
+    assert!(SYS_IOMEM_DERIVE == nr::IOMEM_DERIVE && SYS_FRAME_PHYS == nr::FRAME_PHYS);
+    assert!(SYS_PCI_COMMAND == nr::PCI_COMMAND);
 };
 
 // The DMA window [0x6000_0000, 0x7000_0000) and the shared-frame window
 // [0x7000_0000, 0x8000_0000) are handed out per address space (since 0.40;
 // until then one global counter, so every process's mappings used up the
 // window for all of them). See `process::current_take_va`.
-/// Upper bound on a single shared-frame allocation (256 KiB = 64 pages), so a
-/// bogus page count can't exhaust RAM in one call.
-const MAX_SHARED_PAGES: u64 = 64;
+/// Upper bound on a single shared-frame allocation (8 MiB = 2048 pages since
+/// 0.51, enough for a frame buffer; 256 KiB before), so a bogus page count
+/// can't exhaust RAM in one call. The Untyped budget bounds the total.
+const MAX_SHARED_PAGES: u64 = 2048;
 
 // sysinfo keys.
 const INFO_RAM_TOTAL: u64 = 0;
@@ -367,7 +391,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.50.1";
+const KERNEL_VERSION: &str = "0.51.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -411,6 +435,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_SEND_TIMEOUT => sys_send(args[0], args[1], args[2], args[3]),
         SYS_TOKEN_NEW => sys_token_new(args[0]),
         SYS_TOKEN_STATUS => sys_token_status(args[0]),
+        SYS_IOMEM_DERIVE => sys_iomem_derive(args[0], args[1], args[2], args[3]),
+        SYS_FRAME_PHYS => sys_frame_phys(args[0]),
+        SYS_PCI_COMMAND => sys_pci_command(args[0], args[1], args[2], args[3]),
         SYS_RECV => sys_recv(args[0], args[1], args[2]),
         SYS_SPAWN => crate::process::spawn(args[0], args[1]).unwrap_or(u64::MAX),
         SYS_SIGNAL => sys_signal(args[0], args[1]),
@@ -1262,6 +1289,81 @@ fn sys_ioport_derive(src_slot: u64, dst_slot: u64, base: u64, count: u64) -> u64
     } else {
         u64::MAX
     }
+}
+
+fn sys_iomem_derive(src_slot: u64, dst_slot: u64, base: u64, len: u64) -> u64 {
+    let Some(src) = crate::process::current_cap_get(src_slot as usize) else {
+        return u64::MAX;
+    };
+    // Page-aligned: IOMAP maps whole pages, so a derived cap that ended
+    // inside a page would still let its holder reach the rest of it.
+    let aligned = len > 0 && base % PAGE == 0 && len % PAGE == 0;
+    if !aligned || !src.authorizes_mmio(base, len) {
+        println!("[cap] DENY iomem_derive {base:#x}+{len:#x} (not page-aligned inside the source IoMem cap)");
+        return u64::MAX;
+    }
+    if crate::process::current_cap_install(dst_slot as usize, CapEntry::io_mem(base, len)) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_frame_phys(frame_slot: u64) -> u64 {
+    let Some((phys, _pages)) = crate::process::current_frame_cap(frame_slot as usize) else {
+        return u64::MAX;
+    };
+    if !crate::process::current_has_device_cap() {
+        println!("[cap] DENY frame_phys (no IoMem/IoPort capability)");
+        return u64::MAX;
+    }
+    phys
+}
+
+/// Does the caller's CSpace cover one of the BARs of `bus:dev.func`?
+fn covers_a_bar(bus: u8, dev: u8, func: u8) -> bool {
+    let mut i = 0u8;
+    while i < 6 {
+        let off = 0x10 + 4 * i;
+        let v = arch::pci_config_read(bus, dev, func, off);
+        if v & 1 == 1 {
+            let port = (v & 0xFFFC) as u16;
+            if port != 0 && crate::process::current_authorizes_port(port, 1) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        let is64 = (v >> 1) & 3 == 2;
+        let mut addr = u64::from(v & !0xF);
+        if is64 && i < 5 {
+            addr |= u64::from(arch::pci_config_read(bus, dev, func, off + 4)) << 32;
+        }
+        if addr != 0 && crate::process::current_authorizes_mmio(addr, 1) {
+            return true;
+        }
+        i += if is64 { 2 } else { 1 };
+    }
+    false
+}
+
+fn sys_pci_command(bus: u64, dev: u64, func: u64, bits: u64) -> u64 {
+    let (Ok(b), Ok(d), Ok(f)) = (u8::try_from(bus), u8::try_from(dev), u8::try_from(func)) else {
+        return u64::MAX;
+    };
+    if d >= 32 || f >= 8 || bits > 7 || arch::pci_config_read(b, d, f, 0) & 0xFFFF == 0xFFFF {
+        return u64::MAX;
+    }
+    if !covers_a_bar(b, d, f) {
+        println!("[cap] DENY pci_command {b}:{d}.{f} (no capability for any of its BARs)");
+        return u64::MAX;
+    }
+    // Command is the low half of dword 1; the high half (status) has
+    // write-1-to-clear bits: write zeros there to leave it untouched.
+    let old = arch::pci_config_read(b, d, f, 4) & 0xFFFF;
+    let new = (old & !7) | bits as u32;
+    arch::pci_config_write(b, d, f, 4, new);
+    u64::from(old)
 }
 
 fn sys_token_new(dst_slot: u64) -> u64 {

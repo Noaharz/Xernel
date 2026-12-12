@@ -380,6 +380,11 @@ pub fn pci_config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     pci::config_read(bus, dev, func, offset)
 }
 
+/// Write a 32-bit PCI config-space dword (only `PCI_COMMAND` uses it).
+pub fn pci_config_write(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
+    pci::config_write(bus, dev, func, offset, value);
+}
+
 /// Map one page of device MMIO (uncached) into the CURRENT (active) address
 /// space. Idempotent. Returns `false` on failure.
 pub fn map_user_device(virt: u64, phys: u64) -> bool {

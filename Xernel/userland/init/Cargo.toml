@@ -11,3 +11,7 @@ name = "init"
 path = "src/main.rs"
 test = false
 bench = false
+
+[dependencies]
+xstd = { path = "../../libs/xstd" }
+xdriver = { path = "../../libs/xdriver" }

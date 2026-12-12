@@ -10,7 +10,7 @@ mod x86_64;
 pub use self::x86_64::{
     boot_unix_time, start_secondary_cpus, cpu_id, send_wake_ipi, vspace_kernel, clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, enter_user_arg, exit, idle_once, set_tls, halt_forever, hhdm_offset, init, init_module,
     framebuffer_info, init_syscalls, init_thread_stack, keyboard_read, keyboard_read_nb,
-    keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name, cmdline,
+    keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name, cmdline, pci_config_write,
     paging_selftest, pci_config_read, port_in, PCI_IO_WINDOW, PCI_MMIO_WINDOW,
     port_out, serial_write, set_kernel_stack, switch_context, tick_ns, timer_ticks, unmap_user, usable_regions,
     user_phys, user_range_ok, vspace_alloc_map, vspace_current, vspace_map, vspace_new,
@@ -26,7 +26,7 @@ mod aarch64;
 pub use self::aarch64::{
     boot_unix_time, start_secondary_cpus, cpu_id, send_wake_ipi, vspace_kernel, clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, enter_user_arg, exit, idle_once, set_tls, halt_forever, hhdm_offset, init, init_module,
     framebuffer_info, init_syscalls, init_thread_stack, keyboard_read, keyboard_read_nb,
-    keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name, cmdline,
+    keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name, cmdline, pci_config_write,
     paging_selftest, pci_config_read, port_in, PCI_IO_WINDOW, PCI_MMIO_WINDOW,
     port_out, serial_write, set_kernel_stack, switch_context, tick_ns, timer_ticks, unmap_user, usable_regions,
     user_phys, user_range_ok, vspace_alloc_map, vspace_current, vspace_map, vspace_new,
@@ -42,7 +42,7 @@ mod riscv64;
 pub use self::riscv64::{
     boot_unix_time, start_secondary_cpus, cpu_id, send_wake_ipi, vspace_kernel, clock_ns, clock_resolution_ns, cpu_count, cpu_name, enable_interrupts, enter_user, enter_user_arg, exit, idle_once, set_tls, halt_forever, hhdm_offset, init, init_module,
     framebuffer_info, init_syscalls, init_thread_stack, keyboard_read, keyboard_read_nb,
-    keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name, cmdline,
+    keyboard_selftest, map_user, map_user_device, module_by_index, module_count, module_name, cmdline, pci_config_write,
     paging_selftest, pci_config_read, port_in, PCI_IO_WINDOW, PCI_MMIO_WINDOW,
     port_out, serial_write, set_kernel_stack, switch_context, tick_ns, timer_ticks, unmap_user, usable_regions,
     user_phys, user_range_ok, vspace_alloc_map, vspace_current, vspace_map, vspace_new,

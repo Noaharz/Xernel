@@ -44,7 +44,7 @@ const PCI_MMIO_LEN: u64 = arch::PCI_MMIO_WINDOW.1;
 /// DMA-allocation budget granted to the root driver task as an `Untyped`
 /// capability. Generous enough for real virtqueue/request buffers (tens of KiB),
 /// but bounded — a driver cannot pin unbounded physical memory for DMA.
-const DMA_BUDGET: u64 = 4 * 1024 * 1024;
+const DMA_BUDGET: u64 = 16 * 1024 * 1024;
 /// CNode slots holding the two `Endpoint` capabilities every process is seeded
 /// with: endpoint 0 (slot 3) carries requests from a client to a service, and
 /// endpoint 1 (slot 4) carries the service's replies back. A request/reply pair
@@ -363,6 +363,13 @@ pub fn current_authorizes_mmio(phys: u64, len: u64) -> bool {
     guard
         .as_ref()
         .is_some_and(|s| s.procs[s.lead()].caps.authorizes_mmio(phys, len))
+}
+
+/// Does the current process hold any device authority (an `IoMem` or
+/// `IoPort` cap)? Gates `FRAME_PHYS`.
+pub fn current_has_device_cap() -> bool {
+    let guard = SCHED.lock();
+    guard.as_ref().is_some_and(|s| s.procs[s.lead()].caps.has_device_cap())
 }
 
 /// Charge `amount` bytes against the current process's `Untyped` budget,

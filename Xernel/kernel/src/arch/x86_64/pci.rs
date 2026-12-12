@@ -28,6 +28,24 @@ pub fn config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     }
 }
 
+/// Write a 32-bit dword to the PCI configuration space of `bus:dev.func` at
+/// the dword-aligned byte `offset`.
+pub fn config_write(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
+    let address = 0x8000_0000u32
+        | (u32::from(bus) << 16)
+        | (u32::from(dev) << 11)
+        | (u32::from(func) << 8)
+        | (u32::from(offset) & 0xFC);
+    // SAFETY: configuration mechanism #1; the caller (sys_pci_command) only
+    // ever writes the command register of a device it was allowed to drive.
+    unsafe {
+        let mut addr = Port::<u32>::new(CONFIG_ADDRESS);
+        let mut data = Port::<u32>::new(CONFIG_DATA);
+        addr.write(address);
+        data.write(value);
+    }
+}
+
 /// Read `size` (1/2/4) bytes from an I/O port. Privileged, so the kernel does it
 /// for a user-space driver (e.g. a legacy virtio device's I/O BAR).
 ///

@@ -1,0 +1,243 @@
+================================================================================
+0.51.0 — GRAFIKTREIBER IM USER-SPACE: MODERNES VIRTIO UND VIRTIO-GPU
+================================================================================
+
+Zeitraum:      2026-12-12
+Ergebnis:      Xernel hat einen Grafiktreiber. drivers/gpu betreibt ein
+               virtio-gpu-Geraet als eigener Prozess und bedient den
+               Bildschirm als Dienst "gpu".
+               - Ein Client bekommt den Bildspeicher als geteilten Frame,
+                 zeichnet direkt hinein und zeigt Rechtecke per Flush.
+               - Darunter liegt ein allgemeiner moderner virtio-PCI-Transport
+                 in libs/xdriver, auf dem auch Audio (virtio-sound) aufsetzen
+                 wird.
+               - Drei neue Kernel-Primitive: IOMEM_DERIVE (66),
+                 FRAME_PHYS (67) und PCI_COMMAND (68).
+               - Der Boot-Test photographiert den QEMU-Bildschirm und prueft
+                 Pixel.
+
+
+--------------------------------------------------------------------------------
+WARUM DIESE PRIMITIVE
+--------------------------------------------------------------------------------
+
+Audio und GPU hatten keine Treiber. In QEMU (und in virtualisierten
+Umgebungen) sind das virtio-gpu und virtio-sound. Beide gibt es nur als
+"moderne" virtio-Geraete (virtio 1.x). Sie haben keine I/O-Ports wie der
+Block- und der Netztreiber, sondern ein Register-BAR im PCI-Speicher, das
+ueber PCI-Capabilities beschrieben ist.
+
+Damit ein solcher Treiber in Ring 3 laeuft, ohne mehr zu duerfen als sein
+Geraet, fehlten drei Dinge.
+
+1. IOMEM_DERIVE(src, dst, base, len) (66)
+   Das Gegenstueck zu IOPORT_DERIVE fuer Speicher. Der Root hielt nur
+   eine IoMem-Cap fuer das ganze PCI-Speicherfenster. Haette er sie einem
+   Treiber gegeben, haette der jedes Geraet erreicht. Jetzt leitet er
+   genau das Register-BAR ab.
+   - Nur seitenweise, weil IOMAP ganze Seiten abbildet. Eine Cap, die
+     mitten in einer Seite endet, wuerde den Rest der Seite doch
+     freigeben.
+   - Nur enger: der neue Bereich muss ganz in der Quelle liegen.
+
+2. FRAME_PHYS(frame_slot) (67)
+   Ein Bildspeicher mit 1280x800 Punkten hat 4 MB. Der Client soll
+   hineinzeichnen und das Geraet soll ihn lesen, ohne dass der Treiber
+   jedes Bild kopiert. Der Treiber legt dafuer einen Frame an
+   (FRAME_ALLOC: zusammenhaengend, teilbar) und fragt dessen physische
+   Adresse ab, um sie dem Geraet zu nennen.
+   - Gesperrt: nur Prozesse mit Geraete-Autoritaet (eine IoMem- oder
+     IoPort-Cap) bekommen eine Antwort. Ohne Geraet ist eine physische
+     Adresse nur ein Leck ueber das Speicherlayout.
+   - Dazu: FRAME_ALLOC darf bis 2048 Seiten (8 MiB) statt 64, und der
+     Root hat 16 statt 4 MiB Budget. Die Grenze bleibt das Budget.
+
+3. PCI_COMMAND(bus, dev, func, bits) (68)
+   Setzt die Bits 0-2 des Befehlsregisters: I/O-Dekodierung,
+   Speicher-Dekodierung, Bus-Master.
+   - Die Firmware laesst Bus-Mastering fuer moderne virtio-Geraete aus.
+     Auf x86 (SeaBIOS) stand das Register auf 0x103: I/O, Speicher und
+     SERR an, Bus-Master aus.
+   - Erlaubt nur, wenn die Caps des Aufrufers schon eines der BARs des
+     Geraets abdecken: wer ein Geraet betreiben darf, darf es ein- und
+     ausschalten.
+   - Freies Schreiben in den Config-Space gibt es bewusst nicht. Damit
+     koennte man ein BAR ueber RAM legen und jede IoMem-Grenze
+     umgehen.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+libs/xdriver/src/virtio.rs (aus dem Skelett heraus):
+
+  caps(dev, f)         die virtio-PCI-Capabilities (Typ 0x09) durchgehen
+  bar_addr(dev, bar)   Adresse eines Speicher-BARs (auch 64 Bit)
+  register_window(dev) seitenausgerichtetes Fenster vom BAR-Anfang bis
+                       zum Ende des letzten Registerblocks
+  Transport::open      Fenster per IOMAP abbilden, die Bloecke finden
+                       (Common, Notify, Device; nur die Typen 1-4)
+  negotiate(wanted)    Reset, ACK, DRIVER, Merkmale (VERSION_1 Pflicht),
+                       FEATURES_OK
+  queue(idx, max)      Split-Virtqueue in DMA-Speicher; Adressen in die
+                       Common-Konfiguration schreiben, freischalten
+  Queue::submit_wait   eine Kette einreichen, Notify schreiben, den
+                       Used-Ring abfragen (noch keine Interrupts)
+
+drivers/gpu (neues Image gpu.elf), mit dieser Autoritaet:
+  - Slot 6: Namensdienst
+  - Slot 7: Budget (4,5 MiB)
+  - Slot 8: die abgeleitete IoMem-Cap
+  - XERNEL_PCI_DEV
+
+Ablauf beim Start:
+  1. PCI_COMMAND (Speicher + Bus-Master), Transport oeffnen.
+  2. Selbstpruefung: die Seite nach dem eigenen Fenster muss IOMAP
+     verweigern.
+  3. GET_DISPLAY_INFO liefert die Groesse.
+  4. FRAME_ALLOC fuer den Bildspeicher, dann FRAME_PHYS.
+  5. RESOURCE_CREATE_2D (B8G8R8X8, also 0x00RRGGBB), ATTACH_BACKING (der
+     Frame selbst), SET_SCANOUT.
+  6. Als "gpu" anmelden.
+
+Protokoll xstd::gpu:
+  OP_SESSION       ergibt ein Cap mit Badge
+  OP_INFO          ergibt width << 32 | height
+  OP_ATTACH_FRAME  ergibt den Bildspeicher als Frame-Cap
+  OP_FLUSH         x, y, w, h; der Treiber schickt TRANSFER_TO_HOST_2D und
+                   RESOURCE_FLUSH fuer genau dieses Rechteck
+Der Client heisst xstd::gpu::Display (open, pixels, flush).
+
+init:
+  - gpu_start: findet virtio-gpu (0x1050) und berechnet das Fenster mit
+    xdriver.
+  - Es leitet die IoMem-Cap ab und prueft die Gegenfaelle: eine Seite
+    breiter und schief abgeleitet muessen beide verweigert werden.
+  - Dann startet es den Treiber und liest das Befehlsregister zurueck.
+  - Ohne GPU startet das System genauso; dann wird nur uebersprungen.
+  - gpu_demo zeichnet das Testbild:
+      - vier Flaechen rot, gruen, blau, weiss;
+      - ein gelbes Quadrat, einzeln geflusht;
+      - eine magentafarbene Ecke, gezeichnet, aber NIE geflusht.
+    Am Ende druckt es "[gpu-test] Testbild steht".
+
+xtask:
+  - QEMU bekommt -device virtio-gpu-pci,id=gpu0 (beide Architekturen),
+    im Test zusaetzlich einen QMP-Socket.
+  - Sobald die Markierung in der Ausgabe erscheint, ruft xtask
+    screendump fuer gpu0 auf, waehrend der Gast weiterlaeuft.
+  - Danach prueft es Pixel in der Aufnahme: die vier Flaechen, das gelbe
+    Quadrat und die Ecke, die rot geblieben sein muss.
+  - Fehlt die Markierung oder stimmt ein Pixel nicht, ist der Test rot.
+
+Nebenbei: xstd::io::Line. Mehrere Prozesse schreiben gleichzeitig auf die
+Konsole. Seit der Grafiktreiber direkt nach dem Netz-Server startet, riss
+init die Bereit-Zeile des Netz-Servers auseinander (auf ARM). Die Zeile
+"Fehlerinjektion: jedes 7. ..." stand dann nicht mehr am Stueck in der
+Ausgabe, und xtask meldete FAILED, obwohl die Injektion lief.
+Bereit-Zeilen werden jetzt zuerst ganz zusammengesetzt und mit einem
+einzigen write geschrieben.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+   Grafiktreiber (gpu.elf): Image 2, Geraet an PCI-Platz 5,
+     Registerfenster 0xfe00c000 + 16 KiB
+  [cap] DENY iomem_derive 0xfe00c000+0x5000 (not page-aligned inside the
+        source IoMem cap)
+  [cap] DENY iomem_derive 0xfe00c008+0x1000 (not page-aligned inside the
+        source IoMem cap)
+  [cap] DENY iomap phys 0xfe010000 (no IoMem capability)
+     Befehlsregister des Geraets jetzt 0x0106 (Speicher + Bus-Master an)
+  [gpu] bereit als "gpu": PCI-Platz 5, 1280x800, Bus-Master eingeschaltet
+        (war aus, Befehlsregister vorher 259), fremder Speicher verweigert
+  [gpu-test] Testbild steht (1280x800, vier Flaechen, gelbes Quadrat
+             einzeln geflusht, Rechteck ausserhalb abgewiesen)
+  [Grant-Kind] FRAME_PHYS ohne Geraete-Cap: [cap] DENY frame_phys ...
+  [Grant-Kind] PCI_COMMAND fuer fremdes Geraet: [cap] DENY pci_command
+               0:5.0 (no capability for any of its BARs)
+  xtask: Start 1: Bildschirm-Aufnahme von virtio-gpu zeigt das Testbild
+  xtask: boot-test PASSED
+
+Auf AArch64 stand das Befehlsregister schon auf 6 (Speicher +
+Bus-Master), weil die UEFI-Firmware das Geraet selbst benutzt hatte.
+
+Die Aufnahme, verkleinert und angesehen: vier Flaechen, das gelbe
+Quadrat in der Mitte, oben links KEIN Magenta.
+
+Gegenproben:
+  - init flusht nach der Magenta-Ecke den ganzen Bildschirm statt nur
+    des Quadrats:
+      Error: boot-test FAILED (Start 1: Bildschirm)
+        Pixel Ecke (nicht geflusht, muss rot bleiben) bei (4,4) ist
+        [255, 0, 255], erwartet [255, 0, 0]
+  - Der Treiber schaltet Bus-Master nicht ein, nur Speicher:
+      Befehlsregister des Geraets jetzt 0x0102 — Bus-Master/Speicher AUS,
+      FEHLER
+      FAILED
+
+Ein Irrtum auf dem Weg, festgehalten: der erste Entwurf dieser
+Gegenprobe verliess sich darauf, dass das Geraet ohne Bus-Master nicht
+per DMA arbeitet. Der Lauf war aber GRUEN. QEMU leitet virtio-DMA
+ohne VIRTIO_F_IOMMU_PLATFORM direkt in den Speicher und prueft das Bit
+nicht. Echte Hardware und eine IOMMU tun das sehr wohl. Darum liest init
+das Befehlsregister zurueck; diese Pruefung ist auch in QEMU aussagekraeftig.
+
+Ein zweiter Fehler auf dem Weg: Transport::open wertete alle
+virtio-Capabilities aus. Typ 5 (PCI-Config-Zugang) nennt ein BAR, das
+virtio-gpu nicht hat. Darum gab es zunaechst "Registerbloecke
+unvollstaendig". Jetzt werden nur die Typen 1-4 ausgewertet.
+
+Laeufe: x86_64 mit 2 und 4 Kernen PASSED, AArch64 PASSED.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+  - Nur virtio-gpu. Das ist der Treiber fuer QEMU und virtualisierte
+    Umgebungen. Fuer echte Grafikkarten (Intel, AMD, NVIDIA) gibt es
+    keinen Treiber; auf echter Hardware bleibt der Limine-Framebuffer
+    (FB_INFO).
+  - Nur 2D: keine 3D-Beschleunigung (virgl/Venus), kein Cursor
+    (cursorq), kein Moduswechsel, nur der erste Bildschirm, keine
+    EDID-Auswertung.
+  - Keine Komposition: jede Sitzung sieht denselben Bildspeicher. Ein
+    Display-Server (servers/disp) als einziger Client fehlt noch.
+  - Keine Interrupts: der Treiber fragt den Used-Ring ab, mit einer
+    Anfrage zur Zeit.
+  - Die 1280x800 von QEMU kosten 4 MB Budget. Groessere Bildschirme
+    brauchen mehr: bis 8 MiB pro Frame, mehr nicht.
+  - PCI_COMMAND erkennt "eigenes Geraet" daran, dass eine Cap den
+    BAR-Anfang abdeckt. register_window beginnt darum immer am
+    BAR-Anfang.
+  - Den Pixel-Beweis gibt es nur im Test (Screenshot ueber QMP). Wie die
+    virtio-gpu-Ausgabe im interaktiven Lauf neben der Standard-VGA
+    erscheint, ist ungeprueft.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/syscall.rs         IOMEM_DERIVE, FRAME_PHYS, PCI_COMMAND,
+                                     MAX_SHARED_PAGES 2048, KERNEL_VERSION
+Xernel/kernel/src/process.rs         current_has_device_cap, Root-Budget 16 MiB
+Xernel/kernel/src/cap.rs             CNode::has_device_cap
+Xernel/kernel/src/arch/*/            pci_config_write (x86: CF8/CFC, Arm: ECAM)
+Xernel/libs/xabi/src/nr.rs           Nummern 66-68
+Xernel/libs/xstd/src/lib.rs          hw::iomap/iomem_derive/frame_phys/
+                                     pci_command, io::Line
+Xernel/libs/xstd/src/gpu.rs          neu: Protokoll + Display-Client
+Xernel/libs/xdriver/src/             neu: moderner virtio-Transport
+Xernel/drivers/gpu/                  neu: der Treiber
+Xernel/servers/netstack/src/main.rs  Bereit-Zeile in einem Stueck
+Xernel/userland/init/                gpu_start, gpu_demo, Grant-Kind-
+                                     Pruefungen, Abhaengigkeit xstd/xdriver
+Xernel/xtask/src/main.rs             Geraet, QMP-Screenshot, Pixelpruefung,
+                                     Build/ISO
+Xernel/boot/limine.cfg               Modul gpu.elf
+docs/book/src/status.md, syscalls.md, AGENTS.md

@@ -75,7 +75,8 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
     xstd/          native Rust-API über xabi (io, process, mem, env)
     xlibc/         die C-Bibliothek (seit 0.30): Rust-Staticlib mit C-ABI,
                    eigene Header in include/. Siehe docs/book/src/xlibc.md
-    xdriver        weitere User-Lib (Skelett)
+    xdriver/       Treiber-Bibliothek (seit 0.51): moderner virtio-PCI-
+                   Transport (PCI-Capabilities, Register-BAR, Split-Queue)
   userland/
     init/src/main.rs   DAS GROSSE USERLAND-PROGRAMM (der Root).
                        Startet die Dienste und Treiber, prüft das System; dazu
@@ -95,6 +96,9 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
   drivers/virtio/      der virtio-blk-Treiber (seit 0.41): eigener Prozess,
                        bedient die Daten-Platte als "blk" (Protokoll in
                        libs/xstd/src/blk.rs); vfs legt /data darauf
+  drivers/gpu/         der virtio-gpu-Treiber (seit 0.51): eigener Prozess,
+                       bedient den Bildschirm als "gpu" (Protokoll in
+                       libs/xstd/src/gpu.rs)
   servers/netstack/    der Netz-Server (seit 0.42): virtio-net + ARP/IPv4/
                        ICMP/DHCP/TCP/UDP, Loopback, TCP-Server (seit 0.49),
                        Sockets als "net" (Protokoll in
@@ -180,7 +184,7 @@ Hinweise:
   |---|---|---|
   | 0 | `IoPort` (PCI-I/O-Fenster) | nur pid 0 |
   | 1 | `IoMem` (PCI-MMIO-Fenster) | nur pid 0 |
-  | 2 | `Untyped` (DMA-/Frame-/Stack-Budget, 4 MiB seit 0.43) | nur pid 0 |
+  | 2 | `Untyped` (DMA-/Frame-/Stack-Budget, 16 MiB seit 0.51) | nur pid 0 |
   | 3 | `Endpoint 0` (Anfragen Client→Service) | alle |
   | 4 | `Endpoint 1` (Antworten Service→Client) | alle |
   | 5 | `Notification 0` (Readiness) | alle |
@@ -211,7 +215,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 65).
+     Nimm die nächste freie Nummer (heute zuletzt 68).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -347,10 +351,10 @@ nicht pushen, melden.
   Datei-Service dieselbe Frame-Cap an viele Clients granten. `RECV`/`current_cap_
   install` schlägt fehl, wenn der Ziel-Slot belegt ist — Caps werden nie still
   überschrieben.
-- **Untyped-Budget** (pid 0: 4 MiB seit 0.43) deckt DMA, `FRAME_ALLOC` und
+- **Untyped-Budget** (pid 0: 16 MiB seit 0.51, davor 4 MiB) deckt DMA, `FRAME_ALLOC` und
   Kernel-Stacks (SPAWN/THREAD_CREATE) zusammen ab. Wer zu viel allokiert, bekommt `[cap] DENY … budget exhausted`.
   Die Dienste bekommen ihren Teil per `UNTYPED_SPLIT` (vfs 96 KiB, blk 56 KiB,
-  net 256 KiB seit 0.49). Ein einzelner DMA-Puffer über 1 MiB wird unabhängig vom
+  net 384 KiB seit 0.50, gpu 4,5 MiB seit 0.51). Ein einzelner DMA-Puffer über 1 MiB wird unabhängig vom
   Budget verweigert (Prüfung in `cap_demo`).
 - **Blockieren ist echt (seit 0.23.0).** `RECV`/`WAIT` parken den Prozess
   (`State::Blocked`) und kehren erst zurück, wenn ein `wake` ihn weckt — `SEND`
@@ -409,6 +413,15 @@ nicht pushen, melden.
   I/O-Fenster) weitergeben, sondern per `IOPORT_DERIVE` die Register des
   Geräts ableiten. Auf Arm vergibt die Firmware I/O-Adressen ab **0x0000** —
   Port 0 ist dort ein gültiges Gerät, kein „nicht belegt“.
+- **Moderne virtio-Geräte (seit 0.51):** virtio-gpu (und virtio-sound)
+  haben keine I/O-Ports, nur ein Register-BAR. Der Elternprozess leitet
+  dafür per `IOMEM_DERIVE` eine `IoMem`-Cap ab (`xdriver::virtio::
+  register_window` sagt welche), der Treiber benutzt `xdriver::virtio::
+  Transport`. Nur die virtio-Capabilities 1–4 auswerten (Typ 5 zeigt auf
+  ein BAR, das es nicht geben muss). Der Treiber schaltet sein Gerät per
+  `PCI_COMMAND` ein (Bus-Master). **Achtung:** QEMU lässt virtio-DMA auch
+  ohne Bus-Master-Bit durch — ein Test, der nur „DMA klappt“ prüft,
+  beweist das Bit nicht; init liest darum das Befehlsregister zurück.
 - **Netz-Test mit Paketverlust (seit 0.42, nur im Test seit 0.50.1):**
   `xtask --test` setzt die Kernel-Kommandozeile `net_drop=7`; init liest sie
   (`SYSINFO_STR(2)`) und startet den Netz-Server dann mit

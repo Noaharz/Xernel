@@ -1183,6 +1183,25 @@ fn granted_child() -> ! {
         write(&[c]);
     }
     print("\"\n");
+    // 0.51: the frame's physical address and switching a device on are for
+    // processes with device authority only — this child has none.
+    print("[Grant-Kind] FRAME_PHYS ohne Geraete-Cap: ");
+    if xstd::hw::frame_phys(GRANTED_FRAME_SLOT).is_err() {
+        print("VERWEIGERT (korrekt)\n");
+    } else {
+        print("erlaubt (FEHLER)\n");
+        exit(5);
+    }
+    let gpu = pci_find_virtio_nth(VIRTIO_GPU_ID, 0);
+    if gpu != 0xFF {
+        print("[Grant-Kind] PCI_COMMAND fuer fremdes Geraet: ");
+        if xstd::hw::pci_command(0, gpu, 0, 0).is_err() {
+            print("VERWEIGERT (korrekt)\n");
+        } else {
+            print("erlaubt (FEHLER)\n");
+            exit(6);
+        }
+    }
     exit(0);
 }
 
@@ -1958,6 +1977,149 @@ fn driver_start(label: &str, img_name: &[u8], extra_env: &[u8], devid: u16, nth:
 fn drivers_start() -> bool {
     driver_start("Blocktreiber (virtio.elf)", b"virtio.elf", b"", 0x1001, 1, BLK_PROC_SLOT, BLK_NAMES_BADGE, BLK_BUDGET, b"blk")
         && driver_start("Netz-Server (netstack.elf)", b"netstack.elf", net_env(&mut [0u8; 32]), 0x1000, 0, NET_PROC_SLOT, NET_NAMES_BADGE, NET_BUDGET, b"net")
+        && gpu_start()
+}
+
+// --- Grafik (0.51): virtio-gpu ueber den modernen virtio-Transport ---
+
+const GPU_PROC_SLOT: u64 = 42;
+const GPU_MEM_SLOT: u64 = 43;
+const GPU_TMP_SLOT: u64 = 44;
+const GPU_EP_SLOT: u64 = 45;
+const GPU_FRAME_SLOT: u64 = 46;
+const GPU_NAMES_BADGE: u64 = 7;
+/// The root's IoMem cap: the whole PCI memory window.
+const ROOT_IOMEM_SLOT: u64 = 1;
+/// A 1280x800 frame buffer (4000 KiB) plus queue, command page and the
+/// driver's kernel objects.
+const GPU_BUDGET: u64 = 4608 * 1024;
+const VIRTIO_GPU_ID: u16 = 0x1050;
+
+/// Start the display driver for the first virtio-gpu, if there is one. It
+/// gets an IoMem cap for exactly its device's register window (derived from
+/// the root's, page-aligned), its PCI slot, a name-service cap and budget.
+/// No GPU is no error: a machine without a screen boots all the same.
+fn gpu_start() -> bool {
+    let dev = pci_find_virtio_nth(VIRTIO_GPU_ID, 0);
+    if dev == 0xFF {
+        print(" Grafiktreiber: kein virtio-gpu — uebersprungen\n");
+        return true;
+    }
+    let img = image(b"gpu.elf");
+    let window = xdriver::virtio::register_window(dev);
+    print(" Grafiktreiber (gpu.elf): Image ");
+    print_u64(img);
+    print(", Geraet an PCI-Platz ");
+    print_u64(dev);
+    let Some((base, len)) = window.filter(|_| img != u64::MAX) else {
+        print(" — Image oder Registerfenster FEHLT\n");
+        return false;
+    };
+    print(", Registerfenster 0x");
+    print_hex(base, 8);
+    print(" + ");
+    print_u64(len / 1024);
+    print(" KiB\n");
+    let derived = xstd::hw::iomem_derive(ROOT_IOMEM_SLOT, GPU_MEM_SLOT, base, len).is_ok();
+    // Deriving only narrows, in whole pages: a range one page wider than
+    // the derived cap, and an unaligned one, must be refused.
+    let widened = xstd::hw::iomem_derive(GPU_MEM_SLOT, MINT_TMP_SLOT, base, len + 4096).is_ok();
+    let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
+    let unaligned = xstd::hw::iomem_derive(ROOT_IOMEM_SLOT, MINT_TMP_SLOT, base + 8, 4096).is_ok();
+    let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
+    let mut env = *b"XERNEL_PCI_DEV=00\0\0";
+    env[15] = b'0' + (dev / 10) as u8;
+    env[16] = b'0' + (dev % 10) as u8;
+    let ok = derived
+        && !widened
+        && !unaligned
+        && spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, GPU_PROC_SLOT) != u64::MAX
+        && cap_grant(GPU_PROC_SLOT, GPU_MEM_SLOT, CHILD_PORT_SLOT) == 0
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, MINT_TMP_SLOT, GPU_NAMES_BADGE) == 0
+        && cap_grant(GPU_PROC_SLOT, MINT_TMP_SLOT, CHILD_NAMES_SLOT) == 0
+        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, GPU_BUDGET) == 0
+        && cap_grant(GPU_PROC_SLOT, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
+        && syscall3(SYS_RESUME, GPU_PROC_SLOT, 0, 0) == 0;
+    let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
+    let _ = syscall3(SYS_CAP_DELETE, GPU_MEM_SLOT, 0, 0);
+    // The driver switched its device on (PCI_COMMAND): memory decoding and
+    // bus mastering must now read back as set. (QEMU lets virtio devices
+    // DMA without the bus-master bit; real hardware and an IOMMU do not.)
+    let up = ok && await_name(b"gpu");
+    let cmd = pci_read(0, dev, 0, 4) & 0xFFFF;
+    let enabled = cmd & 6 == 6;
+    print("   Befehlsregister des Geraets jetzt 0x");
+    print_hex(u64::from(cmd), 4);
+    print(if enabled { " (Speicher + Bus-Master an)\n" } else { " — Bus-Master/Speicher AUS, FEHLER\n" });
+    let up = up && enabled;
+    print(if up {
+        "   Grafiktreiber — gestartet (nur sein Registerfenster; breiteres und schiefes Ableiten verweigert)\n"
+    } else {
+        "   Grafiktreiber — FEHLER\n"
+    });
+    up
+}
+
+/// Draw the test picture through the display protocol and show it. xtask
+/// photographs the screen when it sees the marker line and checks pixels:
+/// four quadrants red, green, blue, white; a yellow square in the middle,
+/// flushed on its own; a magenta corner drawn but never flushed (the screen
+/// must still show red there — a flush shows only its rectangle).
+fn gpu_demo() -> bool {
+    if slot_empty(GPU_PROC_SLOT) {
+        return true; // no GPU, nothing to show
+    }
+    let Ok(mut d) = xstd::gpu::Display::open(NAMES_ROOT_SLOT, b"gpu", GPU_TMP_SLOT, GPU_EP_SLOT, GPU_FRAME_SLOT) else {
+        print(" Grafik: Sitzung beim Treiber — FEHLER\n");
+        return false;
+    };
+    let (w, h) = (d.width as usize, d.height as usize);
+    if w < 128 || h < 128 {
+        print(" Grafik: Bildschirm zu klein — FEHLER\n");
+        return false;
+    }
+    {
+        let px = d.pixels();
+        for y in 0..h {
+            for x in 0..w {
+                px[y * w + x] = match (x < w / 2, y < h / 2) {
+                    (true, true) => 0x00FF_0000,
+                    (false, true) => 0x0000_FF00,
+                    (true, false) => 0x0000_00FF,
+                    (false, false) => 0x00FF_FFFF,
+                };
+            }
+        }
+    }
+    let full = d.flush(0, 0, w as u32, h as u32).is_ok();
+    let (sx, sy) = (w / 2 - 32, h / 2 - 32);
+    {
+        let px = d.pixels();
+        for y in sy..sy + 64 {
+            for x in sx..sx + 64 {
+                px[y * w + x] = 0x00FF_FF00;
+            }
+        }
+        for y in 0..16 {
+            for x in 0..16 {
+                px[y * w + x] = 0x00FF_00FF; // drawn, never flushed
+            }
+        }
+    }
+    let square = d.flush(sx as u32, sy as u32, 64, 64).is_ok();
+    // A rectangle reaching past the screen is refused.
+    let outside = d.flush(w as u32 - 10, 0, 20, 10) == Err(xstd::vfs::err::EINVAL);
+    let ok = full && square && outside;
+    if ok {
+        print("[gpu-test] Testbild steht (");
+        print_u64(w as u64);
+        print("x");
+        print_u64(h as u64);
+        print(", vier Flaechen, gelbes Quadrat einzeln geflusht, Rechteck ausserhalb abgewiesen)\n");
+    } else {
+        print(" Grafik: Testbild — FEHLER\n");
+    }
+    ok
 }
 
 /// `SYSINFO_STR(which, buf, len)`.
@@ -2073,7 +2235,10 @@ fn libc_demo() -> bool {
 /// unsaved state yet (ramdisk, in-memory table), so termination is the stop.
 fn services_stop() -> bool {
     let mut ok = true;
-    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, NET_PROC_SLOT, BLK_PROC_SLOT, NAMES_PROC_SLOT] {
+    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, NET_PROC_SLOT, BLK_PROC_SLOT, GPU_PROC_SLOT, NAMES_PROC_SLOT] {
+        if slot == GPU_PROC_SLOT && slot_empty(slot) {
+            continue; // no GPU was there to start
+        }
         if syscall3(SYS_GET_STATUS, slot, 0, 0) == 0 {
             ok &= syscall3(SYS_KILL, slot, 15, 0) == 0;
         }
@@ -2200,10 +2365,11 @@ pub extern "C" fn _start() -> ! {
             // Always stop a started server, even if the test failed — a
             // server left running would hang the boot test instead of failing it.
             let up = services_start();
-            let libc_ok = up && libc_demo();
+            let gpu_ok = up && gpu_demo();
+            let libc_ok = up && gpu_ok && libc_demo();
             let apps_ok = up && run_apps();
             let down = services_stop();
-            if !(up && libc_ok && apps_ok && down) {
+            if !(up && gpu_ok && libc_ok && apps_ok && down) {
                 root_status = 1;
             }
 

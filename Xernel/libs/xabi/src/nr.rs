@@ -71,6 +71,9 @@ pub const REALTIME_SET: u64 = 62;
 pub const SEND_TIMEOUT: u64 = 63;
 pub const TOKEN_NEW: u64 = 64;
 pub const TOKEN_STATUS: u64 = 65;
+pub const IOMEM_DERIVE: u64 = 66;
+pub const FRAME_PHYS: u64 = 67;
+pub const PCI_COMMAND: u64 = 68;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and

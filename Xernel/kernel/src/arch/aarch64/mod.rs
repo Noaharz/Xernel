@@ -419,6 +419,20 @@ pub fn pci_config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     unsafe { (mmu::device_va(addr) as *const u32).read_volatile() }
 }
 
+pub fn pci_config_write(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
+    if bus >= 16 || dev >= 32 || func >= 8 {
+        return;
+    }
+    let addr = PCIE_ECAM
+        + (u64::from(bus) << 20)
+        + (u64::from(dev) << 15)
+        + (u64::from(func) << 12)
+        + u64::from(offset & 0xfc);
+    // SAFETY: inside the ECAM region; only sys_pci_command writes, and only
+    // the command register of a device the caller may drive.
+    unsafe { (mmu::device_va(addr) as *mut u32).write_volatile(value) }
+}
+
 pub fn map_user_device(virt: u64, phys: u64) -> bool {
     mmu::map_user_device(virt, phys)
 }

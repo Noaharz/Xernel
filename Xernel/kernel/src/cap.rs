@@ -244,6 +244,14 @@ impl CNode {
             .any(|cap| cap.authorizes_port(port, size))
     }
 
+    /// Does this CNode hold any device authority (`IoMem` or `IoPort`)?
+    pub fn has_device_cap(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|c| matches!(c.cap_type, CapType::IoMem | CapType::IoPort))
+    }
+
     /// Does this CNode hold any `IoMem` capability authorizing a mapping of the
     /// physical range `[phys, phys+len)`? Consulted by `SYS_IOMAP`.
     pub fn authorizes_mmio(&self, phys: u64, len: u64) -> bool {

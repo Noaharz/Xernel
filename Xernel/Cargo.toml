@@ -14,6 +14,7 @@ members = [
     "servers/disp",
     "servers/pm",
     "drivers/virtio",
+    "drivers/gpu",
     "userland/init",
     "userland/xsh",
 ]

@@ -90,6 +90,7 @@ pub const PCI_MMIO_WINDOW: (u64, u64) = (0, 0);
 pub fn pci_config_read(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> u32 {
     0xFFFF_FFFF
 }
+pub fn pci_config_write(_bus: u8, _dev: u8, _func: u8, _offset: u8, _value: u32) {}
 pub fn map_user_device(_virt: u64, _phys: u64) -> bool {
     false
 }

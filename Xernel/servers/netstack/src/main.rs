@@ -89,15 +89,6 @@ fn log_u64(mut n: u64) {
     let _ = io::write(io::STDOUT, &buf[i..]);
 }
 
-fn log_ip(ip: [u8; 4]) {
-    for (i, b) in ip.iter().enumerate() {
-        if i > 0 {
-            log(".");
-        }
-        log_u64(u64::from(*b));
-    }
-}
-
 fn now_ms() -> u64 {
     time::monotonic_ns().unwrap_or(0) / 1_000_000
 }
@@ -1895,19 +1886,14 @@ pub extern "C" fn _start() -> ! {
         log("[net] Anmeldung beim Namensdienst fehlgeschlagen — Ende\n");
         process::exit(1);
     }
-    log("[net] bereit als \"net\": IP ");
-    log_ip(st.ip);
-    log(" per DHCP, Gateway ");
-    log_ip(st.gw);
-    log(", DNS ");
-    log_ip(st.dns);
-    log(", nur eigene Ports");
+    // One write: init prints the next driver's start at the same time.
+    let mut line = io::Line::new();
+    line.str("[net] bereit als \"net\": IP ").ip(st.ip).str(" per DHCP, Gateway ").ip(st.gw);
+    line.str(", DNS ").ip(st.dns).str(", nur eigene Ports");
     if st.drop_every != 0 {
-        log(", Fehlerinjektion: jedes ");
-        log_u64(u64::from(st.drop_every));
-        log(". Datensegment geht verloren");
+        line.str(", Fehlerinjektion: jedes ").num(u64::from(st.drop_every)).str(". Datensegment geht verloren");
     }
-    log("\n");
+    line.str("\n").print();
 
     let mut m = Msg::new(0);
     let mut next_check = 0;
