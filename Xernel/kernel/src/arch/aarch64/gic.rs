@@ -74,6 +74,7 @@ pub fn init() {
 
     // Distributor: affinity routing on, group 1 enabled.
     w32(GICD, (1 << 4) | (1 << 1) | 1);
+    init_pci_lines();
     init_cpu();
     let first = counter() + interval();
     NEXT.store(first, Ordering::Relaxed);
@@ -167,6 +168,40 @@ pub fn resolution_ns() -> u64 {
 
 pub fn tick_ns() -> u64 {
     if freq() == 0 { 0 } else { TICK_NS }
+}
+
+/// First INTID of the PCI INTx lines on QEMU `virt` (SPI 3–6): device
+/// `slot`, pin `p` (1–4) raises SPI `3 + (slot + p - 1) % 4`, level-triggered
+/// (the board's fixed interrupt map; a device-tree parse would read it).
+pub const PCI_INTID_BASE: u32 = 35;
+pub const PCI_LINES: usize = 4;
+
+/// Set up the SPIs of the PCI lines: group 1, priority 0x80, level,
+/// routed to the CPU with affinity 0, disabled.
+pub fn init_pci_lines() {
+    for line in 0..PCI_LINES as u32 {
+        let id = PCI_INTID_BASE + line;
+        let (n, bit) = (u64::from(id / 32), id % 32);
+        w32(GICD + 0x180 + 4 * n, 1 << bit); // ICENABLER: off
+        w32(GICD + 0x80 + 4 * n, r32(GICD + 0x80 + 4 * n) | (1 << bit)); // group 1
+        let prio = GICD + 0x400 + u64::from(id & !3);
+        let shift = (id & 3) * 8;
+        w32(prio, (r32(prio) & !(0xff << shift)) | (0x80 << shift));
+        let cfg = GICD + 0xC00 + 4 * u64::from(id / 16);
+        w32(cfg, r32(cfg) & !(2 << ((id % 16) * 2))); // level
+        // IROUTER: affinity 0.0.0.0 (64 bit, two halves).
+        w32(GICD + 0x6000 + 8 * u64::from(id), 0);
+        w32(GICD + 0x6004 + 8 * u64::from(id), 0);
+    }
+}
+
+/// Enable or disable a PCI line's SPI.
+pub fn set_pci_masked(line: usize, masked: bool) {
+    if line < PCI_LINES {
+        let id = PCI_INTID_BASE + line as u32;
+        let reg = if masked { 0x180 } else { 0x100 };
+        w32(GICD + reg + 4 * u64::from(id / 32), 1 << (id % 32));
+    }
 }
 
 /// Acknowledge the pending interrupt. Returns its INTID (>= 1020: spurious).

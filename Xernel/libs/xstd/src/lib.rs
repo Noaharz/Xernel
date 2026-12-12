@@ -552,6 +552,23 @@ pub mod hw {
         // SAFETY: no pointers.
         check(unsafe { syscall6(nr::PCI_COMMAND, bus, dev, func, bits, 0, 0) }).map(|v| v as u32)
     }
+
+    /// Attach the interrupt line of PCI device `bus:dev.func` (one we hold a
+    /// BAR cap for) to the notification in `notif_slot`: each interrupt
+    /// signals `bits`. The `IrqHandler` cap goes to `dst_slot`. Returns the
+    /// hardware line (GSI / INTID). After each interrupt the line stays
+    /// masked until [`irq_ack`].
+    pub fn irq_attach(bus: u64, dev: u64, func: u64, notif_slot: u64, bits: u64, dst_slot: u64) -> Result<u32> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall6(nr::IRQ_ATTACH, bus, dev, func, notif_slot, bits, dst_slot) }).map(|v| v as u32)
+    }
+
+    /// The device behind the `IrqHandler` cap in `slot` has been served
+    /// (its line is low again): unmask the line.
+    pub fn irq_ack(slot: u64) -> Result<()> {
+        // SAFETY: no pointers.
+        check(unsafe { syscall3(nr::IRQ_ACK, slot, 0, 0) }).map(|_| ())
+    }
 }
 
 /// Memory shared between processes (`Frame` capabilities).

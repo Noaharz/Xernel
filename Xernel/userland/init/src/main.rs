@@ -349,6 +349,10 @@ fn blk_init(dev: u64) -> Option<Blk> {
         print(" virtio-blk: queue-DMA FEHLER\n");
         return None;
     }
+    // This demo polls: no interrupts from the device (it would hold a
+    // shared INTx line up). VRING_AVAIL_F_NO_INTERRUPT.
+    // SAFETY: avail.flags in our fresh queue memory.
+    unsafe { ((q_va + desc_sz) as *mut u16).write_volatile(1) };
     port_out(io + VIO_QUEUE_PFN, 4, (q_phys >> 12) as u32);
     port_out(io + VIO_STATUS, 1, ST_ACK | ST_DRIVER | ST_DRIVER_OK);
 
@@ -1200,6 +1204,15 @@ fn granted_child() -> ! {
         } else {
             print("erlaubt (FEHLER)\n");
             exit(6);
+        }
+        // 0.53: the same rule for its interrupt (slot 5 = the seeded
+        // notification, slot 60 free).
+        print("[Grant-Kind] IRQ_ATTACH fuer fremdes Geraet: ");
+        if xstd::hw::irq_attach(0, gpu, 0, 5, 1, 60).is_err() {
+            print("VERWEIGERT (korrekt)\n");
+        } else {
+            print("erlaubt (FEHLER)\n");
+            exit(7);
         }
     }
     exit(0);
@@ -2153,6 +2166,26 @@ fn gpu_demo() -> bool {
     ok
 }
 
+/// Drivers wait on interrupts (0.53): every driver that started has an
+/// `IrqHandler`, and the kernel took device interrupts while the screen and
+/// the tone were served. (Which driver slept how often, the drivers say
+/// themselves: "[snd] Ausgabe beendet: n Interrupts".)
+fn irq_check() -> bool {
+    // SYSINFO 14 / 15 (xabi::nr::info::IRQ_HANDLERS / IRQS_TAKEN).
+    let handlers = syscall3(SYS_SYSINFO, 14, 0, 0);
+    let taken = syscall3(SYS_SYSINFO, 15, 0, 0);
+    let want = 1 + u64::from(!slot_empty(GPU_PROC_SLOT)) + u64::from(!slot_empty(SND_PROC_SLOT));
+    let ok = handlers == want && taken > 0;
+    print(" Treiber-Interrupts: ");
+    print_u64(handlers);
+    print(" Handler (erwartet ");
+    print_u64(want);
+    print(": blk, gpu, snd), ");
+    print_u64(taken);
+    print(if ok { " Interrupts genommen\n" } else { " Interrupts genommen — FEHLER\n" });
+    ok
+}
+
 /// A sine oscillator without libm: the phasor (c, s) turns by a fixed
 /// angle per sample and is renormalised so its length cannot drift.
 struct Osc {
@@ -2480,7 +2513,7 @@ pub extern "C" fn _start() -> ! {
             // Always stop a started server, even if the test failed — a
             // server left running would hang the boot test instead of failing it.
             let up = services_start();
-            let gpu_ok = up && gpu_demo() && snd_demo();
+            let gpu_ok = up && gpu_demo() && snd_demo() && irq_check();
             let libc_ok = up && gpu_ok && libc_demo();
             let apps_ok = up && run_apps();
             let down = services_stop();

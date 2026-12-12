@@ -419,6 +419,26 @@ pub fn pci_config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     unsafe { (mmu::device_va(addr) as *const u32).read_volatile() }
 }
 
+/// PCI interrupt lines a user-space driver can attach to (0.53).
+pub const IRQ_LINES: usize = gic::PCI_LINES;
+
+/// The interrupt line of a PCI function, from its interrupt pin (config
+/// 0x3D); only bus 0.
+pub fn irq_pci_line(bus: u8, dev: u8, func: u8) -> Option<usize> {
+    let pin = (pci_config_read(bus, dev, func, 0x3C) >> 8) as u8;
+    (bus == 0 && (1..=4).contains(&pin)).then(|| (usize::from(dev) + usize::from(pin) - 1) % 4)
+}
+
+/// Enable or disable a PCI interrupt line at the GIC.
+pub fn irq_set_masked(line: usize, masked: bool) {
+    gic::set_pci_masked(line, masked);
+}
+
+/// The hardware number of a line (its INTID), for messages.
+pub fn irq_number(line: usize) -> u32 {
+    gic::PCI_INTID_BASE + line as u32
+}
+
 pub fn pci_config_write(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
     if bus >= 16 || dev >= 32 || func >= 8 {
         return;

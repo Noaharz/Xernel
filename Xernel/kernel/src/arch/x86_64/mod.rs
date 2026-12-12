@@ -11,6 +11,7 @@ mod cpu;
 mod framebuffer;
 mod gdt;
 mod idt;
+mod ioapic;
 mod keyboard;
 mod paging;
 mod pci;
@@ -180,6 +181,7 @@ pub fn init_module() -> Option<&'static [u8]> {
 /// window and that may allocate intermediate page-table frames.
 pub fn enable_interrupts() {
     apic::init();
+    ioapic::init();
     keyboard::init();
     x86_64::instructions::interrupts::enable();
 }
@@ -381,6 +383,30 @@ pub fn pci_config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
 }
 
 /// Write a 32-bit PCI config-space dword (only `PCI_COMMAND` uses it).
+/// PCI interrupt lines a user-space driver can attach to (0.53).
+pub const IRQ_LINES: usize = ioapic::PCI_LINES;
+
+/// The interrupt line of a PCI function, from its interrupt pin (config
+/// 0x3D). Only bus 0, whose routing the chipset fixes; `None` if the
+/// function uses no pin.
+pub fn irq_pci_line(bus: u8, dev: u8, func: u8) -> Option<usize> {
+    let pin = (pci_config_read(bus, dev, func, 0x3C) >> 8) as u8;
+    if bus != 0 || !(1..=4).contains(&pin) {
+        return None;
+    }
+    ioapic::pci_line(dev, pin)
+}
+
+/// Mask or unmask a PCI interrupt line at the IO-APIC.
+pub fn irq_set_masked(line: usize, masked: bool) {
+    ioapic::set_masked(line, masked);
+}
+
+/// The hardware number of a line (its GSI), for messages.
+pub fn irq_number(line: usize) -> u32 {
+    ioapic::pci_gsi(line)
+}
+
 pub fn pci_config_write(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
     pci::config_write(bus, dev, func, offset, value);
 }

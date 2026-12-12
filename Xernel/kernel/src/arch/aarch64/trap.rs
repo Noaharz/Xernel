@@ -179,6 +179,16 @@ fn irq(from_user: bool) {
         }
         return;
     }
+    let line = id.wrapping_sub(gic::PCI_INTID_BASE) as usize;
+    if line < gic::PCI_LINES {
+        // A PCI line (0.53): masked until its drivers acknowledge.
+        crate::irq::hardware(line);
+        gic::eoi(id);
+        if from_user {
+            crate::process::preempt();
+        }
+        return;
+    }
     // The wake SGI only ends a `wfi`; the idle loop then looks for work.
     gic::eoi(id);
 }

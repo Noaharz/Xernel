@@ -14,19 +14,12 @@ use x86_64::instructions::interrupts;
 use x86_64::instructions::port::Port;
 use x86_64::structures::idt::InterruptStackFrame;
 
-use super::paging;
 
 /// LAPIC vector the keyboard IRQ is delivered on.
 pub const KEYBOARD_VECTOR: u8 = 0x21;
 
-// QEMU q35 / standard PC IO-APIC MMIO base, and the virtual address we map it
-// to. (A real ACPI MADT parse would discover this; hard-coding is fine for the
-// platforms we target during bring-up.)
-const IOAPIC_PHYS: u64 = 0xFEC0_0000;
-const IOAPIC_VIRT: u64 = 0xffff_9300_0000_0000;
-// Redirection-table registers for GSI 1 (the keyboard line).
-const IOREDTBL1_LOW: u32 = 0x12;
-const IOREDTBL1_HIGH: u32 = 0x13;
+/// The keyboard's GSI (ISA IRQ 1).
+const KEYBOARD_GSI: u32 = 1;
 
 const RING_CAP: usize = 256;
 
@@ -88,25 +81,10 @@ fn translate(scancode: u8) -> Option<u8> {
     }
 }
 
-fn ioapic_write(reg: u32, value: u32) {
-    // SAFETY: IOAPIC MMIO is mapped at IOAPIC_VIRT (uncached). IOREGSEL is at
-    // offset 0, IOWIN at offset 0x10 (4 u32s further).
-    unsafe {
-        let base = IOAPIC_VIRT as *mut u32;
-        base.write_volatile(reg);
-        base.add(4).write_volatile(value);
-    }
-}
-
-/// Map the IO-APIC and unmask the keyboard line, delivering it to
-/// [`KEYBOARD_VECTOR`] on the boot CPU (APIC id 0). Call after the LAPIC is up.
+/// Unmask the keyboard line, delivering it to [`KEYBOARD_VECTOR`] on the
+/// boot CPU (APIC id 0): edge, active-high. Call after `ioapic::init`.
 pub fn init() {
-    paging::map_mmio(IOAPIC_VIRT, IOAPIC_PHYS).expect("map IO-APIC MMIO");
-    // High dword: destination APIC id 0 in bits 24..32.
-    ioapic_write(IOREDTBL1_HIGH, 0);
-    // Low dword: vector, fixed delivery, physical dest, edge, active-high,
-    // unmasked (all those fields are 0 here besides the vector).
-    ioapic_write(IOREDTBL1_LOW, u32::from(KEYBOARD_VECTOR));
+    super::ioapic::route(KEYBOARD_GSI, u32::from(KEYBOARD_VECTOR));
 }
 
 pub extern "x86-interrupt" fn irq_handler(_frame: InterruptStackFrame) {

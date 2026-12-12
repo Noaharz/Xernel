@@ -140,6 +140,10 @@ impl Vq {
         let d = 16 * u64::from(n);
         let used_off = (d + 6 + 2 * u64::from(n) + 4095) & !4095;
         let (va, pa) = hw::dma_alloc(used_off + 6 + 8 * u64::from(n)).ok()?;
+        // This stack polls: the device must not interrupt (a held-up INTx
+        // line would storm whoever shares it). VRING_AVAIL_F_NO_INTERRUPT.
+        // SAFETY: avail.flags in our fresh queue memory.
+        unsafe { ((va + d) as *mut u16).write_volatile(1) };
         hw::port_out(io + VIO_QUEUE_PFN, 4, (pa >> 12) as u32).ok()?;
         Some(Self { desc: va, avail: va + d, used: va + used_off, n, next_avail: 0, seen_used: 0 })
     }

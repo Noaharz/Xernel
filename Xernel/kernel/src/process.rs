@@ -431,6 +431,14 @@ pub fn current_notification_id(slot: usize) -> Option<u64> {
 /// physical base and page count it names (`(phys, pages)`). Backs
 /// `SYS_MAP_FRAME` — a process can only map a frame it has a capability for.
 /// The process named by the `Token` capability in slot `slot` (0.50).
+/// The IRQ handler handle in `slot`, if it holds an `IrqHandler` cap.
+pub fn current_irq_handler(slot: usize) -> Option<u64> {
+    let guard = SCHED.lock();
+    let s = guard.as_ref()?;
+    let c = s.procs[s.lead()].caps.get(slot).ok()?;
+    (c.cap_type == CapType::IrqHandler).then_some(c.object)
+}
+
 pub fn current_token_pid(slot: usize) -> Option<u64> {
     let guard = SCHED.lock();
     let s = guard.as_ref()?;
@@ -608,6 +616,8 @@ static IDLE_KSP: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
 pub fn cpu_loop() -> ! {
     let me = arch::cpu_id();
     loop {
+        // Device interrupts that came in while this CPU idled (0.53).
+        crate::irq::deliver();
         let (next, over) = {
             let mut guard = SCHED.lock();
             match guard.as_mut() {
@@ -1170,6 +1180,7 @@ pub fn leave_kernel() {
 /// give the CPU to the next ready process; back to user mode afterwards.
 pub fn preempt() {
     crate::smp::bkl_lock();
+    crate::irq::deliver();
     yield_now();
     leave_kernel();
 }
@@ -1264,6 +1275,8 @@ pub fn abandon_call() {
 /// endpoints die (receivers and bound notifications are woken). Must be
 /// called without the scheduler lock held.
 fn on_group_death(tgid: u64) {
+    // Its interrupt handlers go first: a line it held masked comes back.
+    crate::irq::owner_died(tgid);
     // Since 0.40 a dead process holds nothing: its whole capability space is
     // emptied here. Reply caps fail their callers; Untyped budget it did not
     // spend goes back to the process it came from (if that one still lives);

@@ -8,9 +8,10 @@
 //! through PCI capabilities and reached through one memory BAR, and the
 //! split virtqueue.
 //!
-//! Still to come: interrupt delivery (`IrqHandler` caps as `Notification`
-//! bits); until then drivers poll. Hot restart stays a first-class concern:
+//! Since 0.53 drivers can wait on their device's interrupt ([`irq`]):
+//! an `IrqHandler` cap turns the line into `Notification` bits. Hot restart stays a first-class concern:
 //! a driver must leave its device so that the next instance can start over
 //! (`Transport::reset`, `hw::pci_command` to stop bus mastering).
 
+pub mod irq;
 pub mod virtio;

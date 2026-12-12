@@ -18,8 +18,10 @@
 //! [`PERIOD`] bytes; each full period is handed to the device on the TX
 //! queue, which gives it back once it has been played. While periods are
 //! out, the next ones are filled — no gaps as long as the client keeps
-//! writing. Completions are polled; there are no interrupt caps yet.
+//! writing. The driver sleeps on the device's interrupt until a period
+//! comes back (since 0.53; polling where no interrupt can be attached).
 
+use xdriver::irq::{Status, Waiter};
 use xdriver::virtio::{Queue, Transport};
 use xstd::hw;
 use xstd::ipc::{self, Msg};
@@ -33,6 +35,9 @@ const SCRATCH: u64 = 10;
 const REPLY: u64 = 11;
 const CLIENT_SLOTS: u64 = 16;
 const MAX_CLIENTS: usize = 4;
+/// Notification and `IrqHandler` cap of the device interrupt (0.53).
+const IRQ_NOTIF: u64 = 12;
+const IRQ_HANDLER: u64 = 13;
 
 const VIRTIO_SND: u32 = 0x1059_1af4;
 
@@ -77,6 +82,7 @@ fn now_ms() -> u64 {
 struct Snd {
     ctl: Queue,
     tx: Queue,
+    w: Waiter,
     /// Control request (offset 0) and response (offset 2048).
     cmd: (u64, u64),
     /// Per period: the xfer header (stream id) at 16*k, the status at
@@ -109,7 +115,7 @@ impl Snd {
             ((self.cmd.0 + RESP_OFF) as *mut u32).write_volatile(0);
         }
         let chain = [(self.cmd.1, 4 * words.len() as u32, false), (self.cmd.1 + RESP_OFF, resp_len, true)];
-        if self.ctl.submit_wait(&chain).is_none() {
+        if self.ctl.submit_wait(&chain, &mut self.w).is_none() {
             return 0;
         }
         // SAFETY: the device has written the response.
@@ -162,7 +168,7 @@ impl Snd {
         }
     }
 
-    /// Wait (polling) until period `next` is free again; false on timeout.
+    /// Wait until period `next` is free again; false on timeout.
     fn wait_free(&mut self) -> bool {
         let deadline = now_ms() + 2000;
         loop {
@@ -170,10 +176,11 @@ impl Snd {
             if self.out[self.next].is_none() {
                 return true;
             }
-            if now_ms() > deadline {
+            let now = now_ms();
+            if now > deadline {
                 return false;
             }
-            process::yield_now();
+            self.w.wait((deadline - now) * 1_000_000);
         }
     }
 
@@ -211,10 +218,11 @@ impl Snd {
             if self.out.iter().all(Option::is_none) {
                 break;
             }
-            if now_ms() > deadline {
+            let now = now_ms();
+            if now > deadline {
                 return false;
             }
-            process::yield_now();
+            self.w.wait((deadline - now) * 1_000_000);
         }
         if self.running {
             self.running = false;
@@ -279,13 +287,18 @@ pub extern "C" fn _start() -> ! {
     let (Some(ctl), Some(tx)) = (t.queue(Q_CONTROL, 8), t.queue(Q_TX, 32)) else {
         fail("Warteschlangen fehlen");
     };
+    // Sleep on the device's interrupt while periods play (polling if
+    // there is none).
+    let w = Waiter::attach(pci, Status::Mmio(t.isr), IRQ_NOTIF, IRQ_HANDLER);
+    ctl.set_interrupts(w.line.is_some());
+    tx.set_interrupts(w.line.is_some());
     t.driver_ok();
     // SAFETY: the device configuration: jacks, streams, chmaps (u32 each).
     let streams = unsafe { ((t.device_cfg + 4) as *const u32).read_volatile() }.min(MAX_STREAMS);
     let (Ok(cmd), Ok(xfer), Ok(ring)) = (hw::dma_alloc(4096), hw::dma_alloc(4096), hw::dma_alloc((PERIODS * PERIOD) as u64)) else {
         fail("kein Speicher fuer Puffer");
     };
-    let mut s = Snd { ctl, tx, cmd, xfer, ring, stream: 0, bytes_per_s: 0, out: [None; PERIODS], next: 0, fill: 0, running: false };
+    let mut s = Snd { ctl, tx, w, cmd, xfer, ring, stream: 0, bytes_per_s: 0, out: [None; PERIODS], next: 0, fill: 0, running: false };
 
     // The first output stream that can do S16 at 48 or 44.1 kHz.
     if streams == 0 || s.ctl(&[R_PCM_INFO, 0, streams, INFO_SIZE], 4 + streams * INFO_SIZE) != S_OK {
@@ -334,7 +347,12 @@ pub extern "C" fn _start() -> ! {
     line.str("[snd] bereit als \"snd\": PCI-Platz ").num(pci).str(", Stream ").num(u64::from(stream));
     line.str(" von ").num(u64::from(streams)).str(", S16 ").num(u64::from(channels)).str(" Kanaele ");
     line.num(u64::from(rate)).str(" Hz, ").num(PERIODS as u64).str(" Perioden zu ").num(PERIOD as u64);
-    line.str(" Bytes, fremder Speicher verweigert\n").print();
+    line.str(" Bytes, fremder Speicher verweigert, ");
+    match s.w.line {
+        Some(l) => line.str("Interrupt ").num(u64::from(l)).str("\n"),
+        None => line.str("ohne Interrupt (Abfrage)\n"),
+    };
+    line.print();
 
     let info = (u64::from(rate) << 16) | (u64::from(channels) << 8) | 16;
     let mut clients: [u64; MAX_CLIENTS] = [0; MAX_CLIENTS];
@@ -399,6 +417,10 @@ pub extern "C" fn _start() -> ! {
             }
             snd::OP_DRAIN => {
                 if s.drain() {
+                    // How the driver waited: on interrupts, not by polling.
+                    let mut l = io::Line::new();
+                    l.str("[snd] Ausgabe beendet: ").num(s.w.interrupts).str(" Interrupts, ");
+                    l.num(s.w.idle).str(" Wartezeiten ohne Interrupt\n").print();
                     0
                 } else {
                     -err::EIO

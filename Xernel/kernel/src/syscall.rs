@@ -328,6 +328,20 @@ pub const SYS_FRAME_PHYS: u64 = 67;
 /// config write could move a BAR over RAM. Returns the old command value.
 pub const SYS_PCI_COMMAND: u64 = 68;
 
+/// `IRQ_ATTACH(bus, dev, func, notif_slot, bits, dst_slot) -> line` — attach
+/// the interrupt line of a PCI device to the `Notification` in `notif_slot`
+/// (since 0.53): when it fires, `bits` are signalled. Allowed, like
+/// `PCI_COMMAND`, only if the caller's caps cover one of the device's BARs.
+/// Installs an `IrqHandler` cap in `dst_slot`; returns the hardware line
+/// (GSI on x86, INTID on Arm). The line stays masked after each interrupt
+/// until every handler on it has called `IRQ_ACK`.
+pub const SYS_IRQ_ATTACH: u64 = 69;
+
+/// `IRQ_ACK(handler_slot) -> 0` — the device behind the `IrqHandler` cap
+/// has been served (it lowered its line): unmask the line once all its
+/// handlers have acknowledged (since 0.53).
+pub const SYS_IRQ_ACK: u64 = 70;
+
 // The numbers above are the ABI. `xabi::nr` is the copy user-space libraries
 // (`xstd`, `xlibc`) build against; this block makes the two impossible to let
 // drift apart — a mismatch is a compile error, not a wrong syscall at runtime.
@@ -366,6 +380,7 @@ const _: () = {
     assert!(SYS_TOKEN_NEW == nr::TOKEN_NEW && SYS_TOKEN_STATUS == nr::TOKEN_STATUS);
     assert!(SYS_IOMEM_DERIVE == nr::IOMEM_DERIVE && SYS_FRAME_PHYS == nr::FRAME_PHYS);
     assert!(SYS_PCI_COMMAND == nr::PCI_COMMAND);
+    assert!(SYS_IRQ_ATTACH == nr::IRQ_ATTACH && SYS_IRQ_ACK == nr::IRQ_ACK);
 };
 
 // The DMA window [0x6000_0000, 0x7000_0000) and the shared-frame window
@@ -391,7 +406,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.52.0";
+const KERNEL_VERSION: &str = "0.53.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -438,6 +453,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> u64 {
         SYS_IOMEM_DERIVE => sys_iomem_derive(args[0], args[1], args[2], args[3]),
         SYS_FRAME_PHYS => sys_frame_phys(args[0]),
         SYS_PCI_COMMAND => sys_pci_command(args[0], args[1], args[2], args[3]),
+        SYS_IRQ_ATTACH => sys_irq_attach(args[0], args[1], args[2], args[3], args[4], args[5]),
+        SYS_IRQ_ACK => sys_irq_ack(args[0]),
         SYS_RECV => sys_recv(args[0], args[1], args[2]),
         SYS_SPAWN => crate::process::spawn(args[0], args[1]).unwrap_or(u64::MAX),
         SYS_SIGNAL => sys_signal(args[0], args[1]),
@@ -1002,6 +1019,8 @@ fn sysinfo(which: u64) -> u64 {
         xabi::nr::info::KERNEL_HEAP_SIZE => crate::mm::heap_size() as u64,
         xabi::nr::info::CPUS_ONLINE => crate::smp::online(),
         xabi::nr::info::CURRENT_CPU => arch::cpu_id() as u64,
+        xabi::nr::info::IRQ_HANDLERS => crate::irq::live_count() as u64,
+        xabi::nr::info::IRQS_TAKEN => (0..arch::IRQ_LINES).map(crate::irq::fired).sum(),
         _ => u64::MAX,
     }
 }
@@ -1327,8 +1346,12 @@ fn covers_a_bar(bus: u8, dev: u8, func: u8) -> bool {
         let off = 0x10 + 4 * i;
         let v = arch::pci_config_read(bus, dev, func, off);
         if v & 1 == 1 {
+            // An I/O BAR (bit 0 set — an unimplemented BAR reads all
+            // zeros). Port 0 is a real address: Arm firmware hands out I/O
+            // space from 0x0000 (until 0.53 it was skipped here, so the
+            // block driver at port 0 could not attach its interrupt).
             let port = (v & 0xFFFC) as u16;
-            if port != 0 && crate::process::current_authorizes_port(port, 1) {
+            if crate::process::current_authorizes_port(port, 1) {
                 return true;
             }
             i += 1;
@@ -1364,6 +1387,46 @@ fn sys_pci_command(bus: u64, dev: u64, func: u64, bits: u64) -> u64 {
     let new = (old & !7) | bits as u32;
     arch::pci_config_write(b, d, f, 4, new);
     u64::from(old)
+}
+
+fn sys_irq_attach(bus: u64, dev: u64, func: u64, notif_slot: u64, bits: u64, dst_slot: u64) -> u64 {
+    let (Ok(b), Ok(d), Ok(f)) = (u8::try_from(bus), u8::try_from(dev), u8::try_from(func)) else {
+        return u64::MAX;
+    };
+    if d >= 32 || f >= 8 || bits == 0 || arch::pci_config_read(b, d, f, 0) & 0xFFFF == 0xFFFF {
+        return u64::MAX;
+    }
+    if !covers_a_bar(b, d, f) {
+        println!("[cap] DENY irq_attach {b}:{d}.{f} (no capability for any of its BARs)");
+        return u64::MAX;
+    }
+    let Some(notification) = crate::process::current_notification_id(notif_slot as usize) else {
+        println!("[cap] DENY irq_attach (no Notification capability in slot {notif_slot})");
+        return u64::MAX;
+    };
+    let Some(line) = arch::irq_pci_line(b, d, f) else {
+        println!("[xernel] irq_attach {b}:{d}.{f}: no interrupt pin, or a line this platform cannot route");
+        return u64::MAX;
+    };
+    let (Some(owner), true) = (crate::process::current_group_pid(), crate::process::current_slot_free(dst_slot as usize)) else {
+        return u64::MAX;
+    };
+    let Some(h) = crate::irq::attach(line, notification, bits, owner) else {
+        return u64::MAX;
+    };
+    let number = arch::irq_number(line);
+    if !crate::process::current_cap_install(dst_slot as usize, CapEntry::irq_handler(h, u64::from(number))) {
+        crate::irq::detach(h);
+        return u64::MAX;
+    }
+    u64::from(number)
+}
+
+fn sys_irq_ack(slot: u64) -> u64 {
+    match crate::process::current_irq_handler(slot as usize) {
+        Some(h) if crate::irq::ack(h) => 0,
+        _ => u64::MAX,
+    }
 }
 
 fn sys_token_new(dst_slot: u64) -> u64 {

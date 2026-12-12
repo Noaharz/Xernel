@@ -44,6 +44,14 @@ pub fn init() {
             idt[super::apic::TIMER_VECTOR]
                 .set_handler_addr(x86_64::VirtAddr::new(super::apic::timer_isr as *const () as u64));
         }
+        // PCI interrupt lines for user-space drivers (0.53): naked entries
+        // of the same shape as the timer's.
+        for (line, isr) in super::ioapic::PCI_ISRS.iter().enumerate() {
+            // SAFETY: each is a valid interrupt entry ending in `iretq`.
+            unsafe {
+                idt[super::ioapic::PCI_VECTOR_BASE + line as u8].set_handler_addr(x86_64::VirtAddr::new(*isr as *const () as u64));
+            }
+        }
         idt[super::apic::SPURIOUS_VECTOR].set_handler_fn(super::apic::spurious_handler);
         idt[super::keyboard::KEYBOARD_VECTOR].set_handler_fn(super::keyboard::irq_handler);
         idt[super::apic::WAKE_VECTOR].set_handler_fn(super::apic::wake_handler);

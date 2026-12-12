@@ -74,6 +74,8 @@ pub const TOKEN_STATUS: u64 = 65;
 pub const IOMEM_DERIVE: u64 = 66;
 pub const FRAME_PHYS: u64 = 67;
 pub const PCI_COMMAND: u64 = 68;
+pub const IRQ_ATTACH: u64 = 69;
+pub const IRQ_ACK: u64 = 70;
 
 /// OR into the `module` argument of `SPAWN`/`SPAWN_ENV`: create the child
 /// suspended. It does not run until `RESUME` — so a parent can grant caps and
@@ -135,6 +137,10 @@ pub mod info {
     /// Index of the CPU the caller runs on right now (since 0.48; 0 is the
     /// bootstrap CPU). Only a snapshot: the thread may move at any moment.
     pub const CURRENT_CPU: u64 = 13;
+    /// Interrupt handlers attached by drivers right now (since 0.53).
+    pub const IRQ_HANDLERS: u64 = 14;
+    /// Device interrupts taken since boot, all lines (since 0.53).
+    pub const IRQS_TAKEN: u64 = 15;
 }
 
 /// Keys for `SYSINFO_STR(which, buf, len)`.

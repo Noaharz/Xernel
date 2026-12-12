@@ -1,0 +1,241 @@
+================================================================================
+0.53.0 — GERAETE-INTERRUPTS FUER TREIBER IM USER-SPACE
+================================================================================
+
+Zeitraum:      2026-12-12
+Ergebnis:      Treiber in Ring 3 koennen auf den Interrupt ihres Geraets
+               schlafen, statt es dauernd abzufragen.
+               - IRQ_ATTACH (69) haengt die INTx-Leitung eines eigenen
+                 PCI-Geraets an eine Notification (IrqHandler-Cap).
+               - IRQ_ACK (70) gibt die Leitung nach dem Bedienen wieder
+                 frei.
+               - Leitungen sind teilbar und pegelgesteuert. Der Kernel
+                 maskiert eine Leitung, bis jeder Handler auf ihr
+                 quittiert hat.
+               - Block-, Grafik- und Tontreiber schlafen jetzt auf ihrem
+                 Interrupt. Beim Tontreiber sind es pro 0,5-s-Testton
+                 ~26 Interrupts und 0 Abfragerunden.
+               - Beide Architekturen: x86 IO-APIC (GSI 20-23 auf q35)
+                 und Arm GICv3 (SPI 3-6 auf virt).
+
+
+--------------------------------------------------------------------------------
+WARUM DIESES PRIMITIV
+--------------------------------------------------------------------------------
+
+Vier offene Punkte in status.md hatten dieselbe Wurzel: "Grafik ...
+keine Interrupts", "Ton ... Abfrage statt Interrupts", "Blocktreiber
+pollt", "der Netz-Server pollt".
+
+Ein Treiber ohne Interrupt hat nur zwei schlechte Wege:
+  - Er fragt in einer Schleife ab. Das kostet CPU, und beim Ton reicht
+    yield allein nicht, wenn die Last hoch ist.
+  - Oder er schlaeft auf Verdacht. Das macht Latenz.
+Das IrqHandler-Cap war in xabi seit Langem reserviert, aber ungenutzt.
+
+Die Form folgt seL4:
+  - Ein Interrupt ist ein Ereignis an einer Notification. Es gibt keine
+    Rueckruffunktion im Kernel und keinen Treiber-Code im Kernel.
+  - Wer die Leitung haben darf, entscheidet dieselbe Regel wie bei
+    PCI_COMMAND: nur wer schon ein BAR des Geraets per Cap haelt.
+  - Der Kernel kennt "virtio" weiterhin nicht. Er maskiert, merkt vor
+    und signalisiert. Das ISR-Register liest der Treiber selbst.
+
+Warum INTx und nicht MSI-X:
+  - MSI-X verschiebt beim alten virtio-Interface (Block, Netz) die
+    Geraetekonfiguration um 4 Bytes.
+  - Auf Arm braucht MSI-X eine ITS (eigene Befehls-Queue im GIC).
+  - INTx funktioniert fuer alle Treiber ohne Aenderung am Registerlayout.
+  - Der Preis: Leitungen werden geteilt (siehe unten).
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+kernel/src/irq.rs (neu, architekturneutral):
+  hardware(line)  laeuft im Interrupt, auf jeder CPU, OHNE Kernel-Sperre:
+                  Leitung maskieren, PENDING-Bit setzen, zaehlen. Sonst
+                  nichts. Es darf nicht auf die Sperre warten, die der
+                  unterbrochene Kern vielleicht gerade nimmt.
+  deliver()       MIT Sperre: fuer jede vorgemerkte Leitung alle Handler
+                  als "unquittiert" markieren, ihre Notification-Bits
+                  signalisieren, Warter wecken. Gerufen in
+                  process::preempt (der Interrupt kam aus Ring 3 und
+                  verdraengt wie der Timer) und am Anfang jeder Runde von
+                  cpu_loop (der Interrupt beendete den Leerlauf).
+  attach/ack      Tabelle mit Handle = Platz | Generation << 32.
+                  Demaskiert wird nur, wenn kein Handler der Leitung mehr
+                  unquittiert ist.
+  owner_died      aus on_group_death: die Handler des Prozesses gehen;
+                  eine Leitung, die nur er hielt, kommt zurueck.
+
+x86 (arch/x86_64/ioapic.rs, neu; die Tastatur nutzt es mit):
+  - GSI 16-23 = Vektoren 0x30-0x37, pegelgesteuert, active-low, an
+    APIC 0, beim Start maskiert.
+  - Je Leitung ein nackter Einsprung in der Form von timer_isr: aus
+    Ring 0 nur hardware() und EOI; aus Ring 3 swapgs, volle Sicherung,
+    hardware(), EOI, preempt().
+  - Zuordnung auf q35 (ICH9-Standardrouting):
+      PIRQ = E + (Platz + Pin - 1) % 4, GSI = 16 + PIRQ
+    Gilt fuer die Plaetze 0-24; die Chipsatz-Plaetze 25-31 werden
+    abgelehnt.
+
+Arm (gic.rs, trap.rs):
+  - SPI 3-6 = INTID 35-38: Gruppe 1, Prioritaet 0x80, pegelgesteuert,
+    an Affinitaet 0, beim Start aus.
+  - Zuordnung auf virt (feste interrupt-map der Platine):
+      SPI = 3 + (Platz + Pin - 1) % 4
+  - trap::irq: hardware(), EOI, aus EL0 preempt().
+
+Syscalls:
+  IRQ_ATTACH(bus, dev, func, notif_slot, bits, dst_slot) -> Leitung
+    Gated ueber covers_a_bar. Nur Bus 0 und nur mit Interrupt-Pin.
+  IRQ_ACK(handler_slot)
+  SYSINFO 14  angemeldete Handler
+  SYSINFO 15  genommene Interrupts
+
+User-Seite:
+  xstd::hw::irq_attach / irq_ack.
+
+  xdriver::irq::Waiter:
+    attach(dev, Status, notif_slot, handler_slot)
+        legt die Notification an und haengt die Leitung an; geht das
+        nicht, fragt der Waiter ab.
+    wait(timeout_ns)
+        schlafen; nach dem Aufwachen das Status-Register lesen (das
+        senkt die Leitung), dann IRQ_ACK. Ohne Interrupt: yield.
+
+  Queue::submit_wait wartet ueber den Waiter, mit 2 s Frist nach der
+  Uhr statt nach Schleifenzaehler.
+
+  Queue::set_interrupts(false) setzt VRING_AVAIL_F_NO_INTERRUPT.
+  Das ist Pflicht fuer jede abgefragte Queue. Leitungen sind geteilt:
+  ein Geraet, dessen ISR niemand liest, haelt die Leitung hoch und
+  flutet jeden anderen Treiber darauf. Darum setzen der Netz-Server und
+  die Demo-Platte in init das Bit jetzt.
+
+Treiber:
+  - blk (Status ueber Port + 0x13), gpu und snd (ISR-Byte im
+    Registerfenster) warten ueber den Waiter.
+  - snd meldet nach jedem DRAIN, wie es gewartet hat:
+    "[snd] Ausgabe beendet: n Interrupts, m Wartezeiten ohne Interrupt".
+
+init:
+  - Nach den Demos verlangt irq_check genau 3 Handler (blk, gpu, snd)
+    und mehr als 0 genommene Interrupts.
+  - Das Grant-Kind ohne Geraete-Caps muss mit IRQ_ATTACH fuer die GPU
+    abgewiesen werden (sonst Exit 7).
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+x86_64:
+  [blk] bereit als "blk": PCI-Platz 3, 8192 Sektoren, Flush ja, fremde
+        Ports verweigert, Interrupt 23
+  [gpu] bereit als "gpu": PCI-Platz 5, 1280x800, ..., Interrupt 21
+        (1 genommen)
+  [snd] bereit als "snd": PCI-Platz 6, ..., Interrupt 22
+  [snd] Ausgabe beendet: 26 Interrupts, 0 Wartezeiten ohne Interrupt
+   Treiber-Interrupts: 3 Handler (erwartet 3: blk, gpu, snd), 36
+     Interrupts genommen
+  [Grant-Kind] IRQ_ATTACH fuer fremdes Geraet: [cap] DENY irq_attach
+               0:5.0 (no capability for any of its BARs)
+  xtask: boot-test PASSED
+
+AArch64: blk Interrupt 38, gpu 36, snd 37, "[snd] Ausgabe beendet: 25
+Interrupts, 0 Wartezeiten ohne Interrupt", 3 Handler, PASSED.
+
+Geteilte Leitung im Test: der Ton (Platz 6) und die Demo-Platte (Platz 2)
+liegen auf beiden Architekturen auf derselben Leitung. Die Demo-Platte
+fragt ab und setzt NO_INTERRUPT. Ton und Bild bleiben sample- bzw.
+pixelgenau.
+
+Laeufe: x86_64 mit 2 und 4 Kernen PASSED, AArch64 PASSED. Die 22
+Netz-Neuuebertragungen sind dieselben wie auf dem Stand 0.52: das ist
+die Fehlerinjektion.
+
+Gegenprobe: der Waiter laesst IRQ_ACK weg. Die Leitung bleibt nach dem
+ersten Interrupt maskiert, das naechste GPU-Kommando laeuft in die Frist:
+     Grafiktreiber (gpu.elf) — FEHLER
+  [xernel] boot-test: root exited with Some(1) — FAILED
+
+
+--------------------------------------------------------------------------------
+ZWEI IRRTUEMER AUF DEM WEG
+--------------------------------------------------------------------------------
+
+1. Die q35-Zuordnung.
+   Zuerst angenommen: PIRQ A + (Platz + Pin - 1) % 4, also GSI 16-19.
+   Die GPU startete nicht.
+   Mit einer Diagnose, die alle Leitungen offen liess, kam ihr
+   Interrupt auf Leitung 5 (GSI 21) an.
+   ICH9 legt gewoehnliche Plaetze absichtlich auf PIRQ E-H; A-D sind
+   fuer PCIe-Ports.
+
+2. Port 0 auf Arm (ein Fehler aus 0.51, erst jetzt sichtbar).
+   covers_a_bar ueberging ein I/O-BAR mit Adresse 0 als "nicht
+   belegt". Auf Arm vergibt die Firmware I/O ab 0x0000, und die
+   Daten-Platte liegt genau dort. IRQ_ATTACH des Blocktreibers wurde
+   darum verweigert, und init meldete "2 Handler".
+   Jetzt zaehlt jedes I/O-BAR (Bit 0 gesetzt). Ein nicht vorhandenes
+   BAR liest sich als 0, also mit Bit 0 = 0.
+   Dieselbe Pruefung schuetzt PCI_COMMAND; die Gegenfaelle im Grant-Kind
+   bleiben verweigert.
+
+Nebenbei: die Bereit-Zeile des Blocktreibers wird jetzt in einem Stueck
+geschrieben (io::Line), wie die von net, gpu und snd.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+  - Nur PCI-INTx auf Bus 0, mit fester Zuordnung fuer QEMU q35 und virt.
+    Es gibt keinen ACPI-_PRT-Interpreter, keinen Device Tree und kein
+    MSI/MSI-X. Auf echter Hardware kann die Zuordnung anders sein.
+  - Alle Leitungen gehen an CPU 0. Keine Verteilung, keine Affinitaet.
+  - Ein Handler lebt bis zum Prozessende. Die Cap zu loeschen meldet ihn
+    nicht ab.
+  - Wer nie quittiert, legt eine geteilte Leitung fuer die anderen
+    still. Erst sein Ende gibt sie frei.
+  - Der Netz-Server und die Demo-Platte in init fragen weiter ab (jetzt
+    mit NO_INTERRUPT). Der Netz-Server hat Zeitgeber im
+    Millisekundentakt; ihn umzustellen ist ein eigener Schritt.
+  - Kein Interrupt fuer die Tastatur des User-Space und keine
+    Zeitgeber-Interrupts fuer Prozesse; das hier sind nur PCI-Geraete.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/kernel/src/irq.rs                 neu: Handler-Tabelle, hardware,
+                                         deliver, attach/ack/detach,
+                                         owner_died
+Xernel/kernel/src/arch/x86_64/ioapic.rs  neu: IO-APIC, PCI-Leitungen,
+                                         nackte Einspruenge
+Xernel/kernel/src/arch/x86_64/{keyboard,idt,mod}.rs
+                                         IO-APIC ausgelagert, Vektoren
+                                         0x30-0x37, irq_*
+Xernel/kernel/src/arch/aarch64/{gic,trap,mod}.rs
+                                         SPI 3-6, Zustellung, irq_*
+Xernel/kernel/src/arch/riscv64/mod.rs    Stubs
+Xernel/kernel/src/syscall.rs             IRQ_ATTACH, IRQ_ACK, SYSINFO
+                                         14/15, covers_a_bar Port 0,
+                                         KERNEL_VERSION
+Xernel/kernel/src/process.rs             deliver in preempt/cpu_loop,
+                                         owner_died, current_irq_handler
+Xernel/kernel/src/cap.rs                 CapEntry::irq_handler
+Xernel/libs/xabi/src/nr.rs               69, 70, info 14/15
+Xernel/libs/xstd/src/lib.rs              hw::irq_attach/irq_ack
+Xernel/libs/xdriver/src/irq.rs           neu: Waiter
+Xernel/libs/xdriver/src/virtio.rs        ISR-Block, set_interrupts,
+                                         submit_wait mit Waiter und Uhr
+Xernel/drivers/{virtio,gpu,snd}/         warten auf Interrupts
+Xernel/servers/netstack/src/main.rs      NO_INTERRUPT
+Xernel/userland/init/src/main.rs         irq_check, Grant-Kind-Pruefung,
+                                         NO_INTERRUPT fuer die Demo-Platte
+docs/book/src/syscalls.md, status.md, AGENTS.md

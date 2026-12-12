@@ -12,6 +12,8 @@
 //! [`Queue`] is a split virtqueue: chains go in with `submit`, finished ones
 //! come back from `poll` (no interrupts yet: the driver polls).
 
+use crate::irq::Waiter;
+
 use core::sync::atomic::{fence, Ordering};
 use xstd::hw;
 
@@ -148,6 +150,8 @@ pub struct Transport {
     notify_mul: u64,
     /// Device-specific configuration (its layout depends on the device).
     pub device_cfg: u64,
+    /// The ISR status byte (read to clear; lowers the INTx line).
+    pub isr: u64,
     /// The mapped window, for checks against its bounds.
     pub window: (u64, u64),
 }
@@ -190,7 +194,7 @@ impl Transport {
     pub fn open(dev: u64) -> Result<Self, &'static str> {
         let window = register_window(dev).ok_or("keine virtio-Register-Capabilities")?;
         let va = hw::iomap(window.0, window.1).map_err(|_| "IOMAP des Registerfensters verweigert")?;
-        let mut t = Self { dev, common: 0, notify: 0, notify_mul: 0, device_cfg: 0, window };
+        let mut t = Self { dev, common: 0, notify: 0, notify_mul: 0, device_cfg: 0, isr: 0, window };
         let mut ok = true;
         caps(dev, |c| {
             // Other kinds (PCI config access, shared memory) are not ours.
@@ -209,10 +213,11 @@ impl Transport {
                     t.notify_mul = u64::from(c.extra);
                 }
                 CAP_DEVICE => t.device_cfg = at,
+                CAP_ISR => t.isr = at,
                 _ => {}
             }
         });
-        if ok && t.common != 0 && t.notify != 0 && t.device_cfg != 0 {
+        if ok && t.common != 0 && t.notify != 0 && t.device_cfg != 0 && t.isr != 0 {
             Ok(t)
         } else {
             Err("Registerbloecke unvollstaendig")
@@ -418,19 +423,38 @@ impl Queue {
         Some((head, len))
     }
 
-    /// Submit one chain and wait until the device has used it. Returns the
-    /// length the device wrote, or `None` (no room, or no answer in time).
-    /// For queues with one request at a time: other completions arriving
-    /// meanwhile are dropped.
-    pub fn submit_wait(&mut self, bufs: &[(u64, u32, bool)]) -> Option<u32> {
+    /// Ask the device to interrupt when it uses buffers of this queue (the
+    /// default), or not (`VRING_AVAIL_F_NO_INTERRUPT`: the driver polls this
+    /// queue — then it must not hold a shared interrupt line up).
+    pub fn set_interrupts(&self, on: bool) {
+        w16(self.avail, u16::from(!on));
+    }
+
+    /// Submit one chain and wait (with `w`, at most two seconds) until the
+    /// device has used it. Returns the length the device wrote, or `None`
+    /// (no room, or no answer in time). For queues with one request at a
+    /// time: other completions arriving meanwhile are dropped.
+    pub fn submit_wait(&mut self, bufs: &[(u64, u32, bool)], w: &mut Waiter) -> Option<u32> {
         let head = self.submit(bufs)?;
-        for _ in 0..20_000_000u64 {
+        let deadline = now_ns() + 2_000_000_000;
+        loop {
             match self.poll() {
                 Some((h, len)) if h == head => return Some(len),
                 Some(_) => {}
-                None => xstd::process::yield_now(),
+                None => {
+                    let now = now_ns();
+                    if now >= deadline {
+                        return None;
+                    }
+                    w.wait(deadline - now);
+                }
             }
         }
-        None
     }
+}
+
+/// Monotonic nanoseconds (0 if the clock is not running: then deadlines
+/// never pass, as before 0.53's polling counted iterations).
+pub fn now_ns() -> u64 {
+    xstd::time::monotonic_ns().unwrap_or(0)
 }

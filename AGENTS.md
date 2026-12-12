@@ -194,7 +194,8 @@ Hinweise:
   | 6+ | frei (z. B. delegierte `Frame`-Caps) | — |
   | 63 | `Clock` (Wanduhr stellen, seit 0.45) | nur pid 0 |
 - **Treiber-Philosophie:** Der Kernel kennt das Wort "virtio" nicht. Er gibt nur
-  `PCI_READ`, `IOMAP`, `DMA_ALLOC`, `PORT_IN/OUT` (alle cap-gated). Die ganze
+  `PCI_READ`, `IOMAP`, `DMA_ALLOC`, `PORT_IN/OUT`, seit 0.53 `IRQ_ATTACH`/`IRQ_ACK`
+  (alle cap-gated). Die ganze
   Geräte-*Policy* liegt in Ring 3.
 - **Zwei IPC-Datenpfade:**
   1. *Nachrichten* (`SEND`/`RECV`): ein `u64`-Wort + optional eine Capability —
@@ -218,7 +219,7 @@ Vorbild: schau dir `SYS_FRAME_ALLOC` (Nr. 23) an, es berührt genau diese Stelle
 
 1. **`kernel/src/syscall.rs`**
    - Nummer als `pub const SYS_NAME: u64 = N;` (mit Doc-Kommentar) definieren.
-     Nimm die nächste freie Nummer (heute zuletzt 68).
+     Nimm die nächste freie Nummer (heute zuletzt 70).
    - **Dieselbe Nummer in `libs/xabi/src/nr.rs`** eintragen und im const-Block
      direkt unter den `SYS_*`-Konstanten ein `assert!` ergänzen — sonst können
      `xstd`/`xlibc` den Syscall nicht benutzen.
@@ -429,6 +430,19 @@ nicht pushen, melden.
   `modern_driver_start` (Gerätenummer, Image, Name, Budget).
   `Queue::submit`/`poll` erlauben mehrere Anfragen gleichzeitig
   (`submit_wait` nur für Queues mit einer Anfrage zur Zeit).
+- **Treiber-Interrupts (seit 0.53):** ein Treiber wartet mit
+  `xdriver::irq::Waiter` (Notification + `IRQ_ATTACH`, nach dem Aufwachen
+  Status lesen, dann `IRQ_ACK`) — ohne Interrupt fragt derselbe Waiter ab.
+  Jede Queue, die abgefragt wird, MUSS `VRING_AVAIL_F_NO_INTERRUPT` setzen
+  (`Queue::set_interrupts(false)`): PCI-Leitungen sind geteilt und
+  pegelgesteuert; ein Gerät, dessen ISR nie gelesen wird, hält die Leitung
+  hoch und flutet jeden anderen Treiber darauf. Die Zuordnung Platz →
+  Leitung ist fest für QEMU: x86 `q35` PIRQ E–H = GSI 20–23 (`4 + (Platz +
+  Pin − 1) % 4`, NICHT A–D — das war der erste Irrtum), Arm `virt` SPI 3–6.
+  Der Hardware-Handler läuft ohne Kernel-Sperre: er maskiert nur und merkt
+  vor; `irq::deliver` stellt unter der Sperre zu (in `preempt` und in
+  `cpu_loop`). Wer einen neuen Weg in den Leerlauf oder aus dem
+  User-Mode baut, muss `deliver` dort auch rufen.
 - **Ton-Test ist sample-genau (seit 0.52):** xtask vergleicht die
   WAV-Aufnahme Sample für Sample mit dem Testton aus init (`snd_demo`,
   440/880 Hz, Amplitude 16384). Wer den Testton ändert, ändert

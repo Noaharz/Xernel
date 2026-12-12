@@ -120,6 +120,13 @@ impl CapEntry {
         Self { cap_type: CapType::Token, object: pid, badge: 0 }
     }
 
+    /// An attached device interrupt (0.53): `object` = the handler's handle
+    /// in the kernel's IRQ table, `badge` = the hardware line (for
+    /// `CAP_IDENTIFY`).
+    pub const fn irq_handler(handle: u64, line: u64) -> Self {
+        Self { cap_type: CapType::IrqHandler, object: handle, badge: line }
+    }
+
     /// The right to set the wall clock (0.45). No object, no badge.
     pub const fn clock() -> Self {
         Self { cap_type: CapType::Clock, object: 0, badge: 0 }

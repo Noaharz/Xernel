@@ -18,6 +18,7 @@
 //! tells the device which rectangle changed. Commands complete by polling
 //! the used ring; there are no interrupt caps yet.
 
+use xdriver::irq::{Status, Waiter};
 use xdriver::virtio::{Queue, Transport};
 use xstd::gpu;
 use xstd::hw;
@@ -30,6 +31,9 @@ const SERVICE_EP: u64 = 9;
 const SCRATCH: u64 = 10;
 const REPLY: u64 = 11;
 const FB_SLOT: u64 = 12;
+/// Notification and `IrqHandler` cap of the device interrupt (0.53).
+const IRQ_NOTIF: u64 = 13;
+const IRQ_HANDLER: u64 = 14;
 const CLIENT_SLOTS: u64 = 16;
 const MAX_CLIENTS: usize = 4;
 
@@ -61,9 +65,22 @@ fn fail(why: &str) -> ! {
     process::exit(1)
 }
 
+/// "Interrupt <line> (n genommen)" or "ohne Interrupt (Abfrage)", newline.
+fn interrupt_note(line: &mut io::Line, w: &Waiter) {
+    match w.line {
+        Some(l) => {
+            line.str("Interrupt ").num(u64::from(l)).str(" (").num(w.interrupts).str(" genommen)\n");
+        }
+        None => {
+            line.str("ohne Interrupt (Abfrage)\n");
+        }
+    }
+}
+
 /// The control queue and one page for a command and its response.
 struct Gpu {
     q: Queue,
+    w: Waiter,
     buf: (u64, u64),
     width: u32,
     height: u32,
@@ -89,7 +106,7 @@ impl Gpu {
             ((self.buf.0 + RESP_OFF) as *mut u32).write_volatile(0);
         }
         let chain = [(self.buf.1, 4 * words as u32, false), (self.buf.1 + RESP_OFF, resp_len, true)];
-        if self.q.submit_wait(&chain).is_none() {
+        if self.q.submit_wait(&chain, &mut self.w).is_none() {
             return 0;
         }
         // SAFETY: the device has written the response.
@@ -167,11 +184,14 @@ pub extern "C" fn _start() -> ! {
     let Some(q) = t.queue(0, 16) else {
         fail("keine Steuer-Warteschlange");
     };
+    // Wait for the device on its interrupt (polling if there is none).
+    let w = Waiter::attach(pci, Status::Mmio(t.isr), IRQ_NOTIF, IRQ_HANDLER);
+    q.set_interrupts(w.line.is_some());
     t.driver_ok();
     let Ok(buf) = hw::dma_alloc(4096) else {
         fail("kein Speicher fuer Befehle");
     };
-    let mut g = Gpu { q, buf, width: 0, height: 0 };
+    let mut g = Gpu { q, w, buf, width: 0, height: 0 };
 
     // The first enabled scanout decides the size (QEMU: 1280x800 unless
     // xres/yres say otherwise).
@@ -220,7 +240,8 @@ pub extern "C" fn _start() -> ! {
     line.str(", Befehlsregister vorher ");
     line.num(u64::from(cmd_before));
     line.str(")");
-    line.str(", fremder Speicher verweigert\n");
+    line.str(", fremder Speicher verweigert, ");
+    interrupt_note(&mut line, &g.w);
     line.print();
 
     let mut clients = [false; MAX_CLIENTS];

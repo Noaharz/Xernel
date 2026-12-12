@@ -91,6 +91,18 @@ pub fn pci_config_read(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> u32 {
     0xFFFF_FFFF
 }
 pub fn pci_config_write(_bus: u8, _dev: u8, _func: u8, _offset: u8, _value: u32) {}
+
+pub const IRQ_LINES: usize = 0;
+
+pub fn irq_pci_line(_bus: u8, _dev: u8, _func: u8) -> Option<usize> {
+    None
+}
+
+pub fn irq_set_masked(_line: usize, _masked: bool) {}
+
+pub fn irq_number(_line: usize) -> u32 {
+    0
+}
 pub fn map_user_device(_virt: u64, _phys: u64) -> bool {
     false
 }

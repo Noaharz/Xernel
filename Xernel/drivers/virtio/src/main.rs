@@ -16,6 +16,7 @@
 //! Requests complete by polling the used ring (yielding in between); there
 //! are no interrupt caps yet.
 
+use xdriver::irq::{Status, Waiter};
 use xstd::blk::{self, FRAME_BYTES, SECTOR};
 use xstd::hw;
 use xstd::ipc::{self, Msg};
@@ -28,6 +29,11 @@ const SCRATCH: u64 = 10;
 const REPLY: u64 = 11;
 const CLIENT_SLOTS: u64 = 16;
 const MAX_CLIENTS: usize = 4;
+/// Notification and `IrqHandler` cap of the device interrupt (0.53).
+const IRQ_NOTIF: u64 = 12;
+const IRQ_HANDLER: u64 = 13;
+/// Legacy ISR status register (read to clear; lowers the line).
+const VIO_ISR: u16 = 0x13;
 
 // Legacy virtio-pci register block (offsets into the I/O BAR).
 const VIO_DEVICE_FEATURES: u16 = 0x00;
@@ -59,20 +65,6 @@ fn log(s: &str) {
     let _ = io::write(io::STDOUT, s.as_bytes());
 }
 
-fn log_u64(mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let _ = io::write(io::STDOUT, &buf[i..]);
-}
-
 struct Dev {
     io: u16,
     q: u64,
@@ -85,6 +77,7 @@ struct Dev {
     seq: u16,
     sectors: u64,
     flush: bool,
+    w: Waiter,
 }
 
 fn out(port: u16, size: u64, v: u32) -> Option<()> {
@@ -96,7 +89,7 @@ fn inp(port: u16, size: u64) -> Option<u32> {
 }
 
 impl Dev {
-    fn init(io: u16) -> Option<Self> {
+    fn init(io: u16, pci: u64) -> Option<Self> {
         out(io + VIO_STATUS, 1, 0)?;
         out(io + VIO_STATUS, 1, ST_ACK)?;
         out(io + VIO_STATUS, 1, ST_ACK | ST_DRIVER)?;
@@ -118,6 +111,12 @@ impl Dev {
         let (b, b_phys) = hw::dma_alloc(4096).ok()?;
         let (d, d_phys) = hw::dma_alloc(FRAME_BYTES as u64).ok()?;
         out(io + VIO_QUEUE_PFN, 4, (q_phys >> 12) as u32)?;
+        // Sleep on the device's interrupt (since 0.53). Without one, tell
+        // the device not to interrupt (VRING_AVAIL_F_NO_INTERRUPT): a polled
+        // device must not hold a shared line up.
+        let w = Waiter::attach(pci, Status::Port(io + VIO_ISR), IRQ_NOTIF, IRQ_HANDLER);
+        // SAFETY: avail.flags in our fresh queue memory.
+        unsafe { ((q + desc) as *mut u16).write_volatile(u16::from(w.line.is_none())) };
         out(io + VIO_STATUS, 1, ST_ACK | ST_DRIVER | ST_DRIVER_OK)?;
         Some(Self {
             io,
@@ -131,6 +130,7 @@ impl Dev {
             seq: 0,
             sectors,
             flush,
+            w,
         })
     }
 
@@ -175,14 +175,19 @@ impl Dev {
             return false;
         }
         let used_idx = (self.used + 2) as *const u16;
-        for _ in 0..10_000_000u64 {
+        let deadline = xdriver::virtio::now_ns() + 5_000_000_000;
+        loop {
             // SAFETY: used ring index in our queue memory.
             if unsafe { used_idx.read_volatile() } == self.seq {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 // SAFETY: the device has written the status byte.
                 return unsafe { (self.status.0 as *const u8).read_volatile() } == 0;
             }
-            process::yield_now();
+            let now = xdriver::virtio::now_ns();
+            if now >= deadline {
+                break;
+            }
+            self.w.wait(deadline - now);
         }
         log("[blk] Zeitueberschreitung\n");
         false
@@ -284,7 +289,7 @@ pub extern "C" fn _start() -> ! {
         log("[blk] FEHLER: Port ausserhalb meines Geraets ist erreichbar\n");
         process::exit(1);
     }
-    let Some(mut dev) = Dev::init(io) else {
+    let Some(mut dev) = Dev::init(io, pci) else {
         log("[blk] Geraet laesst sich nicht initialisieren — Ende\n");
         process::exit(1);
     };
@@ -292,13 +297,16 @@ pub extern "C" fn _start() -> ! {
         log("[blk] Anmeldung beim Namensdienst fehlgeschlagen — Ende\n");
         process::exit(1);
     }
-    log("[blk] bereit als \"blk\": PCI-Platz ");
-    log_u64(pci);
-    log(", ");
-    log_u64(dev.sectors);
-    log(" Sektoren, Flush ");
-    log(if dev.flush { "ja" } else { "nein (kein Schreib-Cache)" });
-    log(", fremde Ports verweigert\n");
+    // One write, so the line does not interleave with other processes.
+    let mut line = io::Line::new();
+    line.str("[blk] bereit als \"blk\": PCI-Platz ").num(pci).str(", ").num(dev.sectors);
+    line.str(" Sektoren, Flush ").str(if dev.flush { "ja" } else { "nein (kein Schreib-Cache)" });
+    line.str(", fremde Ports verweigert, ");
+    match dev.w.line {
+        Some(l) => line.str("Interrupt ").num(u64::from(l)).str("\n"),
+        None => line.str("ohne Interrupt (Abfrage)\n"),
+    };
+    line.print();
 
     let mut clients: [Client; MAX_CLIENTS] = core::array::from_fn(|_| Client { frame: 0 });
     let mut m = Msg::new(0);
