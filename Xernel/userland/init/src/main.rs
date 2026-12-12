@@ -1978,12 +1978,14 @@ fn drivers_start() -> bool {
     driver_start("Blocktreiber (virtio.elf)", b"virtio.elf", b"", 0x1001, 1, BLK_PROC_SLOT, BLK_NAMES_BADGE, BLK_BUDGET, b"blk")
         && driver_start("Netz-Server (netstack.elf)", b"netstack.elf", net_env(&mut [0u8; 32]), 0x1000, 0, NET_PROC_SLOT, NET_NAMES_BADGE, NET_BUDGET, b"net")
         && gpu_start()
+        && snd_start()
 }
 
 // --- Grafik (0.51): virtio-gpu ueber den modernen virtio-Transport ---
 
 const GPU_PROC_SLOT: u64 = 42;
-const GPU_MEM_SLOT: u64 = 43;
+/// The derived IoMem cap of the driver being started.
+const DEV_MEM_SLOT: u64 = 43;
 const GPU_TMP_SLOT: u64 = 44;
 const GPU_EP_SLOT: u64 = 45;
 const GPU_FRAME_SLOT: u64 = 46;
@@ -1995,19 +1997,36 @@ const ROOT_IOMEM_SLOT: u64 = 1;
 const GPU_BUDGET: u64 = 4608 * 1024;
 const VIRTIO_GPU_ID: u16 = 0x1050;
 
-/// Start the display driver for the first virtio-gpu, if there is one. It
-/// gets an IoMem cap for exactly its device's register window (derived from
-/// the root's, page-aligned), its PCI slot, a name-service cap and budget.
-/// No GPU is no error: a machine without a screen boots all the same.
-fn gpu_start() -> bool {
-    let dev = pci_find_virtio_nth(VIRTIO_GPU_ID, 0);
+// --- Ton (0.52): virtio-sound auf demselben Transport ---
+
+const SND_PROC_SLOT: u64 = 47;
+const SND_TMP_SLOT: u64 = 48;
+const SND_EP_SLOT: u64 = 49;
+const SND_FRAME_SLOT: u64 = 50;
+const SND_NAMES_BADGE: u64 = 8;
+/// Two queues, the command and transfer pages, a 32-KiB period ring, four
+/// 16-KiB session frames, kernel objects.
+const SND_BUDGET: u64 = 192 * 1024;
+const VIRTIO_SND_ID: u16 = 0x1059;
+
+/// Start the driver `img_name` for the first modern virtio device with id
+/// `devid`, if there is one. It gets an IoMem cap for exactly its device's
+/// register window (derived from the root's, page-aligned), its PCI slot, a
+/// name-service cap and budget, and must publish itself as `name`. No such
+/// device is no error: a machine without a screen or speaker boots all the
+/// same.
+#[allow(clippy::too_many_arguments)]
+fn modern_driver_start(label: &str, img_name: &[u8], devid: u16, proc_slot: u64, badge: u64, budget: u64, name: &[u8]) -> bool {
+    let dev = pci_find_virtio_nth(devid, 0);
+    print(" ");
+    print(label);
     if dev == 0xFF {
-        print(" Grafiktreiber: kein virtio-gpu — uebersprungen\n");
+        print(": kein Geraet — uebersprungen\n");
         return true;
     }
-    let img = image(b"gpu.elf");
+    let img = image(img_name);
     let window = xdriver::virtio::register_window(dev);
-    print(" Grafiktreiber (gpu.elf): Image ");
+    print(": Image ");
     print_u64(img);
     print(", Geraet an PCI-Platz ");
     print_u64(dev);
@@ -2020,10 +2039,10 @@ fn gpu_start() -> bool {
     print(" + ");
     print_u64(len / 1024);
     print(" KiB\n");
-    let derived = xstd::hw::iomem_derive(ROOT_IOMEM_SLOT, GPU_MEM_SLOT, base, len).is_ok();
+    let derived = xstd::hw::iomem_derive(ROOT_IOMEM_SLOT, DEV_MEM_SLOT, base, len).is_ok();
     // Deriving only narrows, in whole pages: a range one page wider than
     // the derived cap, and an unaligned one, must be refused.
-    let widened = xstd::hw::iomem_derive(GPU_MEM_SLOT, MINT_TMP_SLOT, base, len + 4096).is_ok();
+    let widened = xstd::hw::iomem_derive(DEV_MEM_SLOT, MINT_TMP_SLOT, base, len + 4096).is_ok();
     let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
     let unaligned = xstd::hw::iomem_derive(ROOT_IOMEM_SLOT, MINT_TMP_SLOT, base + 8, 4096).is_ok();
     let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
@@ -2033,31 +2052,43 @@ fn gpu_start() -> bool {
     let ok = derived
         && !widened
         && !unaligned
-        && spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, GPU_PROC_SLOT) != u64::MAX
-        && cap_grant(GPU_PROC_SLOT, GPU_MEM_SLOT, CHILD_PORT_SLOT) == 0
-        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, MINT_TMP_SLOT, GPU_NAMES_BADGE) == 0
-        && cap_grant(GPU_PROC_SLOT, MINT_TMP_SLOT, CHILD_NAMES_SLOT) == 0
-        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, GPU_BUDGET) == 0
-        && cap_grant(GPU_PROC_SLOT, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
-        && syscall3(SYS_RESUME, GPU_PROC_SLOT, 0, 0) == 0;
+        && spawn_env(img | SPAWN_SUSPENDED, env.as_ptr(), env.len() as u64, proc_slot) != u64::MAX
+        && cap_grant(proc_slot, DEV_MEM_SLOT, CHILD_PORT_SLOT) == 0
+        && syscall3(SYS_CAP_MINT, NAMES_EP_SLOT, MINT_TMP_SLOT, badge) == 0
+        && cap_grant(proc_slot, MINT_TMP_SLOT, CHILD_NAMES_SLOT) == 0
+        && syscall3(SYS_UNTYPED_SPLIT, UNTYPED_SLOT, BUDGET_TMP_SLOT, budget) == 0
+        && cap_grant(proc_slot, BUDGET_TMP_SLOT, CHILD_BUDGET_SLOT) == 0
+        && syscall3(SYS_RESUME, proc_slot, 0, 0) == 0;
     let _ = syscall3(SYS_CAP_DELETE, MINT_TMP_SLOT, 0, 0);
-    let _ = syscall3(SYS_CAP_DELETE, GPU_MEM_SLOT, 0, 0);
+    let _ = syscall3(SYS_CAP_DELETE, DEV_MEM_SLOT, 0, 0);
     // The driver switched its device on (PCI_COMMAND): memory decoding and
     // bus mastering must now read back as set. (QEMU lets virtio devices
     // DMA without the bus-master bit; real hardware and an IOMMU do not.)
-    let up = ok && await_name(b"gpu");
+    let up = ok && await_name(name);
     let cmd = pci_read(0, dev, 0, 4) & 0xFFFF;
     let enabled = cmd & 6 == 6;
-    print("   Befehlsregister des Geraets jetzt 0x");
+    print("   ");
+    print(label);
+    print(": Befehlsregister des Geraets jetzt 0x");
     print_hex(u64::from(cmd), 4);
     print(if enabled { " (Speicher + Bus-Master an)\n" } else { " — Bus-Master/Speicher AUS, FEHLER\n" });
     let up = up && enabled;
+    print("   ");
+    print(label);
     print(if up {
-        "   Grafiktreiber — gestartet (nur sein Registerfenster; breiteres und schiefes Ableiten verweigert)\n"
+        " — gestartet (nur sein Registerfenster; breiteres und schiefes Ableiten verweigert)\n"
     } else {
-        "   Grafiktreiber — FEHLER\n"
+        " — FEHLER\n"
     });
     up
+}
+
+fn gpu_start() -> bool {
+    modern_driver_start("Grafiktreiber (gpu.elf)", b"gpu.elf", VIRTIO_GPU_ID, GPU_PROC_SLOT, GPU_NAMES_BADGE, GPU_BUDGET, b"gpu")
+}
+
+fn snd_start() -> bool {
+    modern_driver_start("Tontreiber (snd.elf)", b"snd.elf", VIRTIO_SND_ID, SND_PROC_SLOT, SND_NAMES_BADGE, SND_BUDGET, b"snd")
 }
 
 /// Draw the test picture through the display protocol and show it. xtask
@@ -2118,6 +2149,90 @@ fn gpu_demo() -> bool {
         print(", vier Flaechen, gelbes Quadrat einzeln geflusht, Rechteck ausserhalb abgewiesen)\n");
     } else {
         print(" Grafik: Testbild — FEHLER\n");
+    }
+    ok
+}
+
+/// A sine oscillator without libm: the phasor (c, s) turns by a fixed
+/// angle per sample and is renormalised so its length cannot drift.
+struct Osc {
+    c: f64,
+    s: f64,
+    dc: f64,
+    ds: f64,
+}
+
+impl Osc {
+    /// Frequency `hz` at `rate` samples per second.
+    fn new(hz: f64, rate: f64) -> Self {
+        // cos/sin of the small step angle by their series (|w| < 0.2).
+        let w = 2.0 * core::f64::consts::PI * hz / rate;
+        let w2 = w * w;
+        let dc = 1.0 - w2 / 2.0 + w2 * w2 / 24.0 - w2 * w2 * w2 / 720.0;
+        let ds = w * (1.0 - w2 / 6.0 + w2 * w2 / 120.0 - w2 * w2 * w2 / 5040.0);
+        Self { c: 1.0, s: 0.0, dc, ds }
+    }
+
+    fn next(&mut self) -> f64 {
+        let v = self.s;
+        let (c, s) = (self.c * self.dc - self.s * self.ds, self.s * self.dc + self.c * self.ds);
+        // Keep |(c, s)| = 1 (one Newton step for 1/sqrt).
+        let k = 1.5 - 0.5 * (c * c + s * s);
+        self.c = c * k;
+        self.s = s * k;
+        v
+    }
+}
+
+/// Play the test tone through the sound protocol: 0.5 s, 440 Hz on the
+/// left, 880 Hz on the right, half amplitude. xtask records QEMU's audio
+/// output to a WAV file and checks frequency, level and length per channel.
+fn snd_demo() -> bool {
+    if slot_empty(SND_PROC_SLOT) {
+        return true; // no sound device
+    }
+    let Ok(mut o) = xstd::snd::Output::open(NAMES_ROOT_SLOT, b"snd", SND_TMP_SLOT, SND_EP_SLOT, SND_FRAME_SLOT) else {
+        print(" Ton: Sitzung beim Treiber — FEHLER\n");
+        return false;
+    };
+    let (rate, ch) = (o.rate as usize, o.channels as usize);
+    if rate == 0 || !(1..=2).contains(&ch) {
+        print(" Ton: Format unbekannt — FEHLER\n");
+        return false;
+    }
+    let mut left = Osc::new(440.0, rate as f64);
+    let mut right = Osc::new(880.0, rate as f64);
+    let frames = rate / 2;
+    let per_chunk = xstd::snd::FRAME_BYTES / (2 * ch);
+    let mut done = 0;
+    let mut ok = true;
+    while done < frames && ok {
+        let n = per_chunk.min(frames - done);
+        let buf = o.buffer();
+        for f in 0..n {
+            let l = (left.next() * 16384.0) as i16;
+            let r = (right.next() * 16384.0) as i16;
+            let at = f * 2 * ch;
+            buf[at..at + 2].copy_from_slice(&l.to_le_bytes());
+            if ch == 2 {
+                buf[at + 2..at + 4].copy_from_slice(&r.to_le_bytes());
+            }
+        }
+        ok = o.write(n * 2 * ch).is_ok();
+        done += n;
+    }
+    // A length that is not a whole frame is refused.
+    let odd = o.write(3) == Err(xstd::vfs::err::EINVAL);
+    let drained = ok && o.drain().is_ok();
+    let ok = ok && odd && drained;
+    if ok {
+        print("[snd-test] Ton gespielt (0,5 s, links 440 Hz, rechts 880 Hz, ");
+        print_u64(rate as u64);
+        print(" Hz, ");
+        print_u64(ch as u64);
+        print(" Kanaele; halbe Bloecke abgewiesen)\n");
+    } else {
+        print(" Ton: Testton — FEHLER\n");
     }
     ok
 }
@@ -2235,9 +2350,9 @@ fn libc_demo() -> bool {
 /// unsaved state yet (ramdisk, in-memory table), so termination is the stop.
 fn services_stop() -> bool {
     let mut ok = true;
-    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, NET_PROC_SLOT, BLK_PROC_SLOT, GPU_PROC_SLOT, NAMES_PROC_SLOT] {
-        if slot == GPU_PROC_SLOT && slot_empty(slot) {
-            continue; // no GPU was there to start
+    for slot in [CRASHD_PROC_SLOT, VFS_PROC_SLOT, NET_PROC_SLOT, BLK_PROC_SLOT, GPU_PROC_SLOT, SND_PROC_SLOT, NAMES_PROC_SLOT] {
+        if (slot == GPU_PROC_SLOT || slot == SND_PROC_SLOT) && slot_empty(slot) {
+            continue; // no such device was there to start
         }
         if syscall3(SYS_GET_STATUS, slot, 0, 0) == 0 {
             ok &= syscall3(SYS_KILL, slot, 15, 0) == 0;
@@ -2365,7 +2480,7 @@ pub extern "C" fn _start() -> ! {
             // Always stop a started server, even if the test failed — a
             // server left running would hang the boot test instead of failing it.
             let up = services_start();
-            let gpu_ok = up && gpu_demo();
+            let gpu_ok = up && gpu_demo() && snd_demo();
             let libc_ok = up && gpu_ok && libc_demo();
             let apps_ok = up && run_apps();
             let down = services_stop();

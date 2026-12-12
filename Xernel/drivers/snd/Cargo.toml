@@ -1,0 +1,18 @@
+[package]
+name = "snd"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "virtio-sound driver (PCM output): serves audio as \"snd\""
+
+[[bin]]
+name = "snd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+xabi    = { path = "../../libs/xabi" }
+xstd    = { path = "../../libs/xstd" }
+xdriver = { path = "../../libs/xdriver" }

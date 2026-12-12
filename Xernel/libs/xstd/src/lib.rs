@@ -13,6 +13,7 @@
 
 pub mod blk;
 pub mod gpu;
+pub mod snd;
 pub mod heap;
 pub mod names;
 pub mod net;

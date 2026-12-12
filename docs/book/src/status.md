@@ -184,6 +184,12 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   geteilten `Frame`, zeichnet direkt hinein und zeigt Rechtecke per Flush.
   Der Boot-Test prüft das Ergebnis auf dem (unsichtbaren) QEMU-Bildschirm
   per Screenshot.
+- **Ton (seit 0.52):** der virtio-sound-Treiber spielt PCM (S16, Stereo,
+  48 kHz) aus einem Ring von 8 Perioden, die das Gerät nacheinander
+  bekommt — lückenlos, solange der Client nachschreibt. Samples kommen
+  über einen geteilten `Frame` je Sitzung. Der Boot-Test lässt QEMU die
+  Ausgabe als WAV aufnehmen und vergleicht jedes Sample mit dem
+  berechneten Testton.
 - **Lebenszeichen und `poll` (seit 0.50):** jeder Prozess kann kostenlos
   ein `Token` von sich erzeugen; ein Server, der es hält, fragt
   `TOKEN_STATUS` und räumt die Sitzungen eines Clients ab, der abgestürzt
@@ -324,6 +330,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.36.0 Threads | **Threads + futex:** `THREAD_CREATE/EXIT/JOIN`, `SET_TLS`, `WAIT_ON`/`WAKE` mit Timeout, `GETTID` (47–53); Thread-Gruppen teilen den Zustand des Führers; `WAIT_PID` blockiert echt (die Yield-Schleife hielt den Timer an); xlibc-`pthread` + `nanosleep`, `errno` pro Thread, threadsicherer Heap; xtask-Zeitgrenze für hängende Tests |
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
 | 0.51.0 Grafik | **Grafiktreiber im User-Space (virtio-gpu, 2D):** moderner virtio-PCI-Transport in `libs/xdriver` (PCI-Capabilities, Register-BAR per MMIO, Split-Virtqueue); `drivers/gpu` bedient den Bildschirm als Dienst `"gpu"` (Protokoll `xstd::gpu`: Sitzung, Größe, Bildspeicher als geteilter `Frame`, Flush eines Rechtecks); drei neue Kernel-Primitive: `IOMEM_DERIVE` (66, nur das eigene Register-BAR), `FRAME_PHYS` (67, das Gerät liest den geteilten Bildspeicher ohne Kopie), `PCI_COMMAND` (68, das eigene Gerät ein- und ausschalten); Root-Budget 16 MiB, `FRAME_ALLOC` bis 8 MiB; Beweis: xtask photographiert die virtio-gpu-Ausgabe per QMP und prüft Pixel |
+| 0.52.0 Ton | **Tontreiber im User-Space (virtio-sound, PCM-Ausgabe):** `drivers/snd` als Dienst `"snd"` (Protokoll `xstd::snd`: Sitzung, Format, geteilter Sample-Frame, `WRITE`, `DRAIN`); Virtqueues in `xdriver` mit mehreren Anfragen gleichzeitig (`submit`/`poll`, freie Descriptor-Liste); Ring aus 8 Perioden zu 4 KiB; init startet GPU und Ton über denselben Weg (`modern_driver_start`); keine neuen Syscalls; Beweis: QEMU nimmt die Ausgabe als WAV auf, xtask vergleicht jedes Sample mit dem berechneten Testton (440/880 Hz) |
 | 0.50.1 Kommandozeile | **Fehlerinjektion nur noch im Test:** init startete den Netz-Server bei jedem Boot mit `XERNEL_NET_DROP=7` — jedes 7. TCP-Datensegment ging auch im Normalbetrieb verloren, Verbindungen nach draußen stockten bis zu ~9 s. Jetzt Boot-Parameter über die Kernel-Kommandozeile (`CMDLINE=`, `SYSINFO_STR(2)`), nur `xtask --test` setzt `net_drop=7` und prüft, dass er wirkt |
 | 0.50.0 Lebenszeichen/poll | **SMP-Absturz behoben, Lebenszeichen, `poll`/`select`, Fragmente:** der Kontextwechsel erzwingt den GS-Zustand „im Kernel“ (ein Zweitkern setzte geparkte Prozesse im User-Zustand fort → `#PF` an 0x8 in Ring 0, mit 4 Kernen jeder zweite Lauf); Heap-Prüfung erlaubt einen durch Fragmentierung gehaltenen Wachstumsschritt (kein Byte mehr in Benutzung); `TOKEN_NEW` (64) / `TOKEN_STATUS` (65) mit neuem Cap-Typ `Token` (15) — Server merken das Ende ihrer Clients auch bei Absturz und KILL; CSpace 128 Slots; Netz-Server: Sitzungen mit Lebenszeichen, `OP_POLL` (wartet im Server), `OP_SHUTDOWN`, `OP_STATUS`, ICMP „Port unreachable“ senden und auswerten, IP-Fragmentierung und Zusammensetzen (UDP bis 8192 Bytes), 40 Sockets / 18 Sitzungen; xlibc `poll`, `select`, `shutdown`, `getsockopt` (`SO_ERROR/SO_TYPE/SO_RCVTIMEO`), `fcntl` + `O_NONBLOCK`, `SOCK_NONBLOCK`, `/etc/hosts`, DNS-Cache mit TTL, Dienstnamen, `xernel_token_new/alive`, `ENOPROTOOPT` |
 | 0.49.0 UDP/Server/DNS | **UDP-Sockets, TCP-Server, Namensauflösung:** Netz-Server mit `OP_BIND/LISTEN/ACCEPT/SENDTO/RECVFROM/NAME/GROUP_CLOSE`, passives TCP-Öffnen (SYN-RCVD, Backlog, RST für geschlossene Ports), UDP mit Datagramm-Warteschlange, Loopback (127/8, eigene IP), ARP-Warteschlange, DNS-Server aus DHCP (Option 6), `OP_INFO` für IP/DNS/Gateway/Netzmaske; Sitzungsgruppen (Sockets gehören dem Prozess, nicht der Sitzung), Sitzungen samt Sockets enden mit dem Prozess; xlibc `bind/listen/accept/sendto/recvfrom/getsockname/getpeername`, `MSG_DONTWAIT`, `inet_ntop/inet_ntoa`, `netdb.h` mit `getaddrinfo/freeaddrinfo/gai_strerror/gethostbyname` (eigener Resolver, `XERNEL_DNS`), Sitzungs-Pool; neue errno `EADDRINUSE/EADDRNOTAVAIL/EMSGSIZE/EDESTADDRREQ/EOPNOTSUPP`; Netz-Budget 256 KiB; Tests: UDP, TCP-Server mit Thread über Loopback (20000 Bytes Echo trotz Verlust), DNS gegen einen Testserver, 16 Kinder geben Ports zurück |
@@ -371,7 +378,11 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
   denselben Bildspeicher), kein Cursor, kein Moduswechsel, keine
   Interrupts (der Treiber wartet durch Abfragen); kein Treiber für echte
   Grafikkarten. Ein Display-Server (`servers/disp`) ist noch ein Stub.
-- **Kein Audio** bis jetzt (geplant: virtio-sound auf demselben Transport).
+- **Ton-Grenzen:** nur virtio-sound (QEMU/VMs), kein Treiber für echte
+  Soundchips (Intel HDA, USB-Audio); nur Ausgabe, ein Stream, kein
+  Mischen mehrerer Clients, keine Lautstärke, kein Ereignis-Queue
+  (Jacks), Abfrage statt Interrupts. `OP_DRAIN` kehrt zurück, wenn das
+  Gerät die Daten übernommen hat, nicht wenn sie hörbar waren.
 
 - Capabilities: `invoke(cap, method, args)` als generischer Aufruf und `PCI_READ`
   per Cap — Port-I/O, `IOMAP` und `DMA_ALLOC` sind gated, Grant zwischen

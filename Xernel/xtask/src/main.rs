@@ -202,7 +202,7 @@ fn build_user(workspace: &Path, arch: Arch, release: bool) -> Result<PathBuf> {
     cmd.current_dir(workspace)
         .env("RUSTFLAGS", format!("-C link-arg=-T{}", linker.display()))
         .arg("build")
-        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names", "--package", "virtio", "--package", "netstack", "--package", "gpu"])
+        .args(["--package", "init", "--package", "xlibc", "--package", "vfs", "--package", "names", "--package", "virtio", "--package", "netstack", "--package", "gpu", "--package", "snd"])
         .arg("--target")
         .arg(&target_json)
         .arg("-Z")
@@ -363,6 +363,8 @@ fn build_iso(
     fs_err::copy(user_dir.join("netstack"), iso_root.join("boot").join("netstack.elf"))?;
     // The display driver (since 0.51): virtio-gpu, serves the screen as "gpu".
     fs_err::copy(user_dir.join("gpu"), iso_root.join("boot").join("gpu.elf"))?;
+    // The sound driver (since 0.52): virtio-sound, serves audio as "snd".
+    fs_err::copy(user_dir.join("snd"), iso_root.join("boot").join("snd.elf"))?;
     // Applications: appN.elf, found by init through IMAGE_FIND.
     let mut cfg = fs_err::read_to_string(workspace.join("boot").join("limine.cfg"))?;
     // Boot parameters for the test only (kernel command line, read by init
@@ -444,7 +446,7 @@ fn run_qemu(
     let iso = build_iso(workspace, arch, release, test, init_override, apps)?;
     if !test {
         let data = data_disk(workspace, false)?;
-        let status = qemu_command(workspace, arch, &iso, &data, gdb, kvm, false)?.status().context("invoke qemu")?;
+        let status = qemu_command(workspace, arch, &iso, &data, gdb, kvm, false, None)?.status().context("invoke qemu")?;
         if !status.success() {
             bail!("qemu exited with {status}");
         }
@@ -456,7 +458,8 @@ fn run_qemu(
     let data = data_disk(workspace, true)?;
     for boot in 1..=2u32 {
         eprintln!("xtask: boot-test, Start {boot} von 2 (dieselbe Daten-Platte)");
-        let cmd = qemu_command(workspace, arch, &iso, &data, gdb, kvm, true)?;
+        let wav = workspace.join("target").join(format!("audio-{}-{boot}.wav", arch.triple()));
+        let cmd = qemu_command(workspace, arch, &iso, &data, gdb, kvm, true, Some(&wav))?;
         let shot = workspace.join("target").join(format!("screen-{}-{boot}.ppm", arch.triple()));
         let _ = fs_err::remove_file(&shot);
         let (code, output, shot_result) = run_captured(cmd, &qmp_socket(workspace, arch), &shot)?;
@@ -479,6 +482,13 @@ fn run_qemu(
         }
         shot_result.and_then(|()| check_screen(&shot)).with_context(|| format!("boot-test FAILED (Start {boot}: Bildschirm)"))?;
         eprintln!("xtask: Start {boot}: Bildschirm-Aufnahme von virtio-gpu zeigt das Testbild ({})", shot.display());
+        // The sound driver played the test tone: QEMU recorded it, and the
+        // recording must hold it — frequency, level, length per channel.
+        if !output.contains(SND_MARKER) {
+            bail!("boot-test FAILED (Start {boot}: \"{SND_MARKER}\" fehlt — kein Testton auf virtio-sound)");
+        }
+        let tone = check_audio(&wav).with_context(|| format!("boot-test FAILED (Start {boot}: Ton)"))?;
+        eprintln!("xtask: Start {boot}: Aufnahme von virtio-sound: {tone}");
         let want = format!("Startzaehler /data/boots: {boot} ");
         if !output.contains(&want) {
             bail!("boot-test FAILED (Start {boot}: \"{}\" fehlt — /data hat den Neustart nicht ueberlebt)", want.trim_end());
@@ -498,6 +508,74 @@ fn run_qemu(
 
 /// Run QEMU with stdout passed through AND captured, bounded by the test
 /// timeout. Returns the exit code and everything the guest printed.
+/// What init prints once the test tone has been played.
+const SND_MARKER: &str = "[snd-test] Ton gespielt";
+
+/// Check the recording of the test tone (`snd_demo` in init): 0.5 s, left
+/// 440 Hz, right 880 Hz, half amplitude — sample by sample against the
+/// computed sine, so nothing may be lost, repeated or shifted. Returns a
+/// summary.
+fn check_audio(path: &Path) -> Result<String> {
+    let d = fs_err::read(path)?;
+    if d.len() < 12 || &d[..4] != b"RIFF" || &d[8..12] != b"WAVE" {
+        bail!("{}: keine WAV-Datei", path.display());
+    }
+    let (mut channels, mut rate, mut bits, mut data) = (0usize, 0usize, 0u16, None);
+    let mut at = 12;
+    while at + 8 <= d.len() {
+        let id = &d[at..at + 4];
+        let len = u32::from_le_bytes(d[at + 4..at + 8].try_into()?) as usize;
+        let body = at + 8;
+        if id == b"fmt " && body + 16 <= d.len() {
+            channels = usize::from(u16::from_le_bytes(d[body + 2..body + 4].try_into()?));
+            rate = u32::from_le_bytes(d[body + 4..body + 8].try_into()?) as usize;
+            bits = u16::from_le_bytes(d[body + 14..body + 16].try_into()?);
+        } else if id == b"data" {
+            // QEMU may end without fixing the size field: take what is there.
+            let end = if len == 0 || body + len > d.len() { d.len() } else { body + len };
+            data = Some(&d[body..end]);
+            break;
+        }
+        at = body + len + (len & 1);
+    }
+    let data = data.context("WAV ohne data-Block")?;
+    if channels != 2 || bits != 16 || rate == 0 {
+        bail!("WAV-Format {channels} Kanaele, {bits} Bit, {rate} Hz — erwartet 2 Kanaele, 16 Bit");
+    }
+    let frames = data.len() / 4;
+    let sample = |f: usize, c: usize| i32::from(i16::from_le_bytes([data[4 * f + 2 * c], data[4 * f + 2 * c + 1]]));
+    let mut report = Vec::new();
+    for (c, hz, name) in [(0usize, 440.0f64, "links"), (1, 880.0, "rechts")] {
+        // The tone starts with sin(0) = 0: the sample before the first
+        // non-zero one. From there every sample must be what init computed —
+        // a lost, repeated or shifted period, a gap or a swapped channel
+        // breaks the comparison at once.
+        let first = (0..frames).find(|&f| sample(f, c) != 0).context(format!("Kanal {name}: kein Ton in der Aufnahme"))?;
+        let start = first.saturating_sub(1);
+        let want_len = rate / 2;
+        // QEMU may stop before the end of the tone is written out.
+        let n = want_len.min(frames - start);
+        if n < rate * 45 / 100 {
+            bail!("Kanal {name}: nur {n} Samples Ton aufgenommen, erwartet {want_len}");
+        }
+        let mut worst = 0i32;
+        for i in 0..n {
+            let want = ((2.0 * std::f64::consts::PI * hz * i as f64 / rate as f64).sin() * 16384.0) as i32;
+            let got = sample(start + i, c);
+            if (got - want).abs() > 8 {
+                bail!("Kanal {name}: Sample {i} des Tons ist {got}, erwartet {want} ({hz} Hz) — Ton nicht lueckenlos");
+            }
+            worst = worst.max((got - want).abs());
+        }
+        // After the tone: silence (nothing played twice).
+        if let Some(f) = (start + want_len..frames).find(|&f| sample(f, c) != 0) {
+            bail!("Kanal {name}: nach dem Ton noch Signal bei Sample {}", f - start);
+        }
+        report.push(format!("{name} {hz} Hz, {n}/{want_len} Samples exakt (Abweichung <= {worst})"));
+    }
+    Ok(format!("{} ({rate} Hz)", report.join("; ")))
+}
+
 /// What init prints once the test picture is on the virtio-gpu screen.
 const GPU_MARKER: &str = "[gpu-test] Testbild steht";
 
@@ -633,7 +711,9 @@ fn check_screen(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool, kvm: bool, test: bool) -> Result<Command> {
+/// `audio`: in the test, the WAV file QEMU records the sound output into.
+#[allow(clippy::too_many_arguments)]
+fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool, kvm: bool, test: bool, audio: Option<&Path>) -> Result<Command> {
     let qemu = match arch {
         Arch::X86_64 => "qemu-system-x86_64",
         Arch::Aarch64 => "qemu-system-aarch64",
@@ -673,7 +753,8 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
                 // A virtio-gpu display (since 0.51) for the user-space display
                 // driver. Without -display it still has a screen QEMU can
                 // photograph (QMP screendump, see run_captured).
-                .args(["-device", "virtio-gpu-pci,id=gpu0"]);
+                .args(["-device", "virtio-gpu-pci,id=gpu0"])
+                .args(["-device", "virtio-sound-pci,audiodev=snd0,streams=1"]);
             if test {
                 cmd.args([
                     "-device",
@@ -712,6 +793,7 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
                 .args(["-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:9-cmd:cat"])
                 .args(["-device", "virtio-net-pci,netdev=net0"])
                 .args(["-device", "virtio-gpu-pci,id=gpu0"])
+                .args(["-device", "virtio-sound-pci,audiodev=snd0,streams=1"])
                 .args(["-serial", "stdio", "-no-reboot", "-display", "none"])
                 .args(["-semihosting-config", "enable=on,target=native"]);
             if !test {
@@ -723,6 +805,19 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
         }
         Arch::Riscv64 => {
             bail!("QEMU launch for {:?} not yet implemented", arch);
+        }
+    }
+    // Sound (since 0.52): in the test into a WAV file, for checking;
+    // otherwise to the backend in XERNEL_AUDIO (e.g. coreaudio, pa), else
+    // nowhere.
+    match audio {
+        Some(wav) => {
+            let _ = fs_err::remove_file(wav);
+            cmd.arg("-audiodev").arg(format!("wav,id=snd0,path={},out.frequency=48000", wav.display()));
+        }
+        None => {
+            let backend = std::env::var("XERNEL_AUDIO").unwrap_or_else(|_| "none".into());
+            cmd.arg("-audiodev").arg(format!("{backend},id=snd0"));
         }
     }
     if test {

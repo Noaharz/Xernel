@@ -9,8 +9,8 @@
 //! range, which a parent hands the driver as an `IoMem` cap
 //! (`IOMEM_DERIVE`); [`Transport::open`] maps it and finds the blocks.
 //!
-//! [`Queue`] is a split virtqueue with one request in flight at a time: the
-//! driver submits a chain and polls the used ring (no interrupts yet).
+//! [`Queue`] is a split virtqueue: chains go in with `submit`, finished ones
+//! come back from `poll` (no interrupts yet: the driver polls).
 
 use core::sync::atomic::{fence, Ordering};
 use xstd::hw;
@@ -299,6 +299,11 @@ impl Transport {
         w64(self.common + C_Q_DEVICE, phys + used_off);
         let off = u64::from(r16(self.common + C_Q_NOTIFY_OFF));
         w16(self.common + C_Q_ENABLE, 1);
+        let mut free = [0u16; 128];
+        for (i, f) in free.iter_mut().enumerate().take(usize::from(n)) {
+            // Lowest ids on top of the stack.
+            *f = n - 1 - i as u16;
+        }
         Some(Queue {
             idx,
             n,
@@ -306,7 +311,10 @@ impl Transport {
             avail: va + avail_off,
             used: va + used_off,
             notify: self.notify + off * self.notify_mul,
-            next: 0,
+            avail_idx: 0,
+            last_used: 0,
+            free,
+            nfree: usize::from(n),
         })
     }
 
@@ -316,7 +324,9 @@ impl Transport {
     }
 }
 
-/// A split virtqueue with one request in flight at a time.
+/// A split virtqueue. Several chains may be in flight ([`Queue::submit`],
+/// [`Queue::poll`]); [`Queue::submit_wait`] is the simple form for a queue
+/// that carries one request at a time (control queues).
 pub struct Queue {
     idx: u16,
     n: u16,
@@ -324,8 +334,13 @@ pub struct Queue {
     avail: u64,
     used: u64,
     notify: u64,
-    /// Requests submitted so far (wrapping): the avail and used index.
-    next: u16,
+    /// Chains made available so far (wrapping): the avail index.
+    avail_idx: u16,
+    /// Used entries taken so far (wrapping).
+    last_used: u16,
+    /// Free descriptors (a stack).
+    free: [u16; 128],
+    nfree: usize,
 }
 
 impl Queue {
@@ -333,39 +348,88 @@ impl Queue {
         self.n
     }
 
-    /// Submit one chain of buffers `(phys, len, device_writes)` and wait
-    /// until the device has used it. Returns the length the device wrote,
-    /// or `None` (chain too long, or the device did not answer in time).
-    pub fn submit_wait(&mut self, bufs: &[(u64, u32, bool)]) -> Option<u32> {
-        if bufs.is_empty() || bufs.len() > usize::from(self.n) {
+    /// Descriptors not in use.
+    pub fn free_descriptors(&self) -> usize {
+        self.nfree
+    }
+
+    /// Hand one chain of buffers `(phys, len, device_writes)` to the device
+    /// without waiting. Returns its head (what [`Self::poll`] reports when
+    /// it is done), or `None` if there are not enough free descriptors.
+    pub fn submit(&mut self, bufs: &[(u64, u32, bool)]) -> Option<u16> {
+        if bufs.is_empty() || bufs.len() > self.nfree {
             return None;
         }
+        let mut ids = [0u16; 8];
+        if bufs.len() > ids.len() {
+            return None;
+        }
+        for id in ids.iter_mut().take(bufs.len()) {
+            self.nfree -= 1;
+            *id = self.free[self.nfree];
+        }
         for (i, &(addr, len, write)) in bufs.iter().enumerate() {
-            let p = self.desc + 16 * i as u64;
+            let p = self.desc + 16 * u64::from(ids[i]);
             let last = i + 1 == bufs.len();
             let flags = if write { DESC_WRITE } else { 0 } | if last { 0 } else { DESC_NEXT };
-            // SAFETY: descriptor `i < n` lies in our queue memory.
+            // SAFETY: descriptor ids[i] < n lies in our queue memory.
             unsafe {
                 (p as *mut u64).write_volatile(addr);
                 ((p + 8) as *mut u32).write_volatile(len);
                 ((p + 12) as *mut u16).write_volatile(flags);
-                ((p + 14) as *mut u16).write_volatile(if last { 0 } else { i as u16 + 1 });
+                ((p + 14) as *mut u16).write_volatile(if last { 0 } else { ids[i + 1] });
             }
         }
-        let slot = u64::from(self.next % self.n);
-        w16(self.avail + 4 + 2 * slot, 0); // the chain starts at descriptor 0
-        self.next = self.next.wrapping_add(1);
+        let slot = u64::from(self.avail_idx % self.n);
+        w16(self.avail + 4 + 2 * slot, ids[0]);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
         fence(Ordering::SeqCst);
-        w16(self.avail + 2, self.next);
+        w16(self.avail + 2, self.avail_idx);
         fence(Ordering::SeqCst);
         w16(self.notify, self.idx);
-        for _ in 0..20_000_000u64 {
-            if r16(self.used + 2) == self.next {
-                fence(Ordering::SeqCst);
-                let e = self.used + 4 + 8 * u64::from((self.next.wrapping_sub(1)) % self.n);
-                return Some(r32(e + 4));
+        Some(ids[0])
+    }
+
+    /// The next chain the device has finished, as `(head, bytes written)`,
+    /// or `None`. Its descriptors are free again.
+    pub fn poll(&mut self) -> Option<(u16, u32)> {
+        fence(Ordering::SeqCst);
+        if r16(self.used + 2) == self.last_used {
+            return None;
+        }
+        let e = self.used + 4 + 8 * u64::from(self.last_used % self.n);
+        let head = r32(e) as u16;
+        let len = r32(e + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        // Give the chain back: follow NEXT from the head.
+        let mut id = head;
+        for _ in 0..self.n {
+            if id >= self.n || self.nfree >= usize::from(self.n) {
+                break;
             }
-            xstd::process::yield_now();
+            self.free[self.nfree] = id;
+            self.nfree += 1;
+            let p = self.desc + 16 * u64::from(id);
+            if r16(p + 12) & DESC_NEXT == 0 {
+                break;
+            }
+            id = r16(p + 14);
+        }
+        Some((head, len))
+    }
+
+    /// Submit one chain and wait until the device has used it. Returns the
+    /// length the device wrote, or `None` (no room, or no answer in time).
+    /// For queues with one request at a time: other completions arriving
+    /// meanwhile are dropped.
+    pub fn submit_wait(&mut self, bufs: &[(u64, u32, bool)]) -> Option<u32> {
+        let head = self.submit(bufs)?;
+        for _ in 0..20_000_000u64 {
+            match self.poll() {
+                Some((h, len)) if h == head => return Some(len),
+                Some(_) => {}
+                None => xstd::process::yield_now(),
+            }
         }
         None
     }

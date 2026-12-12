@@ -99,6 +99,9 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
   drivers/gpu/         der virtio-gpu-Treiber (seit 0.51): eigener Prozess,
                        bedient den Bildschirm als "gpu" (Protokoll in
                        libs/xstd/src/gpu.rs)
+  drivers/snd/         der virtio-sound-Treiber (seit 0.52): eigener
+                       Prozess, spielt Ton als "snd" (Protokoll in
+                       libs/xstd/src/snd.rs)
   servers/netstack/    der Netz-Server (seit 0.42): virtio-net + ARP/IPv4/
                        ICMP/DHCP/TCP/UDP, Loopback, TCP-Server (seit 0.49),
                        Sockets als "net" (Protokoll in
@@ -354,7 +357,7 @@ nicht pushen, melden.
 - **Untyped-Budget** (pid 0: 16 MiB seit 0.51, davor 4 MiB) deckt DMA, `FRAME_ALLOC` und
   Kernel-Stacks (SPAWN/THREAD_CREATE) zusammen ab. Wer zu viel allokiert, bekommt `[cap] DENY … budget exhausted`.
   Die Dienste bekommen ihren Teil per `UNTYPED_SPLIT` (vfs 96 KiB, blk 56 KiB,
-  net 384 KiB seit 0.50, gpu 4,5 MiB seit 0.51). Ein einzelner DMA-Puffer über 1 MiB wird unabhängig vom
+  net 384 KiB seit 0.50, gpu 4,5 MiB seit 0.51, snd 192 KiB seit 0.52). Ein einzelner DMA-Puffer über 1 MiB wird unabhängig vom
   Budget verweigert (Prüfung in `cap_demo`).
 - **Blockieren ist echt (seit 0.23.0).** `RECV`/`WAIT` parken den Prozess
   (`State::Blocked`) und kehren erst zurück, wenn ein `wake` ihn weckt — `SEND`
@@ -422,6 +425,16 @@ nicht pushen, melden.
   `PCI_COMMAND` ein (Bus-Master). **Achtung:** QEMU lässt virtio-DMA auch
   ohne Bus-Master-Bit durch — ein Test, der nur „DMA klappt“ prüft,
   beweist das Bit nicht; init liest darum das Befehlsregister zurück.
+  Einen neuen modernen virtio-Treiber startet init über
+  `modern_driver_start` (Gerätenummer, Image, Name, Budget).
+  `Queue::submit`/`poll` erlauben mehrere Anfragen gleichzeitig
+  (`submit_wait` nur für Queues mit einer Anfrage zur Zeit).
+- **Ton-Test ist sample-genau (seit 0.52):** xtask vergleicht die
+  WAV-Aufnahme Sample für Sample mit dem Testton aus init (`snd_demo`,
+  440/880 Hz, Amplitude 16384). Wer den Testton ändert, ändert
+  `check_audio` mit. Eine Prüfung nur auf Frequenz/Pegel/Länge reichte
+  NICHT: eine verlorene Periode wird ohne Lücke zusammengeklebt und fiel
+  nicht auf.
 - **Netz-Test mit Paketverlust (seit 0.42, nur im Test seit 0.50.1):**
   `xtask --test` setzt die Kernel-Kommandozeile `net_drop=7`; init liest sie
   (`SYSINFO_STR(2)`) und startet den Netz-Server dann mit

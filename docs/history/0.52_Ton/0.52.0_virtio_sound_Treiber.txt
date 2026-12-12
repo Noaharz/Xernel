@@ -1,0 +1,181 @@
+================================================================================
+0.52.0 — TONTREIBER IM USER-SPACE: VIRTIO-SOUND (PCM-AUSGABE)
+================================================================================
+
+Zeitraum:      2026-12-12
+Ergebnis:      Xernel kann Ton ausgeben.
+               - drivers/snd betreibt ein virtio-sound-Geraet als eigener
+                 Prozess und bedient es als Dienst "snd".
+               - Ein Client schreibt S16-Samples (Stereo, 48 kHz) in einen
+                 geteilten Frame.
+               - Der Treiber spielt sie lueckenlos aus einem Ring von 8
+                 Perioden.
+               - Die Virtqueues in xdriver koennen jetzt mehrere Anfragen
+                 gleichzeitig.
+               - Keine neuen Syscalls: alles steht auf den Primitiven
+                 aus 0.51.
+               - Der Boot-Test laesst QEMU den Ton als WAV aufnehmen und
+                 vergleicht jedes Sample mit dem berechneten Testton.
+
+
+--------------------------------------------------------------------------------
+WARUM SO
+--------------------------------------------------------------------------------
+
+Ton ist ein Datenstrom mit Echtzeit-Anspruch. Das Grafikbild aus 0.51 darf
+einen Moment spaeter kommen; beim Ton wird jede Luecke sofort hoerbar
+(Unterlauf).
+
+Daraus folgen zwei Dinge.
+
+1. Mehrere Anfragen gleichzeitig.
+   Waehrend das Geraet eine Periode abspielt, muessen die naechsten schon
+   bei ihm liegen. Queue in xdriver hatte nur submit_wait (eine Anfrage,
+   warten).
+   Jetzt gibt es dazu:
+     - submit: einreichen, ohne zu warten;
+     - poll: fertige Ketten abholen;
+     - eine freie Descriptor-Liste.
+   submit_wait bleibt fuer Steuer-Queues. Davon hat jeder kuenftige
+   virtio-Treiber etwas (Netz, Block, Eingabe), nicht nur der Ton.
+
+2. Samples gehen ueber geteilten Speicher, nicht ueber Nachrichten.
+   Eine Nachricht traegt ein Wort plus wenige Bytes; Ton sind 192 KB pro
+   Sekunde. Jede Sitzung bekommt darum einen Frame (16 KiB), wie die
+   Sitzungen von blk und net.
+
+Init startet GPU und Ton jetzt ueber dieselbe Funktion
+(modern_driver_start: Geraetenummer, Image, Name, Budget). Ein dritter
+moderner virtio-Treiber ist damit eine Zeile.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+drivers/snd (Image snd.elf) hat dieselbe Autoritaet wie der
+GPU-Treiber: Namensdienst, Budget (192 KiB), eine IoMem-Cap nur fuer
+sein Registerfenster und XERNEL_PCI_DEV.
+
+Ablauf beim Start:
+  1. PCI_COMMAND (Speicher + Bus-Master).
+  2. Transport oeffnen.
+  3. Pruefen, dass die Seite hinter dem Fenster verweigert wird.
+  4. Queues einrichten: Steuer-Queue 0, Sende-Queue 2.
+  5. PCM_INFO fuer alle Streams. Gewaehlt wird der erste
+     Ausgabe-Stream mit S16 bei 48 kHz (sonst 44,1 kHz), wenn moeglich
+     mit 2 Kanaelen.
+  6. PCM_SET_PARAMS (Puffer 32 KiB, Periode 4 KiB), dann PCM_PREPARE.
+  7. Als "snd" anmelden.
+
+Abspielen:
+  - Ein Ring aus 8 Perioden zu 4096 Bytes in DMA-Speicher.
+  - Ist eine Periode voll, geht sie als Kette an die Sende-Queue:
+    Kopf (Stream-Nummer), Daten, Status.
+  - Liegen zwei Perioden beim Geraet, folgt PCM_START.
+  - Ist der Ring voll, wartet OP_WRITE, bis das Geraet eine Periode
+    zurueckgibt. Das ist die Gegendruck-Stelle: ein Client, der weiter
+    schreibt, laeuft im Takt der Ausgabe.
+  - OP_DRAIN reicht den Rest ein, wartet, bis alles zurueck ist, und
+    sendet PCM_STOP.
+
+Protokoll xstd::snd:
+  OP_SESSION       Sitzung
+  OP_INFO          rate << 16 | Kanaele << 8 | Bits
+  OP_ATTACH_FRAME  der Sample-Frame
+  OP_WRITE         len; muss ganze Frames umfassen, sonst EINVAL
+  OP_DRAIN
+Der Client heisst xstd::snd::Output (open, buffer, write, drain).
+
+Init (snd_demo) spielt 0,5 s Testton: links 440 Hz, rechts 880 Hz,
+Amplitude 16384. Der Sinus kommt ohne libm aus: ein Zeiger (c, s)
+dreht sich pro Sample um einen festen Winkel und wird nachnormiert.
+
+xtask:
+  - Haengt -device virtio-sound-pci,audiodev=snd0,streams=1 an
+    (nur Ausgabe).
+  - Im Test -audiodev wav,...,path=target/audio-<arch>-<start>.wav,
+    sonst das Backend aus XERNEL_AUDIO (z. B. coreaudio), ohne
+    Angabe "none".
+  - check_audio sucht den Anfang des Tons (das Sample vor dem ersten
+    Nicht-Null-Wert, weil sin(0) = 0) und vergleicht ab dort JEDES
+    Sample mit sin(2 pi f n / 48000) * 16384, Toleranz 8.
+  - Danach muss Stille folgen.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+   Tontreiber (snd.elf): Image 6, Geraet an PCI-Platz 6, Registerfenster
+     0xfe010000 + 16 KiB
+   Tontreiber (snd.elf): Befehlsregister des Geraets jetzt 0x0106
+     (Speicher + Bus-Master an)
+  [snd] bereit als "snd": PCI-Platz 6, Stream 0 von 1, S16 2 Kanaele
+        48000 Hz, 8 Perioden zu 4096 Bytes, fremder Speicher verweigert
+  [snd-test] Ton gespielt (0,5 s, links 440 Hz, rechts 880 Hz, 48000 Hz,
+             2 Kanaele; halbe Bloecke abgewiesen)
+  xtask: Start 1: Aufnahme von virtio-sound: links 440 Hz, 23680/24000
+         Samples exakt (Abweichung <= 1); rechts 880 Hz, 23680/24000
+         Samples exakt (Abweichung <= 1) (48000 Hz)
+  xtask: boot-test PASSED
+
+Laeufe: x86_64 (2 Kerne), AArch64 und x86_64 mit 4 Kernen, jeweils
+beide Starts PASSED.
+
+Gegenprobe, und was sie gelehrt hat: der Treiber verwirft
+absichtlich die 6. Periode (21 ms Ton).
+  - Erster Pruefer (Frequenz ueber Nulldurchgaenge, Spitzenpegel,
+    Dauer 0,4-0,6 s, dazu Lueckensuche): Ergebnis PASSED, also
+    FALSCH GRUEN.
+      Grund: eine verlorene Periode laesst keine Stille zurueck. Der
+      Ton wird nahtlos zusammengeklebt, mit einem Phasensprung.
+      Frequenz und Pegel bleiben, die Dauer sinkt nur auf 0,479 s.
+  - Darum der sample-genaue Vergleich. Damit ist dieselbe Gegenprobe
+    rot:
+      Error: boot-test FAILED (Start 1: Ton)
+        Kanal links: Sample 5120 des Tons ist 14824, erwartet -6663
+        (440 Hz) — Ton nicht lueckenlos
+    5120 = 5 Perioden zu 1024 Stereo-Frames: genau die fehlende.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+  - Nur virtio-sound, also QEMU und virtualisierte Umgebungen. Fuer echte
+    Soundchips (Intel HDA, USB-Audio) gibt es keinen Treiber.
+  - Nur Ausgabe, ein Stream, festes Format: S16, 48 oder 44,1 kHz.
+  - Kein Mischen: alle Sitzungen spielen in denselben Ring.
+  - Keine Lautstaerke, keine Jacks/Ereignis-Queue, keine Kanalkarten.
+  - Abfrage statt Interrupts: der Treiber gibt waehrend des Wartens die
+    CPU per yield ab, wacht aber nicht genau dann auf, wenn eine Periode
+    fertig ist. Bei hoher Last waere ein Unterlauf moeglich. Ohne
+    IRQ-Caps (Kernel) geht es nicht besser.
+  - OP_DRAIN kehrt zurueck, wenn das Geraet alle Perioden
+    zurueckgegeben hat, also uebernommen, nicht unbedingt schon hoerbar.
+    In der Aufnahme fehlt darum manchmal das Ende: QEMU wird beendet,
+    bevor es die letzten bis zu ~400 Samples schreibt (23582-24000 von
+    24000). Der Pruefer verlangt mindestens 0,45 s.
+  - Die Bereit-Meldungen von init ("Tontreiber ...") koennen weiter mit
+    anderen Ausgaben verzahnt sein. Sie sind nur Anzeige; xtask prueft
+    keine davon.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/libs/xdriver/src/virtio.rs   Queue: submit/poll, freie
+                                    Descriptor-Liste
+Xernel/libs/xstd/src/snd.rs         neu: Protokoll + Output-Client
+Xernel/libs/xstd/src/lib.rs         mod snd
+Xernel/drivers/snd/                 neu: der Treiber
+Xernel/userland/init/src/main.rs    modern_driver_start (GPU + Ton),
+                                    snd_start, snd_demo, Osc
+Xernel/xtask/src/main.rs            Geraet, WAV-Aufnahme/XERNEL_AUDIO,
+                                    check_audio, Build/ISO
+Xernel/boot/limine.cfg              Modul snd.elf
+Xernel/kernel/src/syscall.rs        KERNEL_VERSION 0.52.0
+Xernel/Cargo.toml                   Workspace-Mitglied drivers/snd
+docs/book/src/status.md, AGENTS.md
