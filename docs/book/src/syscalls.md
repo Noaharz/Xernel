@@ -26,6 +26,9 @@ Register unterscheiden sich.
 **Fehlervektor** (`FAULT_INFO`, Feld `vector`): x86_64 die Vektornummer (14 =
 #PF), AArch64 die Exception-Klasse aus `ESR_EL1` (0x24 = Data Abort aus EL0);
 `code` ist dort das ganze `ESR_EL1`. Portabel ist das Feld `kind`.
+**Zähler ohne Syscall (AArch64, seit 0.55):** der User-Mode darf
+`CNTVCT_EL0` und `CNTFRQ_EL0` lesen (wie unter Linux; Go wartet damit in
+Spin-Schleifen). Timer-Register und der physische Zähler bleiben dem Kernel.
 
 ## Syscall-Tabelle
 

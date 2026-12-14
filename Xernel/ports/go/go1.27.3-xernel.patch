@@ -1,0 +1,5196 @@
+diff --git a/src/cmd/dist/build.go b/src/cmd/dist/build.go
+index 78d55bec..fd183c07 100644
+--- a/src/cmd/dist/build.go
++++ b/src/cmd/dist/build.go
+@@ -94,6 +94,7 @@ var okgoos = []string{
+ 	"ios",
+ 	"js",
+ 	"wasip1",
++	"xernel",
+ 	"linux",
+ 	"android",
+ 	"solaris",
+diff --git a/src/cmd/internal/obj/x86/asm6.go b/src/cmd/internal/obj/x86/asm6.go
+index 89b64f4e..e84dbe6c 100644
+--- a/src/cmd/internal/obj/x86/asm6.go
++++ b/src/cmd/internal/obj/x86/asm6.go
+@@ -2564,7 +2564,8 @@ func prefixof(ctxt *obj.Link, a *obj.Addr) int {
+ 				objabi.Hfreebsd,
+ 				objabi.Hnetbsd,
+ 				objabi.Hopenbsd,
+-				objabi.Hsolaris:
++				objabi.Hsolaris,
++				objabi.Hxernel:
+ 				return 0x64 // FS
+ 
+ 			case objabi.Hdarwin:
+diff --git a/src/cmd/internal/objabi/head.go b/src/cmd/internal/objabi/head.go
+index 3109b5cb..912233b8 100644
+--- a/src/cmd/internal/objabi/head.go
++++ b/src/cmd/internal/objabi/head.go
+@@ -49,6 +49,7 @@ const (
+ 	Hwasip1
+ 	Hwindows
+ 	Haix
++	Hxernel
+ )
+ 
+ func (h *HeadType) Set(s string) error {
+@@ -77,6 +78,8 @@ func (h *HeadType) Set(s string) error {
+ 		*h = Hwasip1
+ 	case "windows":
+ 		*h = Hwindows
++	case "xernel":
++		*h = Hxernel
+ 	default:
+ 		return fmt.Errorf("invalid headtype: %q", s)
+ 	}
+@@ -109,6 +112,8 @@ func (h HeadType) String() string {
+ 		return "wasip1"
+ 	case Hwindows:
+ 		return "windows"
++	case Hxernel:
++		return "xernel"
+ 	}
+ 	return fmt.Sprintf("HeadType(%d)", h)
+ }
+diff --git a/src/cmd/link/internal/amd64/obj.go b/src/cmd/link/internal/amd64/obj.go
+index 3a6141b9..50c8443e 100644
+--- a/src/cmd/link/internal/amd64/obj.go
++++ b/src/cmd/link/internal/amd64/obj.go
+@@ -118,6 +118,17 @@ func archinit(ctxt *ld.Link) {
+ 			*ld.FlagTextAddr = ld.Rnd(1<<22, *ld.FlagRound) + int64(ld.HEADR)
+ 		}
+ 
++	case objabi.Hxernel: /* Xernel: static ELF, loaded at 1 GiB (clear of
++		 * the user stack at 8 MiB and the heap at 256 MiB) */
++		ld.Elfinit(ctxt)
++		ld.HEADR = ld.ELFRESERVE
++		if *ld.FlagRound == -1 {
++			*ld.FlagRound = 4096
++		}
++		if *ld.FlagTextAddr == -1 {
++			*ld.FlagTextAddr = ld.Rnd(0x40000000, *ld.FlagRound) + int64(ld.HEADR)
++		}
++
+ 	case objabi.Hwindows: /* PE executable */
+ 		// ld.HEADR, ld.FlagTextAddr, ld.FlagRound are set in ld.Peinit
+ 		return
+diff --git a/src/cmd/link/internal/arm64/obj.go b/src/cmd/link/internal/arm64/obj.go
+index 3d358155..d1c78ed1 100644
+--- a/src/cmd/link/internal/arm64/obj.go
++++ b/src/cmd/link/internal/arm64/obj.go
+@@ -106,6 +106,17 @@ func archinit(ctxt *ld.Link) {
+ 			*ld.FlagTextAddr = ld.Rnd(0x10000, *ld.FlagRound) + int64(ld.HEADR)
+ 		}
+ 
++	case objabi.Hxernel: /* Xernel: static ELF, loaded at 1 GiB (clear of
++		 * the user stack at 8 MiB and the heap at 256 MiB) */
++		ld.Elfinit(ctxt)
++		ld.HEADR = ld.ELFRESERVE
++		if *ld.FlagRound == -1 {
++			*ld.FlagRound = 0x10000
++		}
++		if *ld.FlagTextAddr == -1 {
++			*ld.FlagTextAddr = ld.Rnd(0x40000000, *ld.FlagRound) + int64(ld.HEADR)
++		}
++
+ 	case objabi.Hdarwin: /* apple MACH */
+ 		ld.HEADR = ld.INITIAL_MACHO_HEADR
+ 		if *ld.FlagRound == -1 {
+diff --git a/src/cmd/link/internal/ld/asmb.go b/src/cmd/link/internal/ld/asmb.go
+index 2088e13b..ae499502 100644
+--- a/src/cmd/link/internal/ld/asmb.go
++++ b/src/cmd/link/internal/ld/asmb.go
+@@ -111,7 +111,8 @@ func asmb2(ctxt *Link) {
+ 		objabi.Hlinux,
+ 		objabi.Hnetbsd,
+ 		objabi.Hopenbsd,
+-		objabi.Hsolaris:
++		objabi.Hsolaris,
++		objabi.Hxernel:
+ 		asmbElf(ctxt)
+ 	}
+ 
+diff --git a/src/cmd/link/internal/ld/sym.go b/src/cmd/link/internal/ld/sym.go
+index 6ae11060..01446329 100644
+--- a/src/cmd/link/internal/ld/sym.go
++++ b/src/cmd/link/internal/ld/sym.go
+@@ -83,7 +83,8 @@ func (ctxt *Link) computeTLSOffset() {
+ 		objabi.Hnetbsd,
+ 		objabi.Hopenbsd,
+ 		objabi.Hdragonfly,
+-		objabi.Hsolaris:
++		objabi.Hsolaris,
++		objabi.Hxernel:
+ 		/*
+ 		 * ELF uses TLS offset negative from FS.
+ 		 * Translate 0(FS) and 8(FS) into -16(FS) and -8(FS).
+diff --git a/src/crypto/internal/sysrand/rand_xernel.go b/src/crypto/internal/sysrand/rand_xernel.go
+new file mode 100644
+index 00000000..30393f75
+--- /dev/null
++++ b/src/crypto/internal/sysrand/rand_xernel.go
+@@ -0,0 +1,13 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package sysrand
++
++import "syscall"
++
++func read(b []byte) error {
++	// Xernel has no entropy source yet: RandomGet fails with ENOSYS, and
++	// crypto/rand reports it instead of handing out predictable bytes.
++	return syscall.RandomGet(b)
++}
+diff --git a/src/crypto/x509/root_unix.go b/src/crypto/x509/root_unix.go
+index 3f84b55f..a7e20542 100644
+--- a/src/crypto/x509/root_unix.go
++++ b/src/crypto/x509/root_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1
++//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1 || xernel
+ 
+ package x509
+ 
+diff --git a/src/internal/filepathlite/path_unix.go b/src/internal/filepathlite/path_unix.go
+index e31f1ae7..5274e5a6 100644
+--- a/src/internal/filepathlite/path_unix.go
++++ b/src/internal/filepathlite/path_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package filepathlite
+ 
+diff --git a/src/internal/goos/zgoos_aix.go b/src/internal/goos/zgoos_aix.go
+index 24e05c93..fde70b75 100644
+--- a/src/internal/goos/zgoos_aix.go
++++ b/src/internal/goos/zgoos_aix.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_android.go b/src/internal/goos/zgoos_android.go
+index 3c4a3185..22e80b72 100644
+--- a/src/internal/goos/zgoos_android.go
++++ b/src/internal/goos/zgoos_android.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_darwin.go b/src/internal/goos/zgoos_darwin.go
+index 10b14998..61e0226c 100644
+--- a/src/internal/goos/zgoos_darwin.go
++++ b/src/internal/goos/zgoos_darwin.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_dragonfly.go b/src/internal/goos/zgoos_dragonfly.go
+index b92d1269..271fea20 100644
+--- a/src/internal/goos/zgoos_dragonfly.go
++++ b/src/internal/goos/zgoos_dragonfly.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_freebsd.go b/src/internal/goos/zgoos_freebsd.go
+index f547591a..321a8b47 100644
+--- a/src/internal/goos/zgoos_freebsd.go
++++ b/src/internal/goos/zgoos_freebsd.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_hurd.go b/src/internal/goos/zgoos_hurd.go
+index 1189d65d..ad4f8457 100644
+--- a/src/internal/goos/zgoos_hurd.go
++++ b/src/internal/goos/zgoos_hurd.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_illumos.go b/src/internal/goos/zgoos_illumos.go
+index 4f025408..97bc73ba 100644
+--- a/src/internal/goos/zgoos_illumos.go
++++ b/src/internal/goos/zgoos_illumos.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_ios.go b/src/internal/goos/zgoos_ios.go
+index 02f3586f..d012ba2a 100644
+--- a/src/internal/goos/zgoos_ios.go
++++ b/src/internal/goos/zgoos_ios.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_js.go b/src/internal/goos/zgoos_js.go
+index 48187418..866836bf 100644
+--- a/src/internal/goos/zgoos_js.go
++++ b/src/internal/goos/zgoos_js.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_linux.go b/src/internal/goos/zgoos_linux.go
+index 6f4d4e07..769484c4 100644
+--- a/src/internal/goos/zgoos_linux.go
++++ b/src/internal/goos/zgoos_linux.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_netbsd.go b/src/internal/goos/zgoos_netbsd.go
+index 948603df..3d8c3a43 100644
+--- a/src/internal/goos/zgoos_netbsd.go
++++ b/src/internal/goos/zgoos_netbsd.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_openbsd.go b/src/internal/goos/zgoos_openbsd.go
+index f4b20145..9a91a04b 100644
+--- a/src/internal/goos/zgoos_openbsd.go
++++ b/src/internal/goos/zgoos_openbsd.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 1
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_plan9.go b/src/internal/goos/zgoos_plan9.go
+index 95572dff..b2995013 100644
+--- a/src/internal/goos/zgoos_plan9.go
++++ b/src/internal/goos/zgoos_plan9.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 1
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_solaris.go b/src/internal/goos/zgoos_solaris.go
+index c7058260..bd1a651b 100644
+--- a/src/internal/goos/zgoos_solaris.go
++++ b/src/internal/goos/zgoos_solaris.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 1
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_wasip1.go b/src/internal/goos/zgoos_wasip1.go
+index ae35eeba..bb0a095c 100644
+--- a/src/internal/goos/zgoos_wasip1.go
++++ b/src/internal/goos/zgoos_wasip1.go
+@@ -1,6 +1,6 @@
+ // Code generated by gengoos.go using 'go generate'. DO NOT EDIT.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package goos
+ 
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 1
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_windows.go b/src/internal/goos/zgoos_windows.go
+index f89f4cf8..a54ad3b4 100644
+--- a/src/internal/goos/zgoos_windows.go
++++ b/src/internal/goos/zgoos_windows.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 1
+ const IsZos = 0
+diff --git a/src/internal/goos/zgoos_xernel.go b/src/internal/goos/zgoos_xernel.go
+new file mode 100644
+index 00000000..49ca0337
+--- /dev/null
++++ b/src/internal/goos/zgoos_xernel.go
+@@ -0,0 +1,27 @@
++// Code generated by gengoos.go using 'go generate'. DO NOT EDIT.
++
++//go:build xernel
++
++package goos
++
++const GOOS = `xernel`
++
++const IsAix = 0
++const IsAndroid = 0
++const IsDarwin = 0
++const IsDragonfly = 0
++const IsFreebsd = 0
++const IsHurd = 0
++const IsIllumos = 0
++const IsIos = 0
++const IsJs = 0
++const IsLinux = 0
++const IsNacl = 0
++const IsNetbsd = 0
++const IsOpenbsd = 0
++const IsPlan9 = 0
++const IsSolaris = 0
++const IsWasip1 = 0
++const IsXernel = 1
++const IsWindows = 0
++const IsZos = 0
+diff --git a/src/internal/goos/zgoos_zos.go b/src/internal/goos/zgoos_zos.go
+index 29fb0f8b..5c6066b1 100644
+--- a/src/internal/goos/zgoos_zos.go
++++ b/src/internal/goos/zgoos_zos.go
+@@ -22,5 +22,6 @@ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+ const IsWasip1 = 0
++const IsXernel = 0
+ const IsWindows = 0
+ const IsZos = 1
+diff --git a/src/internal/platform/zosarch.go b/src/internal/platform/zosarch.go
+index ec6368e8..6cbd1c5d 100644
+--- a/src/internal/platform/zosarch.go
++++ b/src/internal/platform/zosarch.go
+@@ -54,6 +54,8 @@ var List = []OSArch{
+ 	{"plan9", "arm"},
+ 	{"solaris", "amd64"},
+ 	{"wasip1", "wasm"},
++	{"xernel", "amd64"},
++	{"xernel", "arm64"},
+ 	{"windows", "386"},
+ 	{"windows", "amd64"},
+ 	{"windows", "arm64"},
+@@ -106,6 +108,8 @@ var distInfo = map[OSArch]osArchInfo{
+ 	{"plan9", "arm"}:       {},
+ 	{"solaris", "amd64"}:   {CgoSupported: true},
+ 	{"wasip1", "wasm"}:     {},
++	{"xernel", "amd64"}:    {},
++	{"xernel", "arm64"}:    {},
+ 	{"windows", "386"}:     {CgoSupported: true, FirstClass: true},
+ 	{"windows", "amd64"}:   {CgoSupported: true, FirstClass: true},
+ 	{"windows", "arm64"}:   {CgoSupported: true},
+diff --git a/src/internal/poll/errno_unix.go b/src/internal/poll/errno_unix.go
+index d1a18abd..a2de4607 100644
+--- a/src/internal/poll/errno_unix.go
++++ b/src/internal/poll/errno_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || wasip1
++//go:build unix || wasip1 || xernel
+ 
+ package poll
+ 
+diff --git a/src/internal/poll/fd_fsync_posix.go b/src/internal/poll/fd_fsync_posix.go
+index 469ca75b..268ace08 100644
+--- a/src/internal/poll/fd_fsync_posix.go
++++ b/src/internal/poll/fd_fsync_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1
++//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1 || xernel
+ 
+ package poll
+ 
+diff --git a/src/internal/poll/fd_poll_runtime.go b/src/internal/poll/fd_poll_runtime.go
+index 2aef1124..3d7bc636 100644
+--- a/src/internal/poll/fd_poll_runtime.go
++++ b/src/internal/poll/fd_poll_runtime.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || windows || wasip1
++//go:build unix || windows || wasip1 || xernel
+ 
+ package poll
+ 
+diff --git a/src/internal/poll/fd_posix.go b/src/internal/poll/fd_posix.go
+index 12f13864..576b6716 100644
+--- a/src/internal/poll/fd_posix.go
++++ b/src/internal/poll/fd_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1 || windows
++//go:build unix || (js && wasm) || wasip1 || xernel || windows
+ 
+ package poll
+ 
+diff --git a/src/internal/poll/fd_unix.go b/src/internal/poll/fd_unix.go
+index bebf01a8..c15f93de 100644
+--- a/src/internal/poll/fd_unix.go
++++ b/src/internal/poll/fd_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package poll
+ 
+diff --git a/src/internal/poll/fd_xernel.go b/src/internal/poll/fd_xernel.go
+new file mode 100644
+index 00000000..4f83d287
+--- /dev/null
++++ b/src/internal/poll/fd_xernel.go
+@@ -0,0 +1,236 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package poll
++
++import (
++	"internal/byteorder"
++	"sync/atomic"
++	"syscall"
++	"unsafe"
++)
++
++type SysFile struct {
++	// RefCountPtr is a pointer to the reference count of Sysfd.
++	//
++	// WASI preview 1 lacks a dup(2) system call. When the os and net packages
++	// need to share a file/socket, instead of duplicating the underlying file
++	// descriptor, we instead provide a way to copy FD instances and manage the
++	// underlying file descriptor with reference counting.
++	RefCountPtr *int32
++
++	// RefCount is the reference count of Sysfd. When a copy of an FD is made,
++	// it points to the reference count of the original FD instance.
++	RefCount int32
++
++	// Cache for the file type, lazily initialized when Seek is called.
++	Filetype uint32
++
++	// If the file represents a directory, this field contains the current
++	// readdir position. It is reset to zero if the program calls Seek(0, 0).
++	Dircookie uint64
++
++	// Absolute path of the file, as returned by syscall.PathOpen;
++	// this is used by Fchdir to emulate setting the current directory
++	// to an open file descriptor.
++	Path string
++
++	// TODO(achille): it could be meaningful to move isFile from FD to a method
++	// on this struct type, and expose it as `IsFile() bool` which derives the
++	// result from the Filetype field. We would need to ensure that Filetype is
++	// always set instead of being lazily initialized.
++}
++
++func (s *SysFile) init() {
++	if s.RefCountPtr == nil {
++		s.RefCount = 1
++		s.RefCountPtr = &s.RefCount
++	}
++}
++
++func (s *SysFile) ref() SysFile {
++	atomic.AddInt32(s.RefCountPtr, +1)
++	return SysFile{RefCountPtr: s.RefCountPtr}
++}
++
++func (s *SysFile) destroy(fd int) error {
++	if s.RefCountPtr != nil && atomic.AddInt32(s.RefCountPtr, -1) > 0 {
++		return nil
++	}
++
++	// We don't use ignoringEINTR here because POSIX does not define
++	// whether the descriptor is closed if close returns EINTR.
++	// If the descriptor is indeed closed, using a loop would race
++	// with some other goroutine opening a new descriptor.
++	// (The Linux kernel guarantees that it is closed on an EINTR error.)
++	return CloseFunc(fd)
++}
++
++// Copy creates a copy of the FD.
++//
++// The FD instance points to the same underlying file descriptor. The file
++// descriptor isn't closed until all FD instances that refer to it have been
++// closed/destroyed.
++func (fd *FD) Copy() FD {
++	return FD{
++		Sysfd:         fd.Sysfd,
++		SysFile:       fd.SysFile.ref(),
++		IsStream:      fd.IsStream,
++		ZeroReadIsEOF: fd.ZeroReadIsEOF,
++		isBlocking:    fd.isBlocking,
++		isFile:        fd.isFile,
++	}
++}
++
++// dupCloseOnExecOld always errors on wasip1 because there is no mechanism to
++// duplicate file descriptors.
++func dupCloseOnExecOld(fd int) (int, string, error) {
++	return -1, "dup", syscall.ENOSYS
++}
++
++// Fchdir wraps syscall.Fchdir.
++func (fd *FD) Fchdir() error {
++	if err := fd.incref(); err != nil {
++		return err
++	}
++	defer fd.decref()
++	return syscall.Chdir(fd.Path)
++}
++
++// ReadDir wraps syscall.ReadDir.
++// We treat this like an ordinary system call rather than a call
++// that tries to fill the buffer.
++func (fd *FD) ReadDir(buf []byte, cookie syscall.Dircookie) (int, error) {
++	if err := fd.incref(); err != nil {
++		return 0, err
++	}
++	defer fd.decref()
++	for {
++		n, err := syscall.ReadDir(fd.Sysfd, buf, cookie)
++		if err != nil {
++			n = 0
++			if err == syscall.EAGAIN && fd.pd.pollable() {
++				if err = fd.pd.waitRead(fd.isFile); err == nil {
++					continue
++				}
++			}
++		}
++		// Do not call eofError; caller does not expect to see io.EOF.
++		return n, err
++	}
++}
++
++func (fd *FD) ReadDirent(buf []byte) (int, error) {
++	n, err := fd.ReadDir(buf, fd.Dircookie)
++	if err != nil {
++		return 0, err
++	}
++	if n <= 0 {
++		return n, nil // EOF
++	}
++
++	// We assume that the caller of ReadDirent will consume the entire buffer
++	// up to the last full entry, so we scan through the buffer looking for the
++	// value of the last next cookie.
++	b := buf[:n]
++
++	for len(b) > 0 {
++		next, ok := direntNext(b)
++		if !ok {
++			break
++		}
++		size, ok := direntReclen(b)
++		if !ok {
++			break
++		}
++		if size > uint64(len(b)) {
++			break
++		}
++		fd.Dircookie = syscall.Dircookie(next)
++		b = b[size:]
++	}
++
++	// Trim a potentially incomplete trailing entry; this is necessary because
++	// the code in src/os/dir_unix.go does not deal well with partial values in
++	// calls to direntReclen, etc... and ends up causing an early EOF before all
++	// directory entries were consumed. ReadDirent is called with a large enough
++	// buffer (8 KiB) that at least one entry should always fit, tho this seems
++	// a bit brittle but cannot be addressed without a large change of the
++	// algorithm in the os.(*File).readdir method.
++	return n - len(b), nil
++}
++
++// Seek wraps syscall.Seek.
++func (fd *FD) Seek(offset int64, whence int) (int64, error) {
++	if err := fd.incref(); err != nil {
++		return 0, err
++	}
++	defer fd.decref()
++	// syscall.Filetype is a uint8 but we store it as a uint32 in SysFile in
++	// order to use atomic load/store on the field, which is why we have to
++	// perform this type conversion.
++	fileType := syscall.Filetype(atomic.LoadUint32(&fd.Filetype))
++
++	if fileType == syscall.FILETYPE_UNKNOWN {
++		var stat syscall.Stat_t
++		if err := fd.Fstat(&stat); err != nil {
++			return 0, err
++		}
++		fileType = stat.Filetype
++		atomic.StoreUint32(&fd.Filetype, uint32(fileType))
++	}
++
++	if fileType == syscall.FILETYPE_DIRECTORY {
++		// If the file descriptor is opened on a directory, we reset the readdir
++		// cookie when seeking back to the beginning to allow reusing the file
++		// descriptor to scan the directory again.
++		if offset == 0 && whence == 0 {
++			fd.Dircookie = 0
++			return 0, nil
++		} else {
++			return 0, syscall.EINVAL
++		}
++	}
++
++	return syscall.Seek(fd.Sysfd, offset, whence)
++}
++
++// https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md#-dirent-record
++const sizeOfDirent = 24
++
++func direntReclen(buf []byte) (uint64, bool) {
++	namelen, ok := direntNamlen(buf)
++	return sizeOfDirent + namelen, ok
++}
++
++func direntNamlen(buf []byte) (uint64, bool) {
++	return readInt(buf, unsafe.Offsetof(syscall.Dirent{}.Namlen), unsafe.Sizeof(syscall.Dirent{}.Namlen))
++}
++
++func direntNext(buf []byte) (uint64, bool) {
++	return readInt(buf, unsafe.Offsetof(syscall.Dirent{}.Next), unsafe.Sizeof(syscall.Dirent{}.Next))
++}
++
++// readInt returns the size-bytes unsigned integer in native byte order at offset off.
++func readInt(b []byte, off, size uintptr) (u uint64, ok bool) {
++	if len(b) < int(off+size) {
++		return 0, false
++	}
++	return readIntLE(b[off:], size), true
++}
++
++func readIntLE(b []byte, size uintptr) uint64 {
++	switch size {
++	case 1:
++		return uint64(b[0])
++	case 2:
++		return uint64(byteorder.LEUint16(b))
++	case 4:
++		return uint64(byteorder.LEUint32(b))
++	case 8:
++		return uint64(byteorder.LEUint64(b))
++	default:
++		panic("internal/poll: readInt with unsupported size")
++	}
++}
+diff --git a/src/internal/poll/fstatat_unix.go b/src/internal/poll/fstatat_unix.go
+index cde8551a..69c60121 100644
+--- a/src/internal/poll/fstatat_unix.go
++++ b/src/internal/poll/fstatat_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || wasip1
++//go:build unix || wasip1 || xernel
+ 
+ package poll
+ 
+diff --git a/src/internal/poll/hook_unix.go b/src/internal/poll/hook_unix.go
+index b3f4f9eb..21b4e3f8 100644
+--- a/src/internal/poll/hook_unix.go
++++ b/src/internal/poll/hook_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package poll
+ 
+diff --git a/src/internal/poll/sys_cloexec.go b/src/internal/poll/sys_cloexec.go
+index 2c5da7d3..da5f9eaf 100644
+--- a/src/internal/poll/sys_cloexec.go
++++ b/src/internal/poll/sys_cloexec.go
+@@ -5,7 +5,7 @@
+ // This file implements accept for platforms that do not provide a fast path for
+ // setting SetNonblock and CloseOnExec.
+ 
+-//go:build aix || darwin || (js && wasm) || wasip1
++//go:build aix || darwin || (js && wasm) || wasip1 || xernel
+ 
+ package poll
+ 
+diff --git a/src/internal/syscall/unix/at_wasip1.go b/src/internal/syscall/unix/at_wasip1.go
+index dfbb365f..89069b2f 100644
+--- a/src/internal/syscall/unix/at_wasip1.go
++++ b/src/internal/syscall/unix/at_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/at_xernel.go b/src/internal/syscall/unix/at_xernel.go
+new file mode 100644
+index 00000000..b72b806b
+--- /dev/null
++++ b/src/internal/syscall/unix/at_xernel.go
+@@ -0,0 +1,175 @@
++// Copyright 2020 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package unix
++
++import (
++	"syscall"
++	"unsafe"
++)
++
++// The values of these constants are not part of the WASI API.
++const (
++	// UTIME_OMIT is the sentinel value to indicate that a time value should not
++	// be changed. It is useful for example to indicate for example with UtimesNano
++	// to avoid changing AccessTime or ModifiedTime.
++	// Its value must match syscall/fs_wasip1.go
++	UTIME_OMIT = -0x2
++
++	AT_REMOVEDIR        = 0x200
++	AT_SYMLINK_NOFOLLOW = 0x100
++)
++
++func Unlinkat(dirfd int, path string, flags int) error {
++	if flags&AT_REMOVEDIR == 0 {
++		return errnoErr(path_unlink_file(
++			int32(dirfd),
++			unsafe.StringData(path),
++			size(len(path)),
++		))
++	} else {
++		return errnoErr(path_remove_directory(
++			int32(dirfd),
++			unsafe.StringData(path),
++			size(len(path)),
++		))
++	}
++}
++
++func path_unlink_file(fd int32, path *byte, pathLen size) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func path_remove_directory(fd int32, path *byte, pathLen size) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func Openat(dirfd int, path string, flags int, perm uint32) (int, error) {
++	return syscall.Openat(dirfd, path, flags, perm)
++}
++
++func Fstatat(dirfd int, path string, stat *syscall.Stat_t, flags int) error {
++	var filestatFlags uint32
++	if flags&AT_SYMLINK_NOFOLLOW == 0 {
++		filestatFlags |= syscall.LOOKUP_SYMLINK_FOLLOW
++	}
++	return errnoErr(path_filestat_get(
++		int32(dirfd),
++		uint32(filestatFlags),
++		unsafe.StringData(path),
++		size(len(path)),
++		unsafe.Pointer(stat),
++	))
++}
++
++func path_filestat_get(fd int32, flags uint32, path *byte, pathLen size, buf unsafe.Pointer) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func Readlinkat(dirfd int, path string, buf []byte) (int, error) {
++	var nwritten size
++	errno := path_readlink(
++		int32(dirfd),
++		unsafe.StringData(path),
++		size(len(path)),
++		&buf[0],
++		size(len(buf)),
++		&nwritten)
++	return int(nwritten), errnoErr(errno)
++
++}
++
++type (
++	size = uint32
++)
++
++func path_readlink(fd int32, path *byte, pathLen size, buf *byte, bufLen size, nwritten *size) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func Mkdirat(dirfd int, path string, mode uint32) error {
++	if path == "" {
++		return syscall.EINVAL
++	}
++	return errnoErr(path_create_directory(
++		int32(dirfd),
++		unsafe.StringData(path),
++		size(len(path)),
++	))
++}
++
++func path_create_directory(fd int32, path *byte, pathLen size) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func Fchmodat(dirfd int, path string, mode uint32, flags int) error {
++	// WASI preview 1 doesn't support changing file modes.
++	return syscall.ENOSYS
++}
++
++func Fchownat(dirfd int, path string, uid, gid int, flags int) error {
++	// WASI preview 1 doesn't support changing file ownership.
++	return syscall.ENOSYS
++}
++
++func Renameat(olddirfd int, oldpath string, newdirfd int, newpath string) error {
++	if oldpath == "" || newpath == "" {
++		return syscall.EINVAL
++	}
++	return errnoErr(path_rename(
++		int32(olddirfd),
++		unsafe.StringData(oldpath),
++		size(len(oldpath)),
++		int32(newdirfd),
++		unsafe.StringData(newpath),
++		size(len(newpath)),
++	))
++}
++
++func path_rename(oldFd int32, oldPath *byte, oldPathLen size, newFd int32, newPath *byte, newPathLen size) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func Linkat(olddirfd int, oldpath string, newdirfd int, newpath string, flag int) error {
++	if oldpath == "" || newpath == "" {
++		return syscall.EINVAL
++	}
++	return errnoErr(path_link(
++		int32(olddirfd),
++		0,
++		unsafe.StringData(oldpath),
++		size(len(oldpath)),
++		int32(newdirfd),
++		unsafe.StringData(newpath),
++		size(len(newpath)),
++	))
++}
++
++func path_link(oldFd int32, oldFlags uint32, oldPath *byte, oldPathLen size, newFd int32, newPath *byte, newPathLen size) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func Symlinkat(oldpath string, newdirfd int, newpath string) error {
++	if oldpath == "" || newpath == "" {
++		return syscall.EINVAL
++	}
++	return errnoErr(path_symlink(
++		unsafe.StringData(oldpath),
++		size(len(oldpath)),
++		int32(newdirfd),
++		unsafe.StringData(newpath),
++		size(len(newpath)),
++	))
++}
++
++func path_symlink(oldPath *byte, oldPathLen size, fd int32, newPath *byte, newPathLen size) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func errnoErr(errno syscall.Errno) error {
++	if errno == 0 {
++		return nil
++	}
++	return errno
++}
+diff --git a/src/internal/syscall/unix/constants.go b/src/internal/syscall/unix/constants.go
+index 6a78dda7..13145a1b 100644
+--- a/src/internal/syscall/unix/constants.go
++++ b/src/internal/syscall/unix/constants.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || wasip1
++//go:build unix || wasip1 || xernel
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/fcntl_wasip1.go b/src/internal/syscall/unix/fcntl_wasip1.go
+index e70cd74b..9a4ba2e1 100644
+--- a/src/internal/syscall/unix/fcntl_wasip1.go
++++ b/src/internal/syscall/unix/fcntl_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/fcntl_xernel.go b/src/internal/syscall/unix/fcntl_xernel.go
+new file mode 100644
+index 00000000..46040d43
+--- /dev/null
++++ b/src/internal/syscall/unix/fcntl_xernel.go
+@@ -0,0 +1,15 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package unix
++
++import "syscall"
++
++func Fcntl(fd int, cmd int, arg int) (int, error) {
++	if cmd == syscall.F_GETFL {
++		flags, err := fd_fdstat_get_flags(fd)
++		return int(flags), err
++	}
++	return 0, syscall.ENOSYS
++}
+diff --git a/src/internal/syscall/unix/net_wasip1.go b/src/internal/syscall/unix/net_wasip1.go
+index 8a60e8f7..0b4035a6 100644
+--- a/src/internal/syscall/unix/net_wasip1.go
++++ b/src/internal/syscall/unix/net_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/net_xernel.go b/src/internal/syscall/unix/net_xernel.go
+new file mode 100644
+index 00000000..52f33b2a
+--- /dev/null
++++ b/src/internal/syscall/unix/net_xernel.go
+@@ -0,0 +1,42 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package unix
++
++import (
++	"syscall"
++	_ "unsafe"
++)
++
++func RecvfromInet4(fd int, p []byte, flags int, from *syscall.SockaddrInet4) (int, error) {
++	return 0, syscall.ENOSYS
++}
++
++func RecvfromInet6(fd int, p []byte, flags int, from *syscall.SockaddrInet6) (n int, err error) {
++	return 0, syscall.ENOSYS
++}
++
++func SendtoInet4(fd int, p []byte, flags int, to *syscall.SockaddrInet4) (err error) {
++	return syscall.ENOSYS
++}
++
++func SendtoInet6(fd int, p []byte, flags int, to *syscall.SockaddrInet6) (err error) {
++	return syscall.ENOSYS
++}
++
++func SendmsgNInet4(fd int, p, oob []byte, to *syscall.SockaddrInet4, flags int) (n int, err error) {
++	return 0, syscall.ENOSYS
++}
++
++func SendmsgNInet6(fd int, p, oob []byte, to *syscall.SockaddrInet6, flags int) (n int, err error) {
++	return 0, syscall.ENOSYS
++}
++
++func RecvmsgInet4(fd int, p, oob []byte, flags int, from *syscall.SockaddrInet4) (n, oobn int, recvflags int, err error) {
++	return 0, 0, 0, syscall.ENOSYS
++}
++
++func RecvmsgInet6(fd int, p, oob []byte, flags int, from *syscall.SockaddrInet6) (n, oobn int, recvflags int, err error) {
++	return 0, 0, 0, syscall.ENOSYS
++}
+diff --git a/src/internal/syscall/unix/nofollow_posix.go b/src/internal/syscall/unix/nofollow_posix.go
+index 3a5e0af0..c22108b1 100644
+--- a/src/internal/syscall/unix/nofollow_posix.go
++++ b/src/internal/syscall/unix/nofollow_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build (unix && !dragonfly && !freebsd && !netbsd) || wasip1
++//go:build (unix && !dragonfly && !freebsd && !netbsd) || wasip1 || xernel
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/nonblocking_wasip1.go b/src/internal/syscall/unix/nonblocking_wasip1.go
+index 5b2b53bf..89fc3e8a 100644
+--- a/src/internal/syscall/unix/nonblocking_wasip1.go
++++ b/src/internal/syscall/unix/nonblocking_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/nonblocking_xernel.go b/src/internal/syscall/unix/nonblocking_xernel.go
+new file mode 100644
+index 00000000..0b4ea4f6
+--- /dev/null
++++ b/src/internal/syscall/unix/nonblocking_xernel.go
+@@ -0,0 +1,29 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package unix
++
++import (
++	"syscall"
++	_ "unsafe" // for go:linkname
++)
++
++func IsNonblock(fd int) (nonblocking bool, err error) {
++	flags, e1 := fd_fdstat_get_flags(fd)
++	if e1 != nil {
++		return false, e1
++	}
++	return flags&syscall.FDFLAG_NONBLOCK != 0, nil
++}
++
++func HasNonblockFlag(flag int) bool {
++	return flag&syscall.FDFLAG_NONBLOCK != 0
++}
++
++// This helper is implemented in the syscall package. It means we don't have
++// to redefine the fd_fdstat_get host import or the fdstat struct it
++// populates.
++//
++//go:linkname fd_fdstat_get_flags syscall.fd_fdstat_get_flags
++func fd_fdstat_get_flags(fd int) (uint32, error)
+diff --git a/src/internal/syscall/unix/utimes.go b/src/internal/syscall/unix/utimes.go
+index 332a4b69..a5789036 100644
+--- a/src/internal/syscall/unix/utimes.go
++++ b/src/internal/syscall/unix/utimes.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix && !wasip1
++//go:build unix && !(wasip1 || xernel)
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/utimes_wasip1.go b/src/internal/syscall/unix/utimes_wasip1.go
+index a0711b0c..1c2b9444 100644
+--- a/src/internal/syscall/unix/utimes_wasip1.go
++++ b/src/internal/syscall/unix/utimes_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package unix
+ 
+diff --git a/src/internal/syscall/unix/utimes_xernel.go b/src/internal/syscall/unix/utimes_xernel.go
+new file mode 100644
+index 00000000..14c01968
+--- /dev/null
++++ b/src/internal/syscall/unix/utimes_xernel.go
+@@ -0,0 +1,40 @@
++// Copyright 2025 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package unix
++
++import (
++	"syscall"
++	"unsafe"
++)
++
++func path_filestat_set_times(fd int32, flags uint32, path *byte, pathLen size, atim uint64, mtim uint64, fstflags uint32) syscall.Errno {
++	return syscall.ENOSYS
++}
++
++func Utimensat(dirfd int, path string, times *[2]syscall.Timespec, flag int) error {
++	if path == "" {
++		return syscall.EINVAL
++	}
++	atime := syscall.TimespecToNsec(times[0])
++	mtime := syscall.TimespecToNsec(times[1])
++
++	var fflag uint32
++	if times[0].Nsec != UTIME_OMIT {
++		fflag |= syscall.FILESTAT_SET_ATIM
++	}
++	if times[1].Nsec != UTIME_OMIT {
++		fflag |= syscall.FILESTAT_SET_MTIM
++	}
++	errno := path_filestat_set_times(
++		int32(dirfd),
++		syscall.LOOKUP_SYMLINK_FOLLOW,
++		unsafe.StringData(path),
++		size(len(path)),
++		uint64(atime),
++		uint64(mtime),
++		fflag,
++	)
++	return errnoErr(errno)
++}
+diff --git a/src/internal/syslist/syslist.go b/src/internal/syslist/syslist.go
+index 2349b6ea..4e9d8377 100644
+--- a/src/internal/syslist/syslist.go
++++ b/src/internal/syslist/syslist.go
+@@ -31,6 +31,7 @@ var KnownOS = map[string]bool{
+ 	"plan9":     true,
+ 	"solaris":   true,
+ 	"wasip1":    true,
++	"xernel":    true,
+ 	"windows":   true,
+ 	"zos":       true,
+ }
+diff --git a/src/internal/testenv/testenv_notunix.go b/src/internal/testenv/testenv_notunix.go
+index a7df5f5d..ceed3df9 100644
+--- a/src/internal/testenv/testenv_notunix.go
++++ b/src/internal/testenv/testenv_notunix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build windows || plan9 || (js && wasm) || wasip1
++//go:build windows || plan9 || (js && wasm) || wasip1 || xernel
+ 
+ package testenv
+ 
+diff --git a/src/mime/type_unix.go b/src/mime/type_unix.go
+index 90414c1a..2b937396 100644
+--- a/src/mime/type_unix.go
++++ b/src/mime/type_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package mime
+ 
+diff --git a/src/net/cgo_stub.go b/src/net/cgo_stub.go
+index 640f5a4f..6a73108c 100644
+--- a/src/net/cgo_stub.go
++++ b/src/net/cgo_stub.go
+@@ -9,7 +9,7 @@
+ //   (Darwin always provides the cgo functions, in cgo_unix_syscall.go)
+ // - on wasip1, where cgo is never available
+ 
+-//go:build (netgo && unix) || (unix && !cgo && !darwin) || js || wasip1
++//go:build (netgo && unix) || (unix && !cgo && !darwin) || js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/conf.go b/src/net/conf.go
+index 92c5618d..8a180e43 100644
+--- a/src/net/conf.go
++++ b/src/net/conf.go
+@@ -140,7 +140,7 @@ func initConfVal() {
+ 
+ 	// The remaining checks are specific to Unix systems.
+ 	switch runtime.GOOS {
+-	case "plan9", "windows", "js", "wasip1":
++	case "plan9", "windows", "js", "wasip1", "xernel":
+ 		return
+ 	}
+ 
+diff --git a/src/net/error_posix.go b/src/net/error_posix.go
+index 84f80440..be31b044 100644
+--- a/src/net/error_posix.go
++++ b/src/net/error_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package net
+ 
+diff --git a/src/net/error_unix.go b/src/net/error_unix.go
+index d6948670..1198b64c 100644
+--- a/src/net/error_unix.go
++++ b/src/net/error_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1
++//go:build unix || js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/fd_fake.go b/src/net/fd_fake.go
+index 946805ab..147722f5 100644
+--- a/src/net/fd_fake.go
++++ b/src/net/fd_fake.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/fd_wasip1.go b/src/net/fd_wasip1.go
+index d50effc0..c2042e35 100644
+--- a/src/net/fd_wasip1.go
++++ b/src/net/fd_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/fd_xernel.go b/src/net/fd_xernel.go
+new file mode 100644
+index 00000000..66229d9f
+--- /dev/null
++++ b/src/net/fd_xernel.go
+@@ -0,0 +1,23 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package net
++
++import (
++	"syscall"
++)
++
++func (fd *netFD) closeRead() error {
++	if fd.fakeNetFD != nil {
++		return fd.fakeNetFD.closeRead()
++	}
++	return fd.shutdown(syscall.SHUT_RD)
++}
++
++func (fd *netFD) closeWrite() error {
++	if fd.fakeNetFD != nil {
++		return fd.fakeNetFD.closeWrite()
++	}
++	return fd.shutdown(syscall.SHUT_WR)
++}
+diff --git a/src/net/file_wasip1.go b/src/net/file_wasip1.go
+index a3624efb..ebae422a 100644
+--- a/src/net/file_wasip1.go
++++ b/src/net/file_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/file_xernel.go b/src/net/file_xernel.go
+new file mode 100644
+index 00000000..3394ff01
+--- /dev/null
++++ b/src/net/file_xernel.go
+@@ -0,0 +1,100 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package net
++
++import (
++	"os"
++	"syscall"
++	_ "unsafe" // for go:linkname
++)
++
++func fileListener(f *os.File) (Listener, error) {
++	filetype, err := fd_fdstat_get_type(f.PollFD().Sysfd)
++	if err != nil {
++		return nil, err
++	}
++	net, err := fileListenNet(filetype)
++	if err != nil {
++		return nil, err
++	}
++	pfd := f.PollFD().Copy()
++	fd := newPollFD(net, pfd)
++	if err := fd.init(); err != nil {
++		pfd.Close()
++		return nil, err
++	}
++	return newFileListener(fd), nil
++}
++
++func fileConn(f *os.File) (Conn, error) {
++	filetype, err := fd_fdstat_get_type(f.PollFD().Sysfd)
++	if err != nil {
++		return nil, err
++	}
++	net, err := fileConnNet(filetype)
++	if err != nil {
++		return nil, err
++	}
++	pfd := f.PollFD().Copy()
++	fd := newPollFD(net, pfd)
++	if err := fd.init(); err != nil {
++		pfd.Close()
++		return nil, err
++	}
++	return newFileConn(fd), nil
++}
++
++func filePacketConn(f *os.File) (PacketConn, error) {
++	return nil, syscall.ENOPROTOOPT
++}
++
++func fileListenNet(filetype syscall.Filetype) (string, error) {
++	switch filetype {
++	case syscall.FILETYPE_SOCKET_STREAM:
++		return "tcp", nil
++	case syscall.FILETYPE_SOCKET_DGRAM:
++		return "", syscall.EOPNOTSUPP
++	default:
++		return "", syscall.ENOTSOCK
++	}
++}
++
++func fileConnNet(filetype syscall.Filetype) (string, error) {
++	switch filetype {
++	case syscall.FILETYPE_SOCKET_STREAM:
++		return "tcp", nil
++	case syscall.FILETYPE_SOCKET_DGRAM:
++		return "udp", nil
++	default:
++		return "", syscall.ENOTSOCK
++	}
++}
++
++func newFileListener(fd *netFD) Listener {
++	switch fd.net {
++	case "tcp":
++		return &TCPListener{fd: fd}
++	default:
++		panic("unsupported network for file listener: " + fd.net)
++	}
++}
++
++func newFileConn(fd *netFD) Conn {
++	switch fd.net {
++	case "tcp":
++		return &TCPConn{conn{fd: fd}}
++	case "udp":
++		return &UDPConn{conn{fd: fd}}
++	default:
++		panic("unsupported network for file connection: " + fd.net)
++	}
++}
++
++// This helper is implemented in the syscall package. It means we don't have
++// to redefine the fd_fdstat_get host import or the fdstat struct it
++// populates.
++//
++//go:linkname fd_fdstat_get_type syscall.fd_fdstat_get_type
++func fd_fdstat_get_type(fd int) (uint8, error)
+diff --git a/src/net/hook_unix.go b/src/net/hook_unix.go
+index 69b37559..076cf892 100644
+--- a/src/net/hook_unix.go
++++ b/src/net/hook_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1
++//go:build unix || js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/http/transport_default_wasm.go b/src/net/http/transport_default_wasm.go
+index 3946812d..cdedd9f5 100644
+--- a/src/net/http/transport_default_wasm.go
++++ b/src/net/http/transport_default_wasm.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build (js && wasm) || wasip1
++//go:build (js && wasm) || wasip1 || xernel
+ 
+ package http
+ 
+diff --git a/src/net/interface_stub.go b/src/net/interface_stub.go
+index 4c280c6f..c07dfbbb 100644
+--- a/src/net/interface_stub.go
++++ b/src/net/interface_stub.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/internal/socktest/switch_unix.go b/src/net/internal/socktest/switch_unix.go
+index ff928776..34564a0a 100644
+--- a/src/net/internal/socktest/switch_unix.go
++++ b/src/net/internal/socktest/switch_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package socktest
+ 
+diff --git a/src/net/internal/socktest/sys_unix.go b/src/net/internal/socktest/sys_unix.go
+index 3eef26c7..7b6956bb 100644
+--- a/src/net/internal/socktest/sys_unix.go
++++ b/src/net/internal/socktest/sys_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package socktest
+ 
+diff --git a/src/net/iprawsock_posix.go b/src/net/iprawsock_posix.go
+index b25cb648..f650945c 100644
+--- a/src/net/iprawsock_posix.go
++++ b/src/net/iprawsock_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package net
+ 
+diff --git a/src/net/ipsock_posix.go b/src/net/ipsock_posix.go
+index 1d5e8ef2..afd0f2f4 100644
+--- a/src/net/ipsock_posix.go
++++ b/src/net/ipsock_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package net
+ 
+@@ -27,7 +27,7 @@ import (
+ // IPv6 support too. So probe the kernel to figure it out.
+ func (p *ipStackCapabilities) probe() {
+ 	switch runtime.GOOS {
+-	case "js", "wasip1":
++	case "js", "wasip1", "xernel":
+ 		// Both ipv4 and ipv6 are faked; see net_fake.go.
+ 		p.ipv4Enabled = true
+ 		p.ipv6Enabled = true
+@@ -164,7 +164,7 @@ func favoriteAddrFamily(network string, laddr, raddr sockaddr, mode string) (fam
+ 
+ func internetSocket(ctx context.Context, net string, laddr, raddr sockaddr, sotype, proto int, mode string, ctrlCtxFn func(context.Context, string, string, syscall.RawConn) error) (fd *netFD, err error) {
+ 	switch runtime.GOOS {
+-	case "aix", "freebsd", "windows", "openbsd", "js", "wasip1":
++	case "aix", "freebsd", "windows", "openbsd", "js", "wasip1", "xernel":
+ 		if mode == "dial" && raddr.isWildcard() {
+ 			raddr = raddr.toLocal(net)
+ 		}
+diff --git a/src/net/lookup_unix.go b/src/net/lookup_unix.go
+index 86108939..7cbd36cf 100644
+--- a/src/net/lookup_unix.go
++++ b/src/net/lookup_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1
++//go:build unix || js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/net_fake.go b/src/net/net_fake.go
+index cc35d90a..4c1441fb 100644
+--- a/src/net/net_fake.go
++++ b/src/net/net_fake.go
+@@ -5,7 +5,7 @@
+ // Fake networking for js/wasm and wasip1/wasm.
+ // It is intended to allow tests of other package to pass.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/port_unix.go b/src/net/port_unix.go
+index df73dbab..47842d22 100644
+--- a/src/net/port_unix.go
++++ b/src/net/port_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1
++//go:build unix || js || wasip1 || xernel
+ 
+ // Read system port mappings from /etc/services
+ 
+diff --git a/src/net/rlimit_unix.go b/src/net/rlimit_unix.go
+index 0094756e..c60f419b 100644
+--- a/src/net/rlimit_unix.go
++++ b/src/net/rlimit_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || wasip1
++//go:build unix || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/sock_stub.go b/src/net/sock_stub.go
+index fd86fa92..2e51de63 100644
+--- a/src/net/sock_stub.go
++++ b/src/net/sock_stub.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || js || solaris || wasip1
++//go:build aix || js || solaris || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/sockaddr_posix.go b/src/net/sockaddr_posix.go
+index c5604fca..3b5f6c4b 100644
+--- a/src/net/sockaddr_posix.go
++++ b/src/net/sockaddr_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package net
+ 
+diff --git a/src/net/sockopt_fake.go b/src/net/sockopt_fake.go
+index 9d9f7ea9..095f8d1e 100644
+--- a/src/net/sockopt_fake.go
++++ b/src/net/sockopt_fake.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/sockoptip_stub.go b/src/net/sockoptip_stub.go
+index 23891a86..ee21ad00 100644
+--- a/src/net/sockoptip_stub.go
++++ b/src/net/sockoptip_stub.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/tcpsock_posix.go b/src/net/tcpsock_posix.go
+index 7bca8dca..839e2194 100644
+--- a/src/net/tcpsock_posix.go
++++ b/src/net/tcpsock_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package net
+ 
+diff --git a/src/net/tcpsockopt_stub.go b/src/net/tcpsockopt_stub.go
+index b789e0ae..a8c99ff9 100644
+--- a/src/net/tcpsockopt_stub.go
++++ b/src/net/tcpsockopt_stub.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package net
+ 
+diff --git a/src/net/udpsock_posix.go b/src/net/udpsock_posix.go
+index 99e4359e..80db5acc 100644
+--- a/src/net/udpsock_posix.go
++++ b/src/net/udpsock_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package net
+ 
+diff --git a/src/net/unixsock_posix.go b/src/net/unixsock_posix.go
+index dc01b387..9cbe77f3 100644
+--- a/src/net/unixsock_posix.go
++++ b/src/net/unixsock_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package net
+ 
+diff --git a/src/net/unixsock_readmsg_other.go b/src/net/unixsock_readmsg_other.go
+index 4bef3ee7..2a2ecc96 100644
+--- a/src/net/unixsock_readmsg_other.go
++++ b/src/net/unixsock_readmsg_other.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build js || wasip1 || windows
++//go:build js || wasip1 || xernel || windows
+ 
+ package net
+ 
+diff --git a/src/os/dir_unix.go b/src/os/dir_unix.go
+index 8f1aabec..364aef3f 100644
+--- a/src/os/dir_unix.go
++++ b/src/os/dir_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || dragonfly || freebsd || (js && wasm) || wasip1 || linux || netbsd || openbsd || solaris
++//go:build aix || dragonfly || freebsd || (js && wasm) || wasip1 || xernel || linux || netbsd || openbsd || solaris
+ 
+ package os
+ 
+@@ -113,7 +113,7 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 		// of inodes. Therefore, we cannot make the assumption that it is safe
+ 		// to skip entries with zero inodes.
+ 		// Some Linux filesystems (old XFS, FUSE) can return valid files with zero inodes.
+-		if ino == 0 && runtime.GOOS != "linux" && runtime.GOOS != "wasip1" {
++		if ino == 0 && runtime.GOOS != "linux" && runtime.GOOS != "wasip1" && runtime.GOOS != "xernel" {
+ 			continue
+ 		}
+ 		const namoff = uint64(unsafe.Offsetof(syscall.Dirent{}.Name))
+diff --git a/src/os/dirent_wasip1.go b/src/os/dirent_wasip1.go
+index d3f10b2a..44f12a03 100644
+--- a/src/os/dirent_wasip1.go
++++ b/src/os/dirent_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/dirent_xernel.go b/src/os/dirent_xernel.go
+new file mode 100644
+index 00000000..7eb2536a
+--- /dev/null
++++ b/src/os/dirent_xernel.go
+@@ -0,0 +1,50 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os
++
++import (
++	"syscall"
++	"unsafe"
++)
++
++// https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md#-dirent-record
++const sizeOfDirent = 24
++
++func direntIno(buf []byte) (uint64, bool) {
++	return readInt(buf, unsafe.Offsetof(syscall.Dirent{}.Ino), unsafe.Sizeof(syscall.Dirent{}.Ino))
++}
++
++func direntReclen(buf []byte) (uint64, bool) {
++	namelen, ok := direntNamlen(buf)
++	return sizeOfDirent + namelen, ok
++}
++
++func direntNamlen(buf []byte) (uint64, bool) {
++	return readInt(buf, unsafe.Offsetof(syscall.Dirent{}.Namlen), unsafe.Sizeof(syscall.Dirent{}.Namlen))
++}
++
++func direntType(buf []byte) FileMode {
++	off := unsafe.Offsetof(syscall.Dirent{}.Type)
++	if off >= uintptr(len(buf)) {
++		return ^FileMode(0) // unknown
++	}
++	switch syscall.Filetype(buf[off]) {
++	case syscall.FILETYPE_BLOCK_DEVICE:
++		return ModeDevice
++	case syscall.FILETYPE_CHARACTER_DEVICE:
++		return ModeDevice | ModeCharDevice
++	case syscall.FILETYPE_DIRECTORY:
++		return ModeDir
++	case syscall.FILETYPE_REGULAR_FILE:
++		return 0
++	case syscall.FILETYPE_SOCKET_DGRAM:
++		return ModeSocket
++	case syscall.FILETYPE_SOCKET_STREAM:
++		return ModeSocket
++	case syscall.FILETYPE_SYMBOLIC_LINK:
++		return ModeSymlink
++	}
++	return ^FileMode(0) // unknown
++}
+diff --git a/src/os/eloop_other.go b/src/os/eloop_other.go
+index aace57bd..ffbbea97 100644
+--- a/src/os/eloop_other.go
++++ b/src/os/eloop_other.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || dragonfly || freebsd || linux || openbsd || solaris || wasip1
++//go:build aix || darwin || dragonfly || freebsd || linux || openbsd || solaris || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/exec_posix.go b/src/os/exec_posix.go
+index 9f83db15..9158764a 100644
+--- a/src/os/exec_posix.go
++++ b/src/os/exec_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1 || windows
++//go:build unix || (js && wasm) || wasip1 || xernel || windows
+ 
+ package os
+ 
+diff --git a/src/os/exec_unix.go b/src/os/exec_unix.go
+index d2ceb0ce..efde29c0 100644
+--- a/src/os/exec_unix.go
++++ b/src/os/exec_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/executable_xernel.go b/src/os/executable_xernel.go
+new file mode 100644
+index 00000000..920a421b
+--- /dev/null
++++ b/src/os/executable_xernel.go
+@@ -0,0 +1,14 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os
++
++import (
++	"errors"
++	"runtime"
++)
++
++func executable() (string, error) {
++	return "", errors.New("Executable not implemented for " + runtime.GOOS)
++}
+diff --git a/src/os/file_open_wasip1.go b/src/os/file_open_wasip1.go
+index f3ef165e..c41aea68 100644
+--- a/src/os/file_open_wasip1.go
++++ b/src/os/file_open_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/file_open_xernel.go b/src/os/file_open_xernel.go
+new file mode 100644
+index 00000000..21361234
+--- /dev/null
++++ b/src/os/file_open_xernel.go
+@@ -0,0 +1,29 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os
++
++import (
++	"internal/poll"
++	"syscall"
++)
++
++func open(filePath string, flag int, perm uint32) (int, poll.SysFile, error) {
++	if filePath == "" {
++		return -1, poll.SysFile{}, syscall.EINVAL
++	}
++	absPath := filePath
++	// os.(*File).Chdir is emulated by setting the working directory to the
++	// absolute path that this file was opened at, which is why we have to
++	// resolve and capture it here.
++	if filePath[0] != '/' {
++		wd, err := syscall.Getwd()
++		if err != nil {
++			return -1, poll.SysFile{}, err
++		}
++		absPath = joinPath(wd, filePath)
++	}
++	fd, err := syscall.Open(absPath, flag, perm)
++	return fd, poll.SysFile{Path: absPath}, err
++}
+diff --git a/src/os/file_posix.go b/src/os/file_posix.go
+index 12fc523f..a5ab612c 100644
+--- a/src/os/file_posix.go
++++ b/src/os/file_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1 || windows
++//go:build unix || (js && wasm) || wasip1 || xernel || windows
+ 
+ package os
+ 
+diff --git a/src/os/file_unix.go b/src/os/file_unix.go
+index 6f9cab78..ddc06793 100644
+--- a/src/os/file_unix.go
++++ b/src/os/file_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package os
+ 
+@@ -432,7 +432,7 @@ func readlink(name string) (string, error) {
+ 			return fixCount(syscall.Readlink(name, b))
+ 		})
+ 		// buffer too small
+-		if (runtime.GOOS == "aix" || runtime.GOOS == "wasip1") && err == syscall.ERANGE {
++		if (runtime.GOOS == "aix" || runtime.GOOS == "wasip1" || runtime.GOOS == "xernel") && err == syscall.ERANGE {
+ 			continue
+ 		}
+ 		if err != nil {
+diff --git a/src/os/file_wasip1.go b/src/os/file_wasip1.go
+index c9b05b3a..c2a2b077 100644
+--- a/src/os/file_wasip1.go
++++ b/src/os/file_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/file_xernel.go b/src/os/file_xernel.go
+new file mode 100644
+index 00000000..9ad7d0ef
+--- /dev/null
++++ b/src/os/file_xernel.go
+@@ -0,0 +1,20 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os
++
++import "internal/poll"
++
++// PollFD returns the poll.FD of the file.
++//
++// Other packages in std that also import internal/poll (such as net)
++// can use a type assertion to access this extension method so that
++// they can pass the *poll.FD to functions like poll.Splice.
++//
++// There is an equivalent function in net.rawConn.
++//
++// PollFD is not intended for use outside the standard library.
++func (f *file) PollFD() *poll.FD {
++	return &f.pfd
++}
+diff --git a/src/os/path_unix.go b/src/os/path_unix.go
+index 0189bcd2..7c133204 100644
+--- a/src/os/path_unix.go
++++ b/src/os/path_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/pidfd_other.go b/src/os/pidfd_other.go
+index 7a282307..4f88b39b 100644
+--- a/src/os/pidfd_other.go
++++ b/src/os/pidfd_other.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build (unix && !linux) || (js && wasm) || wasip1 || windows
++//go:build (unix && !linux) || (js && wasm) || wasip1 || xernel || windows
+ 
+ package os
+ 
+diff --git a/src/os/removeall_at.go b/src/os/removeall_at.go
+index 9a7cea61..55159e83 100644
+--- a/src/os/removeall_at.go
++++ b/src/os/removeall_at.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || wasip1 || windows
++//go:build unix || wasip1 || xernel || windows
+ 
+ package os
+ 
+diff --git a/src/os/removeall_unix.go b/src/os/removeall_unix.go
+index 61e848d5..7119a92c 100644
+--- a/src/os/removeall_unix.go
++++ b/src/os/removeall_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || wasip1
++//go:build unix || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/root_openat.go b/src/os/root_openat.go
+index ee786176..c53076af 100644
+--- a/src/os/root_openat.go
++++ b/src/os/root_openat.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || windows || wasip1
++//go:build unix || windows || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/root_unix.go b/src/os/root_unix.go
+index 36db082e..b4256633 100644
+--- a/src/os/root_unix.go
++++ b/src/os/root_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || wasip1
++//go:build unix || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/signal/signal_unix.go b/src/os/signal/signal_unix.go
+index 21dfa416..b3b15eb7 100644
+--- a/src/os/signal/signal_unix.go
++++ b/src/os/signal/signal_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1 || windows
++//go:build unix || (js && wasm) || wasip1 || xernel || windows
+ 
+ package signal
+ 
+diff --git a/src/os/stat_unix.go b/src/os/stat_unix.go
+index 9a1f2121..09c4330c 100644
+--- a/src/os/stat_unix.go
++++ b/src/os/stat_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/stat_wasip1.go b/src/os/stat_wasip1.go
+index dcf2e38d..608a6180 100644
+--- a/src/os/stat_wasip1.go
++++ b/src/os/stat_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/stat_xernel.go b/src/os/stat_xernel.go
+new file mode 100644
+index 00000000..3a245ca7
+--- /dev/null
++++ b/src/os/stat_xernel.go
+@@ -0,0 +1,47 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os
++
++import (
++	"internal/filepathlite"
++	"syscall"
++	"time"
++)
++
++func fillFileStatFromSys(fs *fileStat, name string) {
++	fs.name = filepathlite.Base(name)
++	fs.size = int64(fs.sys.Size)
++	fs.modTime = time.Unix(0, int64(fs.sys.Mtime))
++
++	switch fs.sys.Filetype {
++	case syscall.FILETYPE_BLOCK_DEVICE:
++		fs.mode |= ModeDevice
++	case syscall.FILETYPE_CHARACTER_DEVICE:
++		fs.mode |= ModeDevice | ModeCharDevice
++	case syscall.FILETYPE_DIRECTORY:
++		fs.mode |= ModeDir
++	case syscall.FILETYPE_SOCKET_DGRAM:
++		fs.mode |= ModeSocket
++	case syscall.FILETYPE_SOCKET_STREAM:
++		fs.mode |= ModeSocket
++	case syscall.FILETYPE_SYMBOLIC_LINK:
++		fs.mode |= ModeSymlink
++	}
++
++	// WASI does not support unix-like permissions, but Go programs are likely
++	// to expect the permission bits to not be zero so we set defaults to help
++	// avoid breaking applications that are migrating to WASM.
++	if fs.sys.Filetype == syscall.FILETYPE_DIRECTORY {
++		fs.mode |= 0700
++	} else {
++		fs.mode |= 0600
++	}
++}
++
++// For testing.
++func atime(fi FileInfo) time.Time {
++	st := fi.Sys().(*syscall.Stat_t)
++	return time.Unix(0, int64(st.Atime))
++}
+diff --git a/src/os/statat_unix.go b/src/os/statat_unix.go
+index 8552e490..099a878c 100644
+--- a/src/os/statat_unix.go
++++ b/src/os/statat_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || dragonfly || freebsd || wasip1 || linux || netbsd || openbsd || solaris
++//go:build aix || darwin || dragonfly || freebsd || wasip1 || xernel || linux || netbsd || openbsd || solaris
+ 
+ package os
+ 
+diff --git a/src/os/sticky_bsd.go b/src/os/sticky_bsd.go
+index a6d93395..28d2728f 100644
+--- a/src/os/sticky_bsd.go
++++ b/src/os/sticky_bsd.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || dragonfly || freebsd || (js && wasm) || netbsd || openbsd || solaris || wasip1
++//go:build aix || darwin || dragonfly || freebsd || (js && wasm) || netbsd || openbsd || solaris || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/sticky_notbsd.go b/src/os/sticky_notbsd.go
+index 1d289b0f..4d25d765 100644
+--- a/src/os/sticky_notbsd.go
++++ b/src/os/sticky_notbsd.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !dragonfly && !freebsd && !js && !netbsd && !openbsd && !solaris && !wasip1
++//go:build !aix && !darwin && !dragonfly && !freebsd && !js && !netbsd && !openbsd && !solaris && !(wasip1 || xernel)
+ 
+ package os
+ 
+diff --git a/src/os/sys_bsd.go b/src/os/sys_bsd.go
+index 63120fb9..c8c40b00 100644
+--- a/src/os/sys_bsd.go
++++ b/src/os/sys_bsd.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build darwin || dragonfly || freebsd || (js && wasm) || netbsd || openbsd || wasip1
++//go:build darwin || dragonfly || freebsd || (js && wasm) || netbsd || openbsd || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/sys_wasip1.go b/src/os/sys_wasip1.go
+index 5a29aa53..5dae3559 100644
+--- a/src/os/sys_wasip1.go
++++ b/src/os/sys_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/sys_xernel.go b/src/os/sys_xernel.go
+new file mode 100644
+index 00000000..bcfadf47
+--- /dev/null
++++ b/src/os/sys_xernel.go
+@@ -0,0 +1,9 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os
++
++// supportsCloseOnExec reports whether the platform supports the
++// O_CLOEXEC flag.
++const supportsCloseOnExec = false
+diff --git a/src/os/user/listgroups_unix.go b/src/os/user/listgroups_unix.go
+index f370ec19..17d24efe 100644
+--- a/src/os/user/listgroups_unix.go
++++ b/src/os/user/listgroups_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build (((unix && !android) || (js && wasm) || wasip1) && ((!cgo && !darwin) || osusergo)) || aix
++//go:build (((unix && !android) || (js && wasm) || wasip1 || xernel) && ((!cgo && !darwin) || osusergo)) || aix
+ 
+ package user
+ 
+diff --git a/src/os/user/lookup_unix.go b/src/os/user/lookup_unix.go
+index a4308269..e8ac1ba3 100644
+--- a/src/os/user/lookup_unix.go
++++ b/src/os/user/lookup_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build ((unix && !android) || (js && wasm) || wasip1) && ((!cgo && !darwin) || osusergo)
++//go:build ((unix && !android) || (js && wasm) || wasip1 || xernel) && ((!cgo && !darwin) || osusergo)
+ 
+ package user
+ 
+diff --git a/src/os/wait_unimp.go b/src/os/wait_unimp.go
+index 810e35da..52300495 100644
+--- a/src/os/wait_unimp.go
++++ b/src/os/wait_unimp.go
+@@ -5,7 +5,7 @@
+ // aix, darwin, js/wasm, openbsd, solaris and wasip1/wasm don't implement
+ // waitid/wait6.
+ 
+-//go:build aix || darwin || (js && wasm) || openbsd || solaris || wasip1
++//go:build aix || darwin || (js && wasm) || openbsd || solaris || wasip1 || xernel
+ 
+ package os
+ 
+diff --git a/src/os/zero_copy_posix.go b/src/os/zero_copy_posix.go
+index 161144fe..edc8018a 100644
+--- a/src/os/zero_copy_posix.go
++++ b/src/os/zero_copy_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || js || wasip1 || windows
++//go:build unix || js || wasip1 || xernel || windows
+ 
+ package os
+ 
+diff --git a/src/path/filepath/path_unix.go b/src/path/filepath/path_unix.go
+index 6bc974db..b1b14999 100644
+--- a/src/path/filepath/path_unix.go
++++ b/src/path/filepath/path_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package filepath
+ 
+diff --git a/src/runtime/lock_futex.go b/src/runtime/lock_futex.go
+index 1cf146b4..8df503c7 100644
+--- a/src/runtime/lock_futex.go
++++ b/src/runtime/lock_futex.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build dragonfly || freebsd || linux
++//go:build dragonfly || freebsd || linux || xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/malloc.go b/src/runtime/malloc.go
+index 8c5ec383..3f0aef1e 100644
+--- a/src/runtime/malloc.go
++++ b/src/runtime/malloc.go
+@@ -210,7 +210,7 @@ const (
+ 	// to a 48-bit address space like every other arm64 platform.
+ 	//
+ 	// WebAssembly currently has a limit of 4GB linear memory.
+-	heapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64
++	heapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64)*(1-goos.IsXernel))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64 + 32*goos.IsXernel
+ 
+ 	// maxAlloc is the maximum size of an allocation. On 64-bit,
+ 	// it's theoretically possible to allocate 1<<heapAddrBits bytes. On
+@@ -256,7 +256,7 @@ const (
+ 	// logHeapArenaBytes is log_2 of heapArenaBytes. For clarity,
+ 	// prefer using heapArenaBytes where possible (we need the
+ 	// constant to compute some other constants).
+-	logHeapArenaBytes = (6+20)*(_64bit*(1-goos.IsWindows)*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64)) + (2+20)*(_64bit*goos.IsWindows) + (2+20)*(1-_64bit) + (9+10)*goarch.IsWasm + (2+20)*goos.IsIos*goarch.IsArm64
++	logHeapArenaBytes = (6+20)*(_64bit*(1-goos.IsWindows)*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64)*(1-goos.IsXernel)) + (2+20)*(_64bit*goos.IsWindows) + (2+20)*(1-_64bit) + (9+10)*goarch.IsWasm + (2+20)*goos.IsIos*goarch.IsArm64 + (2+20)*goos.IsXernel
+ 
+ 	// heapArenaBitmapWords is the size of each heap arena's bitmap in uintptrs.
+ 	heapArenaBitmapWords = heapArenaWords / (8 * goarch.PtrSize)
+@@ -311,7 +311,7 @@ const (
+ 	//
+ 	// On other platforms, the user address space is contiguous
+ 	// and starts at 0, so no offset is necessary.
+-	arenaBaseOffset = 0xffff800000000000*goarch.IsAmd64 + 0x0a00000000000000*goos.IsAix
++	arenaBaseOffset = 0xffff800000000000*goarch.IsAmd64*(1-goos.IsXernel) + 0x0a00000000000000*goos.IsAix
+ 	// A typed version of this constant that will make it into DWARF (for viewcore).
+ 	arenaBaseOffsetUintptr = uintptr(arenaBaseOffset)
+ 
+diff --git a/src/runtime/mem_nonsbrk.go b/src/runtime/mem_nonsbrk.go
+index 41b7260e..1911d311 100644
+--- a/src/runtime/mem_nonsbrk.go
++++ b/src/runtime/mem_nonsbrk.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !plan9 && !wasm
++//go:build !plan9 && !wasm && !xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/mem_plan9.go b/src/runtime/mem_plan9.go
+index 9b18a291..d7454d5e 100644
+--- a/src/runtime/mem_plan9.go
++++ b/src/runtime/mem_plan9.go
+@@ -19,3 +19,8 @@ func sbrk(n uintptr) unsafe.Pointer {
+ 	bloc += n
+ 	return unsafe.Pointer(bl)
+ }
++
++// sbrkBase is where the break starts: right after the program image.
++func sbrkBase() uintptr {
++	return firstmoduledata.end
++}
+diff --git a/src/runtime/mem_sbrk.go b/src/runtime/mem_sbrk.go
+index b8a2a752..a3b5a0e2 100644
+--- a/src/runtime/mem_sbrk.go
++++ b/src/runtime/mem_sbrk.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build plan9 || wasm
++//go:build plan9 || wasm || xernel
+ 
+ package runtime
+ 
+@@ -190,7 +190,7 @@ func memRound(p uintptr) uintptr {
+ }
+ 
+ func initBloc() {
+-	bloc = memRound(firstmoduledata.end)
++	bloc = memRound(sbrkBase())
+ 	blocMax = bloc
+ }
+ 
+diff --git a/src/runtime/mem_wasm.go b/src/runtime/mem_wasm.go
+index 76de88ac..e3e706b7 100644
+--- a/src/runtime/mem_wasm.go
++++ b/src/runtime/mem_wasm.go
+@@ -25,3 +25,8 @@ func sbrk(n uintptr) unsafe.Pointer {
+ // Implemented in src/runtime/sys_wasm.s
+ func growMemory(pages int32) int32
+ func currentMemory() int32
++
++// sbrkBase is where the break starts: right after the program image.
++func sbrkBase() uintptr {
++	return firstmoduledata.end
++}
+diff --git a/src/runtime/mem_xernel.go b/src/runtime/mem_xernel.go
+new file mode 100644
+index 00000000..24deff47
+--- /dev/null
++++ b/src/runtime/mem_xernel.go
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import "unsafe"
++
++// The Xernel heap is a break (SBRK) in a region of its own, not after the
++// program image: it starts where the kernel's break stands now (after the
++// environment block it placed there).
++func sbrkBase() uintptr {
++	return xsyscall(_SYS_SBRK, 0, 0, 0)
++}
++
++func sbrk(n uintptr) unsafe.Pointer {
++	bl := bloc
++	n = memRound(n)
++	if bl+n > blocMax {
++		if xsyscall(_SYS_SBRK, bl+n-blocMax, 0, 0) == _XERR {
++			return nil
++		}
++		blocMax = bl + n
++	}
++	bloc += n
++	return unsafe.Pointer(bl)
++}
+diff --git a/src/runtime/mmap.go b/src/runtime/mmap.go
+index 9a7b2985..a6c37279 100644
+--- a/src/runtime/mmap.go
++++ b/src/runtime/mmap.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !js && !((linux && (amd64 || arm64 || loong64)) || (freebsd && amd64)) && !openbsd && !plan9 && !solaris && !windows
++//go:build !aix && !darwin && !js && !((linux && (amd64 || arm64 || loong64)) || (freebsd && amd64)) && !openbsd && !plan9 && !solaris && !windows && !xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/mpagealloc_32bit.go b/src/runtime/mpagealloc_32bit.go
+index 44c7beec..1c1d7cd1 100644
+--- a/src/runtime/mpagealloc_32bit.go
++++ b/src/runtime/mpagealloc_32bit.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build 386 || arm || mips || mipsle || wasm || (gccgo && (ppc || s390))
++//go:build 386 || arm || mips || mipsle || wasm || xernel || (gccgo && (ppc || s390))
+ 
+ // wasm is a treated as a 32-bit architecture for the purposes of the page
+ // allocator, even though it has 64-bit pointers. This is because any wasm
+diff --git a/src/runtime/mpagealloc_64bit.go b/src/runtime/mpagealloc_64bit.go
+index 2e364300..4bd27ad5 100644
+--- a/src/runtime/mpagealloc_64bit.go
++++ b/src/runtime/mpagealloc_64bit.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build amd64 || arm64 || loong64 || mips64 || mips64le || ppc64 || ppc64le || riscv64 || s390x
++//go:build (amd64 || arm64 || loong64 || mips64 || mips64le || ppc64 || ppc64le || riscv64 || s390x) && !xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/netpoll.go b/src/runtime/netpoll.go
+index fab921e2..8fcbe219 100644
+--- a/src/runtime/netpoll.go
++++ b/src/runtime/netpoll.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1 || windows
++//go:build unix || (js && wasm) || wasip1 || windows || xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/netpoll_xernel.go b/src/runtime/netpoll_xernel.go
+new file mode 100644
+index 00000000..aebf4124
+--- /dev/null
++++ b/src/runtime/netpoll_xernel.go
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// The network poller on Xernel: none yet. Descriptors never block (the
++// console does not; files and sockets come later through Xernel's
++// servers), so nothing is ever armed. netpoll still has to sleep: the
++// scheduler waits in it for the next timer, and netpollBreak wakes it.
++
++package runtime
++
++func netpollinit() {}
++
++func netpollIsPollDescriptor(fd uintptr) bool {
++	return false
++}
++
++func netpollopen(fd uintptr, pd *pollDesc) int32 {
++	return 0
++}
++
++func netpollclose(fd uintptr) int32 {
++	return 0
++}
++
++func netpollarm(pd *pollDesc, mode int) {}
++
++var netpollXernelLock mutex
++var netpollNote note
++
++var netpollBrokenLock mutex
++var netpollBroken bool
++
++func netpollBreak() {
++	lock(&netpollBrokenLock)
++	broken := netpollBroken
++	netpollBroken = true
++	if !broken {
++		notewakeup(&netpollNote)
++	}
++	unlock(&netpollBrokenLock)
++}
++
++func netpoll(delay int64) (gList, int32) {
++	if delay != 0 {
++		lock(&netpollXernelLock)
++
++		lock(&netpollBrokenLock)
++		noteclear(&netpollNote)
++		netpollBroken = false
++		unlock(&netpollBrokenLock)
++
++		notetsleep(&netpollNote, delay)
++		unlock(&netpollXernelLock)
++		osyield()
++	}
++	return gList{}, 0
++}
+diff --git a/src/runtime/os_xernel.go b/src/runtime/os_xernel.go
+new file mode 100644
+index 00000000..14cd7189
+--- /dev/null
++++ b/src/runtime/os_xernel.go
+@@ -0,0 +1,260 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build xernel
++
++// The runtime on Xernel, a capability microkernel. Xernel has threads,
++// a futex (WAIT_ON/WAKE), a thread pointer (SET_TLS), a monotonic and a
++// wall clock and a heap break (SBRK). It has no signals: there is no
++// asynchronous preemption and no SIGPROF, and a hardware fault ends the
++// process instead of becoming a panic.
++
++package runtime
++
++import (
++	"internal/abi"
++	"internal/runtime/atomic"
++	"unsafe"
++)
++
++// Xernel system call numbers (libs/xabi/src/nr.rs in the Xernel tree).
++const (
++	_SYS_WRITE         = 1
++	_SYS_EXIT          = 2
++	_SYS_SYSINFO       = 5
++	_SYS_SBRK          = 8
++	_SYS_YIELD         = 11
++	_SYS_GETENVP       = 27
++	_SYS_CLOCK_NS      = 32
++	_SYS_THREAD_CREATE = 47
++	_SYS_WAIT_ON       = 51
++	_SYS_WAKE          = 52
++	_SYS_GETTID        = 53
++	_SYS_REALTIME      = 61
++
++	_SYSINFO_CPU_COUNT = 3
++
++	// Every failing Xernel system call returns all ones.
++	_XERR = ^uintptr(0)
++)
++
++// The main thread runs on this stack instead of the 64 KiB the kernel
++// gives a process: rt0_go claims 64 KiB below the stack pointer for g0.
++const xernelStackSize = 256 << 10
++
++var xernelStack [xernelStackSize]byte
++
++// Implemented in sys_xernel_$GOARCH.s.
++func xsyscall6(nr, a1, a2, a3, a4, a5, a6 uintptr) uintptr
++func xernelThreadStart()
++func exitThread(wait *atomic.Uint32)
++
++//go:nosplit
++func xsyscall(nr, a1, a2, a3 uintptr) uintptr {
++	return xsyscall6(nr, a1, a2, a3, 0, 0, 0)
++}
++
++type mOS struct {
++	waitsema uint32 // semaphore for parking on locks
++}
++
++type sigset struct{}
++
++type gsignalStack struct{}
++
++const _NSIG = 0
++
++const _SIGSEGV = 0xb
++
++const preemptMSupported = false
++
++func preemptM(mp *m) {
++	// No signals: goroutines are preempted at function entry only.
++}
++
++func osinit() {
++	numCPUStartup = getCPUCount()
++	physPageSize = 4096
++	initBloc()
++}
++
++func getCPUCount() int32 {
++	n := xsyscall(_SYS_SYSINFO, _SYSINFO_CPU_COUNT, 0, 0)
++	if n == _XERR || n == 0 {
++		return 1
++	}
++	return int32(n)
++}
++
++// The environment block (SPAWN_ENV): "K=V\0 ... \0" — an empty entry
++// ends the environment — then the arguments "arg0\0 arg1\0 ..." up to
++// the end of the block.
++func goenvs() {
++	var block [2]uint64
++	if xsyscall(_SYS_GETENVP, uintptr(unsafe.Pointer(&block)), 0, 0) == _XERR || block[0] == 0 {
++		return
++	}
++	b := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(block[0]))), int(block[1]))
++	var env, args []string
++	inArgs := false
++	for i := 0; i < len(b); {
++		j := i
++		for j < len(b) && b[j] != 0 {
++			j++
++		}
++		s := string(b[i:j])
++		switch {
++		case inArgs:
++			args = append(args, s)
++		case s == "":
++			inArgs = true
++		default:
++			env = append(env, s)
++		}
++		i = j + 1
++	}
++	envs = env
++	if len(args) > 0 {
++		argslice = args
++	}
++}
++
++func mpreinit(mp *m) {
++	mp.gsignal = malg(32 * 1024)
++	mp.gsignal.m = mp
++}
++
++func minit() {
++	getg().m.procid = uint64(xsyscall(_SYS_GETTID, 0, 0, 0))
++}
++
++func unminit() {}
++
++func mdestroy(mp *m) {}
++
++// newosproc starts a thread on mp.g0's stack; xernelThreadStart gets mp.
++//
++//go:nowritebarrier
++func newosproc(mp *m) {
++	sp := mp.g0.stack.hi - xernelEntrySPAdjust
++	r := xsyscall(_SYS_THREAD_CREATE, abi.FuncPCABI0(xernelThreadStart), sp, uintptr(unsafe.Pointer(mp)))
++	if r == _XERR {
++		print("runtime: failed to create new OS thread (have ", mcount(), " already; Xernel allows 16 per process)\n")
++		throw("newosproc")
++	}
++}
++
++func newosproc0(stacksize uintptr, fn unsafe.Pointer) {
++	throw("newosproc0: not supported on xernel")
++}
++
++func libpreinit() {}
++
++//go:nosplit
++func futexsleep(addr *uint32, val uint32, ns int64) {
++	t := ^uintptr(0)
++	if ns >= 0 {
++		t = uintptr(ns)
++	}
++	xsyscall(_SYS_WAIT_ON, uintptr(unsafe.Pointer(addr)), uintptr(val), t)
++}
++
++//go:nosplit
++func futexwakeup(addr *uint32, cnt uint32) {
++	xsyscall(_SYS_WAKE, uintptr(unsafe.Pointer(addr)), uintptr(cnt), 0)
++}
++
++//go:nosplit
++func osyield() {
++	xsyscall(_SYS_YIELD, 0, 0, 0)
++}
++
++//go:nosplit
++func osyield_no_g() {
++	osyield()
++}
++
++// usleep sleeps on a word nobody wakes, until the time is up.
++//
++//go:nosplit
++func usleep(usec uint32) {
++	var w uint32
++	xsyscall(_SYS_WAIT_ON, uintptr(unsafe.Pointer(&w)), 0, uintptr(usec)*1000)
++}
++
++//go:nosplit
++func usleep_no_g(usec uint32) {
++	usleep(usec)
++}
++
++//go:nosplit
++func nanotime1() int64 {
++	return int64(xsyscall(_SYS_CLOCK_NS, 0, 0, 0))
++}
++
++func walltime() (sec int64, nsec int32) {
++	ns := xsyscall(_SYS_REALTIME, 0, 0, 0)
++	if ns == _XERR {
++		return 0, 0
++	}
++	return int64(ns / 1e9), int32(ns % 1e9)
++}
++
++// Only the console exists to the runtime: fd 1 and 2.
++//
++//go:nosplit
++func write1(fd uintptr, p unsafe.Pointer, n int32) int32 {
++	r := xsyscall(_SYS_WRITE, fd, uintptr(p), uintptr(n))
++	if r == _XERR {
++		return -1
++	}
++	return int32(r)
++}
++
++//go:nosplit
++func exit(code int32) {
++	xsyscall(_SYS_EXIT, uintptr(code), 0, 0)
++}
++
++func open(name *byte, mode, perm int32) int32        { return -1 }
++func closefd(fd int32) int32                         { return -1 }
++func read(fd int32, p unsafe.Pointer, n int32) int32 { return -1 }
++
++func madvise(addr unsafe.Pointer, n uintptr, flags int32) int32 { return 0 }
++
++// No entropy source yet: the runtime falls back to a seed from the clock.
++func readRandom(r []byte) int { return 0 }
++
++func sigpanic() {
++	gp := getg()
++	if !canpanic() {
++		throw("unexpected signal during runtime execution")
++	}
++	gp.sig = _SIGSEGV
++	panicmem()
++}
++
++func crash() {
++	*(*int32)(nil) = 0
++}
++
++func initsig(preinit bool)                {}
++func sigsave(p *sigset)                   {}
++func msigrestore(sigmask sigset)          {}
++func clearSignalHandlers()                {}
++func sigblock(exiting bool)               {}
++func signame(sig uint32) string           { return "" }
++func setProcessCPUProfiler(hz int32)      {}
++func setThreadCPUProfiler(hz int32)       {}
++func sigdisable(uint32)                   {}
++func sigenable(uint32)                    {}
++func sigignore(uint32)                    {}
++func validSIGPROF(mp *m, c *sigctxt) bool { return false }
++
++type sigctxt struct{}
++
++//go:linkname os_sigpipe os.sigpipe
++func os_sigpipe() {
++	// No signals: a write to a closed pipe only returns EPIPE.
++}
+diff --git a/src/runtime/os_xernel_amd64.go b/src/runtime/os_xernel_amd64.go
+new file mode 100644
+index 00000000..01e2d8e9
+--- /dev/null
++++ b/src/runtime/os_xernel_amd64.go
+@@ -0,0 +1,8 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++// A new thread starts as if called: SP % 16 == 8 (xabi ENTRY_SP_MOD16).
++const xernelEntrySPAdjust = 8
+diff --git a/src/runtime/os_xernel_arm64.go b/src/runtime/os_xernel_arm64.go
+new file mode 100644
+index 00000000..e21623d5
+--- /dev/null
++++ b/src/runtime/os_xernel_arm64.go
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++// A new thread starts with SP % 16 == 0 (xabi ENTRY_SP_MOD16).
++const xernelEntrySPAdjust = 0
++
++//go:nosplit
++func cputicks() int64 {
++	// nanotime() is a poor approximation of CPU ticks that is enough for
++	// the profiler.
++	return nanotime()
++}
+diff --git a/src/runtime/rt0_xernel_amd64.s b/src/runtime/rt0_xernel_amd64.s
+new file mode 100644
+index 00000000..70870486
+--- /dev/null
++++ b/src/runtime/rt0_xernel_amd64.s
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "go_asm.h"
++#include "textflag.h"
++
++// The kernel starts a process on a 64 KiB stack without argc/argv (they
++// come from the environment block, see goenvs). Move to a larger stack
++// and hand rt0_go an empty argv.
++TEXT _rt0_amd64_xernel(SB),NOSPLIT|NOFRAME,$0
++	LEAQ	runtime·xernelStack(SB), SP
++	ADDQ	$const_xernelStackSize, SP
++	SUBQ	$32, SP
++	MOVQ	$0, 0(SP)	// argc
++	MOVQ	$0, 8(SP)	// argv[0] = nil
++	MOVQ	$0, 16(SP)	// envp[0] = nil
++	MOVQ	$0, 24(SP)
++	JMP	_rt0_amd64(SB)
+diff --git a/src/runtime/rt0_xernel_arm64.s b/src/runtime/rt0_xernel_arm64.s
+new file mode 100644
+index 00000000..985e0010
+--- /dev/null
++++ b/src/runtime/rt0_xernel_arm64.s
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "go_asm.h"
++#include "textflag.h"
++
++// See rt0_xernel_amd64.s.
++TEXT _rt0_arm64_xernel(SB),NOSPLIT|NOFRAME,$0
++	MOVD	$runtime·xernelStack(SB), R0
++	MOVD	$const_xernelStackSize, R1
++	ADD	R1, R0
++	SUB	$32, R0
++	MOVD	R0, RSP
++	MOVD	ZR, 0(RSP)	// argc
++	MOVD	ZR, 8(RSP)	// argv[0] = nil
++	MOVD	ZR, 16(RSP)	// envp[0] = nil
++	MOVD	ZR, 24(RSP)
++	JMP	_rt0_arm64(SB)
+diff --git a/src/runtime/stubs2.go b/src/runtime/stubs2.go
+index 39bde15b..e1adf96e 100644
+--- a/src/runtime/stubs2.go
++++ b/src/runtime/stubs2.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !js && !openbsd && !plan9 && !solaris && !wasip1 && !windows
++//go:build !aix && !darwin && !js && !openbsd && !plan9 && !solaris && !wasip1 && !windows && !xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/stubs3.go b/src/runtime/stubs3.go
+index c3749f34..f27472a7 100644
+--- a/src/runtime/stubs3.go
++++ b/src/runtime/stubs3.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !freebsd && !openbsd && !plan9 && !solaris && !wasip1
++//go:build !aix && !darwin && !freebsd && !openbsd && !plan9 && !solaris && !wasip1 && !xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/sys_xernel_amd64.s b/src/runtime/sys_xernel_amd64.s
+new file mode 100644
+index 00000000..f0cf6550
+--- /dev/null
++++ b/src/runtime/sys_xernel_amd64.s
+@@ -0,0 +1,61 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// System calls on Xernel/amd64: SYSCALL, number in AX, arguments in
++// DI, SI, DX, R10, R8, R9, result in AX (all ones = error).
++
++#include "go_asm.h"
++#include "go_tls.h"
++#include "textflag.h"
++
++#define SYS_THREAD_EXIT	48
++#define SYS_SET_TLS	50
++
++// func xsyscall6(nr, a1, a2, a3, a4, a5, a6 uintptr) uintptr
++TEXT runtime·xsyscall6(SB),NOSPLIT,$0-64
++	MOVQ	nr+0(FP), AX
++	MOVQ	a1+8(FP), DI
++	MOVQ	a2+16(FP), SI
++	MOVQ	a3+24(FP), DX
++	MOVQ	a4+32(FP), R10
++	MOVQ	a5+40(FP), R8
++	MOVQ	a6+48(FP), R9
++	SYSCALL
++	MOVQ	AX, ret+56(FP)
++	RET
++
++// func exitThread(wait *atomic.Uint32)
++TEXT runtime·exitThread(SB),NOSPLIT,$0-8
++	MOVQ	wait+0(FP), AX
++	// We're done using the stack.
++	MOVL	$0, (AX)
++	MOVQ	$0, DI
++	MOVQ	$SYS_THREAD_EXIT, AX
++	SYSCALL
++	MOVL	$0xf1, 0xf1	// crash
++	JMP	0(PC)
++
++// set tls base to DI; ELF TLS sits at -8(FS)
++TEXT runtime·settls(SB),NOSPLIT,$32
++	ADDQ	$8, DI
++	MOVQ	$SYS_SET_TLS, AX
++	SYSCALL
++	CMPQ	AX, $-1
++	JNE	2(PC)
++	MOVL	$0xf1, 0xf1	// crash
++	RET
++
++// A new thread (THREAD_CREATE) starts here with DI = m, on m.g0's stack.
++TEXT runtime·xernelThreadStart(SB),NOSPLIT|NOFRAME,$0
++	MOVQ	DI, R13
++	LEAQ	m_tls(R13), DI
++	CALL	runtime·settls(SB)
++	MOVQ	m_g0(R13), R9
++	get_tls(CX)
++	MOVQ	R9, g(CX)
++	MOVQ	R13, g_m(R9)
++	CALL	runtime·stackcheck(SB)
++	CALL	runtime·mstart(SB)
++	MOVL	$0xf1, 0xf1	// not reached
++	JMP	0(PC)
+diff --git a/src/runtime/sys_xernel_arm64.s b/src/runtime/sys_xernel_arm64.s
+new file mode 100644
+index 00000000..0febd9c9
+--- /dev/null
++++ b/src/runtime/sys_xernel_arm64.s
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// System calls on Xernel/arm64: SVC #0, number in R8, arguments in
++// R0-R5, result in R0 (all ones = error).
++
++#include "go_asm.h"
++#include "go_tls.h"
++#include "textflag.h"
++
++#define SYS_THREAD_EXIT	48
++
++// func xsyscall6(nr, a1, a2, a3, a4, a5, a6 uintptr) uintptr
++TEXT runtime·xsyscall6(SB),NOSPLIT,$0-64
++	MOVD	nr+0(FP), R8
++	MOVD	a1+8(FP), R0
++	MOVD	a2+16(FP), R1
++	MOVD	a3+24(FP), R2
++	MOVD	a4+32(FP), R3
++	MOVD	a5+40(FP), R4
++	MOVD	a6+48(FP), R5
++	SVC	$0
++	MOVD	R0, ret+56(FP)
++	RET
++
++// func exitThread(wait *atomic.Uint32)
++TEXT runtime·exitThread(SB),NOSPLIT|NOFRAME,$0-8
++	MOVD	wait+0(FP), R0
++	// We're done using the stack.
++	MOVW	$0, R1
++	STLRW	R1, (R0)
++	MOVD	$0, R0
++	MOVD	$SYS_THREAD_EXIT, R8
++	SVC	$0
++	MOVD	$0, R0
++	MOVD	R0, (R0)	// crash
++	JMP	0(PC)
++
++// A new thread (THREAD_CREATE) starts here with R0 = m, on m.g0's stack.
++// g lives in R28; no thread pointer needed.
++TEXT runtime·xernelThreadStart(SB),NOSPLIT|NOFRAME,$0
++	MOVD	m_g0(R0), g
++	MOVD	R0, g_m(g)
++	MOVD	$0, R29
++	BL	runtime·mstart(SB)
++	MOVD	$0, R0
++	MOVD	R0, (R0)	// not reached
+diff --git a/src/runtime/timestub2.go b/src/runtime/timestub2.go
+index 336bac4b..13b672fd 100644
+--- a/src/runtime/timestub2.go
++++ b/src/runtime/timestub2.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !freebsd && !openbsd && !solaris && !wasip1 && !windows && !(linux && amd64) && !plan9
++//go:build !aix && !darwin && !freebsd && !openbsd && !solaris && !wasip1 && !windows && !(linux && amd64) && !plan9 && !xernel
+ 
+ package runtime
+ 
+diff --git a/src/runtime/tls_arm64.h b/src/runtime/tls_arm64.h
+index 3aa8c63d..1f480390 100644
+--- a/src/runtime/tls_arm64.h
++++ b/src/runtime/tls_arm64.h
+@@ -36,6 +36,10 @@
+ #define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
+ #endif
+ 
++#ifdef GOOS_xernel
++#define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0 (only with cgo, which Xernel lacks)
++#endif
++
+ #ifdef GOOS_windows
+ #define TLS_windows
+ #endif
+diff --git a/src/syscall/asm_xernel_amd64.s b/src/syscall/asm_xernel_amd64.s
+new file mode 100644
+index 00000000..ba30434c
+--- /dev/null
++++ b/src/syscall/asm_xernel_amd64.s
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// func xernelSyscall(nr, a1, a2, a3 uintptr) uintptr
++TEXT ·xernelSyscall(SB),NOSPLIT,$0-40
++	MOVQ	nr+0(FP), AX
++	MOVQ	a1+8(FP), DI
++	MOVQ	a2+16(FP), SI
++	MOVQ	a3+24(FP), DX
++	SYSCALL
++	MOVQ	AX, ret+32(FP)
++	RET
+diff --git a/src/syscall/asm_xernel_arm64.s b/src/syscall/asm_xernel_arm64.s
+new file mode 100644
+index 00000000..cc94a2a0
+--- /dev/null
++++ b/src/syscall/asm_xernel_arm64.s
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// func xernelSyscall(nr, a1, a2, a3 uintptr) uintptr
++TEXT ·xernelSyscall(SB),NOSPLIT,$0-40
++	MOVD	nr+0(FP), R8
++	MOVD	a1+8(FP), R0
++	MOVD	a2+16(FP), R1
++	MOVD	a3+24(FP), R2
++	SVC	$0
++	MOVD	R0, ret+32(FP)
++	RET
+diff --git a/src/syscall/dirent.go b/src/syscall/dirent.go
+index 00946412..c65c50fb 100644
+--- a/src/syscall/dirent.go
++++ b/src/syscall/dirent.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package syscall
+ 
+@@ -74,7 +74,7 @@ func ParseDirent(buf []byte, max int, names []string) (consumed int, count int,
+ 		}
+ 		// See src/os/dir_unix.go for the reason why this condition is
+ 		// excluded on wasip1 and linux.
+-		if ino == 0 && runtime.GOOS != "linux" && runtime.GOOS != "wasip1" { // File absent in directory.
++		if ino == 0 && runtime.GOOS != "linux" && runtime.GOOS != "wasip1" && runtime.GOOS != "xernel" { // File absent in directory.
+ 			continue
+ 		}
+ 		const namoff = uint64(unsafe.Offsetof(Dirent{}.Name))
+diff --git a/src/syscall/env_unix.go b/src/syscall/env_unix.go
+index e1d7e213..f0980811 100644
+--- a/src/syscall/env_unix.go
++++ b/src/syscall/env_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || plan9 || wasip1
++//go:build unix || (js && wasm) || plan9 || wasip1 || xernel
+ 
+ // Unix environment variables.
+ 
+diff --git a/src/syscall/fs_wasip1.go b/src/syscall/fs_wasip1.go
+index 2be32b24..688d8c92 100644
+--- a/src/syscall/fs_wasip1.go
++++ b/src/syscall/fs_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package syscall
+ 
+diff --git a/src/syscall/fs_xernel.go b/src/syscall/fs_xernel.go
+new file mode 100644
+index 00000000..ad547302
+--- /dev/null
++++ b/src/syscall/fs_xernel.go
+@@ -0,0 +1,853 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syscall
++
++import (
++	"internal/stringslite"
++	"runtime"
++	"structs"
++	"unsafe"
++)
++
++func init() {
++	// Try to set stdio to non-blocking mode before the os package
++	// calls NewFile for each fd. NewFile queries the non-blocking flag
++	// but doesn't change it, even if the runtime supports non-blocking
++	// stdio. Since WebAssembly modules are single-threaded, blocking
++	// system calls temporarily halt execution of the module. If the
++	// runtime supports non-blocking stdio, the Go runtime is able to
++	// use the WASI net poller to poll for read/write readiness and is
++	// able to schedule goroutines while waiting.
++	SetNonblock(0, true)
++	SetNonblock(1, true)
++	SetNonblock(2, true)
++}
++
++type uintptr32 = uintptr // Xernel: 64-bit pointers
++type size = uint32
++type fdflags = uint32
++type filesize = uint64
++type filetype = uint8
++type lookupflags = uint32
++type oflags = uint32
++type rights = uint64
++type timestamp = uint64
++type dircookie = uint64
++type filedelta = int64
++type fstflags = uint32
++
++type iovec struct {
++	_      structs.HostLayout
++	buf    uintptr32
++	bufLen size
++}
++
++const (
++	LOOKUP_SYMLINK_FOLLOW = 0x00000001
++)
++
++const (
++	OFLAG_CREATE    = 0x0001
++	OFLAG_DIRECTORY = 0x0002
++	OFLAG_EXCL      = 0x0004
++	OFLAG_TRUNC     = 0x0008
++)
++
++const (
++	FDFLAG_APPEND   = 0x0001
++	FDFLAG_DSYNC    = 0x0002
++	FDFLAG_NONBLOCK = 0x0004
++	FDFLAG_RSYNC    = 0x0008
++	FDFLAG_SYNC     = 0x0010
++)
++
++const (
++	RIGHT_FD_DATASYNC = 1 << iota
++	RIGHT_FD_READ
++	RIGHT_FD_SEEK
++	RIGHT_FDSTAT_SET_FLAGS
++	RIGHT_FD_SYNC
++	RIGHT_FD_TELL
++	RIGHT_FD_WRITE
++	RIGHT_FD_ADVISE
++	RIGHT_FD_ALLOCATE
++	RIGHT_PATH_CREATE_DIRECTORY
++	RIGHT_PATH_CREATE_FILE
++	RIGHT_PATH_LINK_SOURCE
++	RIGHT_PATH_LINK_TARGET
++	RIGHT_PATH_OPEN
++	RIGHT_FD_READDIR
++	RIGHT_PATH_READLINK
++	RIGHT_PATH_RENAME_SOURCE
++	RIGHT_PATH_RENAME_TARGET
++	RIGHT_PATH_FILESTAT_GET
++	RIGHT_PATH_FILESTAT_SET_SIZE
++	RIGHT_PATH_FILESTAT_SET_TIMES
++	RIGHT_FD_FILESTAT_GET
++	RIGHT_FD_FILESTAT_SET_SIZE
++	RIGHT_FD_FILESTAT_SET_TIMES
++	RIGHT_PATH_SYMLINK
++	RIGHT_PATH_REMOVE_DIRECTORY
++	RIGHT_PATH_UNLINK_FILE
++	RIGHT_POLL_FD_READWRITE
++	RIGHT_SOCK_SHUTDOWN
++	RIGHT_SOCK_ACCEPT
++)
++
++const (
++	WHENCE_SET = 0
++	WHENCE_CUR = 1
++	WHENCE_END = 2
++)
++
++const (
++	FILESTAT_SET_ATIM     = 0x0001
++	FILESTAT_SET_ATIM_NOW = 0x0002
++	FILESTAT_SET_MTIM     = 0x0004
++	FILESTAT_SET_MTIM_NOW = 0x0008
++)
++
++const (
++	// Despite the rights being defined as a 64 bits integer in the spec,
++	// wasmtime crashes the program if we set any of the upper 32 bits.
++	fullRights  = rights(^uint32(0))
++	readRights  = rights(RIGHT_FD_READ | RIGHT_FD_READDIR)
++	writeRights = rights(RIGHT_FD_DATASYNC | RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_PATH_FILESTAT_SET_SIZE)
++
++	// Some runtimes have very strict expectations when it comes to which
++	// rights can be enabled on files opened by path_open. The fileRights
++	// constant is used as a mask to retain only bits for operations that
++	// are supported on files.
++	fileRights rights = RIGHT_FD_DATASYNC |
++		RIGHT_FD_READ |
++		RIGHT_FD_SEEK |
++		RIGHT_FDSTAT_SET_FLAGS |
++		RIGHT_FD_SYNC |
++		RIGHT_FD_TELL |
++		RIGHT_FD_WRITE |
++		RIGHT_FD_ADVISE |
++		RIGHT_FD_ALLOCATE |
++		RIGHT_PATH_CREATE_DIRECTORY |
++		RIGHT_PATH_CREATE_FILE |
++		RIGHT_PATH_LINK_SOURCE |
++		RIGHT_PATH_LINK_TARGET |
++		RIGHT_PATH_OPEN |
++		RIGHT_FD_READDIR |
++		RIGHT_PATH_READLINK |
++		RIGHT_PATH_RENAME_SOURCE |
++		RIGHT_PATH_RENAME_TARGET |
++		RIGHT_PATH_FILESTAT_GET |
++		RIGHT_PATH_FILESTAT_SET_SIZE |
++		RIGHT_PATH_FILESTAT_SET_TIMES |
++		RIGHT_FD_FILESTAT_GET |
++		RIGHT_FD_FILESTAT_SET_SIZE |
++		RIGHT_FD_FILESTAT_SET_TIMES |
++		RIGHT_PATH_SYMLINK |
++		RIGHT_PATH_REMOVE_DIRECTORY |
++		RIGHT_PATH_UNLINK_FILE |
++		RIGHT_POLL_FD_READWRITE
++
++	// Runtimes like wasmtime and wasmedge will refuse to open directories
++	// if the rights requested by the application exceed the operations that
++	// can be performed on a directory.
++	dirRights rights = RIGHT_FD_SEEK |
++		RIGHT_FDSTAT_SET_FLAGS |
++		RIGHT_FD_SYNC |
++		RIGHT_PATH_CREATE_DIRECTORY |
++		RIGHT_PATH_CREATE_FILE |
++		RIGHT_PATH_LINK_SOURCE |
++		RIGHT_PATH_LINK_TARGET |
++		RIGHT_PATH_OPEN |
++		RIGHT_FD_READDIR |
++		RIGHT_PATH_READLINK |
++		RIGHT_PATH_RENAME_SOURCE |
++		RIGHT_PATH_RENAME_TARGET |
++		RIGHT_PATH_FILESTAT_GET |
++		RIGHT_PATH_FILESTAT_SET_SIZE |
++		RIGHT_PATH_FILESTAT_SET_TIMES |
++		RIGHT_FD_FILESTAT_GET |
++		RIGHT_FD_FILESTAT_SET_TIMES |
++		RIGHT_PATH_SYMLINK |
++		RIGHT_PATH_REMOVE_DIRECTORY |
++		RIGHT_PATH_UNLINK_FILE
++)
++
++// https://github.com/WebAssembly/WASI/blob/a2b96e81c0586125cc4dc79a5be0b78d9a059925/legacy/preview1/docs.md#-fd_closefd-fd---result-errno
++//
++
++// https://github.com/WebAssembly/WASI/blob/a2b96e81c0586125cc4dc79a5be0b78d9a059925/legacy/preview1/docs.md#-fd_filestat_set_sizefd-fd-size-filesize---result-errno
++//
++
++// https://github.com/WebAssembly/WASI/blob/a2b96e81c0586125cc4dc79a5be0b78d9a059925/legacy/preview1/docs.md#-fd_preadfd-fd-iovs-iovec_array-offset-filesize---resultsize-errno
++//
++
++// https://github.com/WebAssembly/WASI/blob/a2b96e81c0586125cc4dc79a5be0b78d9a059925/legacy/preview1/docs.md#-fd_fdstat_set_rightsfd-fd-fs_rights_base-rights-fs_rights_inheriting-rights---result-errno
++//
++
++// https://github.com/WebAssembly/WASI/blob/a2b96e81c0586125cc4dc79a5be0b78d9a059925/legacy/preview1/docs.md#-fdstat-record
++// fdflags must be at offset 2, hence the uint16 type rather than the
++// fdflags (uint32) type.
++type fdstat struct {
++	_                structs.HostLayout
++	filetype         filetype
++	fdflags          uint16
++	rightsBase       rights
++	rightsInheriting rights
++}
++
++// fd_fdstat_get_flags is accessed from internal/syscall/unix
++//go:linkname fd_fdstat_get_flags
++
++func fd_fdstat_get_flags(fd int) (uint32, error) {
++	var stat fdstat
++	errno := fd_fdstat_get(int32(fd), &stat)
++	return uint32(stat.fdflags), errnoErr(errno)
++}
++
++// fd_fdstat_get_type is accessed from net
++//go:linkname fd_fdstat_get_type
++
++func fd_fdstat_get_type(fd int) (uint8, error) {
++	var stat fdstat
++	errno := fd_fdstat_get(int32(fd), &stat)
++	return stat.filetype, errnoErr(errno)
++}
++
++type preopentype = uint8
++
++const (
++	preopentypeDir preopentype = iota
++)
++
++type prestatDir struct {
++	_         structs.HostLayout
++	prNameLen size
++}
++
++type prestat struct {
++	_   structs.HostLayout
++	typ preopentype
++	dir prestatDir
++}
++
++type opendir struct {
++	fd   int32
++	name string
++}
++
++// List of preopen directories that were exposed by the runtime. The first one
++// is assumed to the be root directory of the file system, and others are seen
++// as mount points at sub paths of the root.
++var preopens []opendir
++
++// Current working directory. We maintain this as a string and resolve paths in
++// the code because wasmtime does not allow relative path lookups outside of the
++// scope of a directory; a previous approach we tried consisted in maintaining
++// open a file descriptor to the current directory so we could perform relative
++// path lookups from that location, but it resulted in breaking path resolution
++// from the current directory to its parent.
++var cwd string
++
++func init() {
++	dirNameBuf := make([]byte, 256)
++	// We start looking for preopens at fd=3 because 0, 1, and 2 are reserved
++	// for standard input and outputs.
++	for preopenFd := int32(3); ; preopenFd++ {
++		var prestat prestat
++
++		errno := fd_prestat_get(preopenFd, &prestat)
++		if errno == EBADF {
++			break
++		}
++		if errno == ENOTDIR || prestat.typ != preopentypeDir {
++			continue
++		}
++		if errno != 0 {
++			panic("fd_prestat: " + errno.Error())
++		}
++		if int(prestat.dir.prNameLen) > len(dirNameBuf) {
++			dirNameBuf = make([]byte, prestat.dir.prNameLen)
++		}
++
++		errno = fd_prestat_dir_name(preopenFd, &dirNameBuf[0], prestat.dir.prNameLen)
++		if errno != 0 {
++			panic("fd_prestat_dir_name: " + errno.Error())
++		}
++
++		preopens = append(preopens, opendir{
++			fd:   preopenFd,
++			name: string(dirNameBuf[:prestat.dir.prNameLen]),
++		})
++	}
++
++	if cwd, _ = Getenv("PWD"); cwd != "" {
++		cwd = joinPath("/", cwd)
++	} else if len(preopens) > 0 {
++		cwd = preopens[0].name
++	}
++}
++
++// Provided by package runtime.
++func now() (sec int64, nsec int32)
++
++//go:nosplit
++func appendCleanPath(buf []byte, path string, lookupParent bool) ([]byte, bool) {
++	i := 0
++	for i < len(path) {
++		for i < len(path) && path[i] == '/' {
++			i++
++		}
++
++		j := i
++		for j < len(path) && path[j] != '/' {
++			j++
++		}
++
++		s := path[i:j]
++		i = j
++
++		switch s {
++		case "":
++			continue
++		case ".":
++			continue
++		case "..":
++			if !lookupParent {
++				k := len(buf)
++				for k > 0 && buf[k-1] != '/' {
++					k--
++				}
++				for k > 1 && buf[k-1] == '/' {
++					k--
++				}
++				buf = buf[:k]
++				if k == 0 {
++					lookupParent = true
++				} else {
++					s = ""
++					continue
++				}
++			}
++		default:
++			lookupParent = false
++		}
++
++		if len(buf) > 0 && buf[len(buf)-1] != '/' {
++			buf = append(buf, '/')
++		}
++		buf = append(buf, s...)
++	}
++	return buf, lookupParent
++}
++
++// joinPath concatenates dir and file paths, producing a cleaned path where
++// "." and ".." have been removed, unless dir is relative and the references
++// to parent directories in file represented a location relative to a parent
++// of dir.
++//
++// This function is used for path resolution of all wasi functions expecting
++// a path argument; the returned string is heap allocated, which we may want
++// to optimize in the future. Instead of returning a string, the function
++// could append the result to an output buffer that the functions in this
++// file can manage to have allocated on the stack (e.g. initializing to a
++// fixed capacity). Since it will significantly increase code complexity,
++// we prefer to optimize for readability and maintainability at this time.
++func joinPath(dir, file string) string {
++	buf := make([]byte, 0, len(dir)+len(file)+1)
++	if isAbs(dir) {
++		buf = append(buf, '/')
++	}
++	buf, lookupParent := appendCleanPath(buf, dir, false)
++	buf, _ = appendCleanPath(buf, file, lookupParent)
++	// The appendCleanPath function cleans the path so it does not inject
++	// references to the current directory. If both the dir and file args
++	// were ".", this results in the output buffer being empty so we handle
++	// this condition here.
++	if len(buf) == 0 {
++		buf = append(buf, '.')
++	}
++	// If the file ended with a '/' we make sure that the output also ends
++	// with a '/'. This is needed to ensure that programs have a mechanism
++	// to represent dereferencing symbolic links pointing to directories.
++	if buf[len(buf)-1] != '/' && isDir(file) {
++		buf = append(buf, '/')
++	}
++	return unsafe.String(&buf[0], len(buf))
++}
++
++func isAbs(path string) bool {
++	return stringslite.HasPrefix(path, "/")
++}
++
++func isDir(path string) bool {
++	return stringslite.HasSuffix(path, "/")
++}
++
++// preparePath returns the preopen file descriptor of the directory to perform
++// path resolution from, along with the pair of pointer and length for the
++// relative expression of path from the directory.
++//
++// If the path argument is not absolute, it is first appended to the current
++// working directory before resolution.
++func preparePath(path string) (int32, *byte, size) {
++	var dirFd = int32(-1)
++	var dirName string
++
++	dir := "/"
++	if !isAbs(path) {
++		dir = cwd
++	}
++	path = joinPath(dir, path)
++
++	for _, p := range preopens {
++		if len(p.name) > len(dirName) && stringslite.HasPrefix(path, p.name) {
++			dirFd, dirName = p.fd, p.name
++		}
++	}
++
++	path = path[len(dirName):]
++	for isAbs(path) {
++		path = path[1:]
++	}
++	if len(path) == 0 {
++		path = "."
++	}
++
++	return dirFd, unsafe.StringData(path), size(len(path))
++}
++
++func Open(path string, openmode int, perm uint32) (int, error) {
++	if path == "" {
++		return -1, EINVAL
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	return openat(dirFd, pathPtr, pathLen, openmode, perm)
++}
++
++func Openat(dirFd int, path string, openmode int, perm uint32) (int, error) {
++	return openat(int32(dirFd), unsafe.StringData(path), size(len(path)), openmode, perm)
++}
++
++func openat(dirFd int32, pathPtr *byte, pathLen size, openmode int, perm uint32) (int, error) {
++	var oflags oflags
++	if (openmode & O_CREATE) != 0 {
++		oflags |= OFLAG_CREATE
++	}
++	if (openmode & O_TRUNC) != 0 {
++		oflags |= OFLAG_TRUNC
++	}
++	if (openmode & O_EXCL) != 0 {
++		oflags |= OFLAG_EXCL
++	}
++
++	var rights rights
++	switch openmode & (O_RDONLY | O_WRONLY | O_RDWR) {
++	case O_RDONLY:
++		rights = fileRights & ^writeRights
++	case O_WRONLY:
++		rights = fileRights & ^readRights
++	case O_RDWR:
++		rights = fileRights
++	}
++
++	if (openmode & O_DIRECTORY) != 0 {
++		if openmode&(O_WRONLY|O_RDWR) != 0 {
++			return -1, EISDIR
++		}
++		oflags |= OFLAG_DIRECTORY
++		rights &= dirRights
++	}
++
++	var fdflags fdflags
++	if (openmode & O_APPEND) != 0 {
++		fdflags |= FDFLAG_APPEND
++	}
++	if (openmode & O_SYNC) != 0 {
++		fdflags |= FDFLAG_SYNC
++	}
++
++	var lflags lookupflags
++	if openmode&O_NOFOLLOW == 0 {
++		lflags = LOOKUP_SYMLINK_FOLLOW
++	}
++
++	var fd int32
++	errno := path_open(
++		dirFd,
++		lflags,
++		pathPtr,
++		pathLen,
++		oflags,
++		rights,
++		fileRights,
++		fdflags,
++		&fd,
++	)
++	if errno == EISDIR && oflags == 0 && fdflags == 0 && ((rights & writeRights) == 0) {
++		// wasmtime and wasmedge will error if attempting to open a directory
++		// because we are asking for too many rights. However, we cannot
++		// determine ahead of time if the path we are about to open is a
++		// directory, so instead we fallback to a second call to path_open with
++		// a more limited set of rights.
++		//
++		// This approach is subject to a race if the file system is modified
++		// concurrently, so we also inject OFLAG_DIRECTORY to ensure that we do
++		// not accidentally open a file which is not a directory.
++		errno = path_open(
++			dirFd,
++			LOOKUP_SYMLINK_FOLLOW,
++			pathPtr,
++			pathLen,
++			oflags|OFLAG_DIRECTORY,
++			rights&dirRights,
++			fileRights,
++			fdflags,
++			&fd,
++		)
++	}
++	return int(fd), errnoErr(errno)
++}
++
++func Close(fd int) error {
++	errno := fd_close(int32(fd))
++	return errnoErr(errno)
++}
++
++func CloseOnExec(fd int) {
++	// nothing to do - no exec
++}
++
++func Mkdir(path string, perm uint32) error {
++	if path == "" {
++		return EINVAL
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	errno := path_create_directory(dirFd, pathPtr, pathLen)
++	return errnoErr(errno)
++}
++
++func ReadDir(fd int, buf []byte, cookie dircookie) (int, error) {
++	var nwritten size
++	errno := fd_readdir(int32(fd), &buf[0], size(len(buf)), cookie, &nwritten)
++	return int(nwritten), errnoErr(errno)
++}
++
++type Stat_t struct {
++	Dev      uint64
++	Ino      uint64
++	Filetype uint8
++	Nlink    uint64
++	Size     uint64
++	Atime    uint64
++	Mtime    uint64
++	Ctime    uint64
++
++	Mode int
++
++	// Uid and Gid are always zero on wasip1 platforms
++	Uid uint32
++	Gid uint32
++}
++
++func Stat(path string, st *Stat_t) error {
++	if path == "" {
++		return EINVAL
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	errno := path_filestat_get(dirFd, LOOKUP_SYMLINK_FOLLOW, pathPtr, pathLen, unsafe.Pointer(st))
++	setDefaultMode(st)
++	return errnoErr(errno)
++}
++
++func Lstat(path string, st *Stat_t) error {
++	if path == "" {
++		return EINVAL
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	errno := path_filestat_get(dirFd, 0, pathPtr, pathLen, unsafe.Pointer(st))
++	setDefaultMode(st)
++	return errnoErr(errno)
++}
++
++func Fstat(fd int, st *Stat_t) error {
++	errno := fd_filestat_get(int32(fd), unsafe.Pointer(st))
++	setDefaultMode(st)
++	return errnoErr(errno)
++}
++
++func setDefaultMode(st *Stat_t) {
++	// WASI does not support unix-like permissions, but Go programs are likely
++	// to expect the permission bits to not be zero so we set defaults to help
++	// avoid breaking applications that are migrating to WASM.
++	if st.Filetype == FILETYPE_DIRECTORY {
++		st.Mode = 0700
++	} else {
++		st.Mode = 0600
++	}
++}
++
++func Unlink(path string) error {
++	if path == "" {
++		return EINVAL
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	errno := path_unlink_file(dirFd, pathPtr, pathLen)
++	return errnoErr(errno)
++}
++
++func Rmdir(path string) error {
++	if path == "" {
++		return EINVAL
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	errno := path_remove_directory(dirFd, pathPtr, pathLen)
++	return errnoErr(errno)
++}
++
++func Chmod(path string, mode uint32) error {
++	var stat Stat_t
++	return Stat(path, &stat)
++}
++
++func Fchmod(fd int, mode uint32) error {
++	var stat Stat_t
++	return Fstat(fd, &stat)
++}
++
++func Chown(path string, uid, gid int) error {
++	return ENOSYS
++}
++
++func Fchown(fd int, uid, gid int) error {
++	return ENOSYS
++}
++
++func Lchown(path string, uid, gid int) error {
++	return ENOSYS
++}
++
++func UtimesNano(path string, ts []Timespec) error {
++	// UTIME_OMIT value must match internal/syscall/unix/at_wasip1.go
++	const UTIME_OMIT = -0x2
++	if path == "" {
++		return EINVAL
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	atime := TimespecToNsec(ts[0])
++	mtime := TimespecToNsec(ts[1])
++	if ts[0].Nsec == UTIME_OMIT || ts[1].Nsec == UTIME_OMIT {
++		var st Stat_t
++		if err := Stat(path, &st); err != nil {
++			return err
++		}
++		if ts[0].Nsec == UTIME_OMIT {
++			atime = int64(st.Atime)
++		}
++		if ts[1].Nsec == UTIME_OMIT {
++			mtime = int64(st.Mtime)
++		}
++	}
++	errno := path_filestat_set_times(
++		dirFd,
++		LOOKUP_SYMLINK_FOLLOW,
++		pathPtr,
++		pathLen,
++		timestamp(atime),
++		timestamp(mtime),
++		FILESTAT_SET_ATIM|FILESTAT_SET_MTIM,
++	)
++	return errnoErr(errno)
++}
++
++func Rename(from, to string) error {
++	if from == "" || to == "" {
++		return EINVAL
++	}
++	oldDirFd, oldPathPtr, oldPathLen := preparePath(from)
++	newDirFd, newPathPtr, newPathLen := preparePath(to)
++	errno := path_rename(
++		oldDirFd,
++		oldPathPtr,
++		oldPathLen,
++		newDirFd,
++		newPathPtr,
++		newPathLen,
++	)
++	return errnoErr(errno)
++}
++
++func Truncate(path string, length int64) error {
++	if path == "" {
++		return EINVAL
++	}
++	fd, err := Open(path, O_WRONLY, 0)
++	if err != nil {
++		return err
++	}
++	defer Close(fd)
++	return Ftruncate(fd, length)
++}
++
++func Ftruncate(fd int, length int64) error {
++	errno := fd_filestat_set_size(int32(fd), filesize(length))
++	return errnoErr(errno)
++}
++
++const ImplementsGetwd = true
++
++func Getwd() (string, error) {
++	return cwd, nil
++}
++
++func Chdir(path string) error {
++	if path == "" {
++		return EINVAL
++	}
++
++	dir := "/"
++	if !isAbs(path) {
++		dir = cwd
++	}
++	path = joinPath(dir, path)
++
++	var stat Stat_t
++	dirFd, pathPtr, pathLen := preparePath(path)
++	errno := path_filestat_get(dirFd, LOOKUP_SYMLINK_FOLLOW, pathPtr, pathLen, unsafe.Pointer(&stat))
++	if errno != 0 {
++		return errnoErr(errno)
++	}
++	if stat.Filetype != FILETYPE_DIRECTORY {
++		return ENOTDIR
++	}
++	cwd = path
++	return nil
++}
++
++func Readlink(path string, buf []byte) (n int, err error) {
++	if path == "" {
++		return 0, EINVAL
++	}
++	if len(buf) == 0 {
++		return 0, nil
++	}
++	dirFd, pathPtr, pathLen := preparePath(path)
++	var nwritten size
++	errno := path_readlink(
++		dirFd,
++		pathPtr,
++		pathLen,
++		&buf[0],
++		size(len(buf)),
++		&nwritten,
++	)
++	// For some reason wasmtime returns ERANGE when the output buffer is
++	// shorter than the symbolic link value. os.Readlink expects a nil
++	// error and uses the fact that n is greater or equal to the buffer
++	// length to assume that it needs to try again with a larger size.
++	// This condition is handled in os.Readlink.
++	return int(nwritten), errnoErr(errno)
++}
++
++func Link(path, link string) error {
++	if path == "" || link == "" {
++		return EINVAL
++	}
++	oldDirFd, oldPathPtr, oldPathLen := preparePath(path)
++	newDirFd, newPathPtr, newPathLen := preparePath(link)
++	errno := path_link(
++		oldDirFd,
++		0,
++		oldPathPtr,
++		oldPathLen,
++		newDirFd,
++		newPathPtr,
++		newPathLen,
++	)
++	return errnoErr(errno)
++}
++
++func Symlink(path, link string) error {
++	if path == "" || link == "" {
++		return EINVAL
++	}
++	dirFd, pathPtr, pathlen := preparePath(link)
++	errno := path_symlink(
++		unsafe.StringData(path),
++		size(len(path)),
++		dirFd,
++		pathPtr,
++		pathlen,
++	)
++	return errnoErr(errno)
++}
++
++func Fsync(fd int) error {
++	errno := fd_sync(int32(fd))
++	return errnoErr(errno)
++}
++
++func makeIOVec(b []byte) *iovec {
++	return &iovec{
++		buf:    uintptr32(uintptr(unsafe.Pointer(unsafe.SliceData(b)))),
++		bufLen: size(len(b)),
++	}
++}
++
++func Read(fd int, b []byte) (int, error) {
++	var nread size
++	errno := fd_read(int32(fd), makeIOVec(b), 1, &nread)
++	runtime.KeepAlive(b)
++	return int(nread), errnoErr(errno)
++}
++
++func Write(fd int, b []byte) (int, error) {
++	var nwritten size
++	errno := fd_write(int32(fd), makeIOVec(b), 1, &nwritten)
++	runtime.KeepAlive(b)
++	return int(nwritten), errnoErr(errno)
++}
++
++func Pread(fd int, b []byte, offset int64) (int, error) {
++	var nread size
++	errno := fd_pread(int32(fd), makeIOVec(b), 1, filesize(offset), &nread)
++	runtime.KeepAlive(b)
++	return int(nread), errnoErr(errno)
++}
++
++func Pwrite(fd int, b []byte, offset int64) (int, error) {
++	var nwritten size
++	errno := fd_pwrite(int32(fd), makeIOVec(b), 1, filesize(offset), &nwritten)
++	runtime.KeepAlive(b)
++	return int(nwritten), errnoErr(errno)
++}
++
++func Seek(fd int, offset int64, whence int) (int64, error) {
++	var newoffset filesize
++	errno := fd_seek(int32(fd), filedelta(offset), uint32(whence), &newoffset)
++	return int64(newoffset), errnoErr(errno)
++}
++
++func Dup(fd int) (int, error) {
++	return 0, ENOSYS
++}
++
++func Dup2(fd, newfd int) error {
++	return ENOSYS
++}
++
++func Pipe(fd []int) error {
++	return ENOSYS
++}
++
++func RandomGet(b []byte) error {
++	// random_get in WASI preview1 takes a 32-bit length.
++	// If b is larger than 32-bit, return EINVAL. Otherwise overflow occurs,
++	// e.g. if b is exactly 2^32 byte long, no data will be written to b.
++	if uint64(len(b)) > uint64(^size(0)) {
++		return EINVAL
++	}
++	errno := random_get(unsafe.SliceData(b), size(len(b)))
++	return errnoErr(errno)
++}
+diff --git a/src/syscall/host_xernel.go b/src/syscall/host_xernel.go
+new file mode 100644
+index 00000000..d8b28e68
+--- /dev/null
++++ b/src/syscall/host_xernel.go
+@@ -0,0 +1,199 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// The host layer of the syscall package on Xernel.
++//
++// The package above this file is the wasip1 one: a file-descriptor API in
++// the shape of WASI preview 1, where a program reaches files only through
++// directories it was handed (preopens) — a capability design, which is
++// what Xernel is too. This file implements that interface on Xernel's
++// system calls instead of WebAssembly imports.
++//
++// Implemented: the console (fd 1 and 2), stdin (EOF), the clocks, exit.
++// Not yet: files (Xernel's file server), sockets (its network server),
++// randomness. Those calls fail with ENOSYS; there are no preopens, so the
++// file system appears empty.
++
++package syscall
++
++import "unsafe"
++
++// Xernel system call numbers (libs/xabi/src/nr.rs in the Xernel tree).
++const (
++	sysWRITE    = 1
++	sysEXIT     = 2
++	sysGETPID   = 10
++	sysCLOCK_NS = 32
++	sysREALTIME = 61
++
++	xernelErr = ^uintptr(0)
++)
++
++// Implemented in asm_xernel_$GOARCH.s.
++func xernelSyscall(nr, a1, a2, a3 uintptr) uintptr
++
++func ProcExit(code int32) {
++	xernelSyscall(sysEXIT, uintptr(code), 0, 0)
++}
++
++func clock_time_get(id clockid, precision timestamp, time *timestamp) Errno {
++	nr := uintptr(sysCLOCK_NS)
++	if id == clockRealtime {
++		nr = sysREALTIME
++	}
++	t := xernelSyscall(nr, 0, 0, 0)
++	if t == xernelErr {
++		return EINVAL
++	}
++	*time = timestamp(t)
++	return 0
++}
++
++func isStdio(fd int32) bool { return fd >= 0 && fd <= 2 }
++
++func iovecs(iovs *iovec, n size) []iovec {
++	if n == 0 {
++		return nil
++	}
++	return unsafe.Slice(iovs, n)
++}
++
++func fd_write(fd int32, iovs *iovec, iovsLen size, nwritten *size) Errno {
++	if fd != 1 && fd != 2 {
++		return EBADF
++	}
++	var total size
++	for _, v := range iovecs(iovs, iovsLen) {
++		if v.bufLen == 0 {
++			continue
++		}
++		r := xernelSyscall(sysWRITE, uintptr(fd), uintptr(v.buf), uintptr(v.bufLen))
++		if r == xernelErr {
++			return EIO
++		}
++		total += size(r)
++	}
++	*nwritten = total
++	return 0
++}
++
++// stdin has no source yet: it is at its end.
++func fd_read(fd int32, iovs *iovec, iovsLen size, nread *size) Errno {
++	if fd != 0 {
++		return EBADF
++	}
++	*nread = 0
++	return 0
++}
++
++func fd_pread(fd int32, iovs *iovec, iovsLen size, offset filesize, nread *size) Errno {
++	return stdioOr(fd, ESPIPE)
++}
++
++func fd_pwrite(fd int32, iovs *iovec, iovsLen size, offset filesize, nwritten *size) Errno {
++	return stdioOr(fd, ESPIPE)
++}
++
++func fd_seek(fd int32, offset filedelta, whence uint32, newoffset *filesize) Errno {
++	return stdioOr(fd, ESPIPE)
++}
++
++// stdioOr: e for the standard descriptors, EBADF for every other one.
++func stdioOr(fd int32, e Errno) Errno {
++	if isStdio(fd) {
++		return e
++	}
++	return EBADF
++}
++
++func fd_close(fd int32) Errno {
++	return stdioOr(fd, 0)
++}
++
++func fd_sync(fd int32) Errno {
++	return stdioOr(fd, 0)
++}
++
++func fd_fdstat_get(fd int32, buf *fdstat) Errno {
++	if !isStdio(fd) {
++		return EBADF
++	}
++	*buf = fdstat{filetype: FILETYPE_CHARACTER_DEVICE, rightsBase: ^rights(0), rightsInheriting: ^rights(0)}
++	return 0
++}
++
++func fd_fdstat_set_flags(fd int32, flags fdflags) Errno {
++	return stdioOr(fd, 0)
++}
++
++func fd_fdstat_set_rights(fd int32, rightsBase rights, rightsInheriting rights) Errno {
++	return stdioOr(fd, 0)
++}
++
++func fd_filestat_get(fd int32, buf unsafe.Pointer) Errno {
++	if !isStdio(fd) {
++		return EBADF
++	}
++	st := (*Stat_t)(buf)
++	*st = Stat_t{Filetype: FILETYPE_CHARACTER_DEVICE, Nlink: 1}
++	return 0
++}
++
++func fd_filestat_set_size(fd int32, set_size filesize) Errno {
++	return stdioOr(fd, EINVAL)
++}
++
++func fd_readdir(fd int32, buf *byte, bufLen size, cookie dircookie, nwritten *size) Errno {
++	return stdioOr(fd, ENOTDIR)
++}
++
++// No preopened directories yet.
++func fd_prestat_get(fd int32, prestat *prestat) Errno {
++	return EBADF
++}
++
++func fd_prestat_dir_name(fd int32, path *byte, pathLen size) Errno {
++	return EBADF
++}
++
++func path_open(rootFD int32, dirflags lookupflags, path *byte, pathLen size, oflags oflags, fsRightsBase rights, fsRightsInheriting rights, fsFlags fdflags, fd *int32) Errno {
++	return ENOSYS
++}
++
++func path_create_directory(fd int32, path *byte, pathLen size) Errno { return ENOSYS }
++
++func path_filestat_get(fd int32, flags lookupflags, path *byte, pathLen size, buf unsafe.Pointer) Errno {
++	return ENOSYS
++}
++
++func path_filestat_set_times(fd int32, flags lookupflags, path *byte, pathLen size, atim timestamp, mtim timestamp, fstflags fstflags) Errno {
++	return ENOSYS
++}
++
++func path_link(oldFd int32, oldFlags lookupflags, oldPath *byte, oldPathLen size, newFd int32, newPath *byte, newPathLen size) Errno {
++	return ENOSYS
++}
++
++func path_readlink(fd int32, path *byte, pathLen size, buf *byte, bufLen size, nwritten *size) Errno {
++	return ENOSYS
++}
++
++func path_remove_directory(fd int32, path *byte, pathLen size) Errno { return ENOSYS }
++
++func path_rename(oldFd int32, oldPath *byte, oldPathLen size, newFd int32, newPath *byte, newPathLen size) Errno {
++	return ENOSYS
++}
++
++func path_symlink(oldPath *byte, oldPathLen size, fd int32, newPath *byte, newPathLen size) Errno {
++	return ENOSYS
++}
++
++func path_unlink_file(fd int32, path *byte, pathLen size) Errno { return ENOSYS }
++
++// Xernel has no entropy source yet.
++func random_get(buf *byte, bufLen size) Errno { return ENOSYS }
++
++func sock_accept(fd int32, flags fdflags, newfd *int32) Errno { return ENOSYS }
++
++func sock_shutdown(fd int32, flags sdflags) Errno { return ENOSYS }
+diff --git a/src/syscall/net_fake.go b/src/syscall/net_fake.go
+index 549f2bec..41750e73 100644
+--- a/src/syscall/net_fake.go
++++ b/src/syscall/net_fake.go
+@@ -4,7 +4,7 @@
+ 
+ // Fake networking for js/wasm and wasip1/wasm.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package syscall
+ 
+diff --git a/src/syscall/net_wasip1.go b/src/syscall/net_wasip1.go
+index fefd939a..e28984a3 100644
+--- a/src/syscall/net_wasip1.go
++++ b/src/syscall/net_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package syscall
+ 
+diff --git a/src/syscall/net_xernel.go b/src/syscall/net_xernel.go
+new file mode 100644
+index 00000000..4d004083
+--- /dev/null
++++ b/src/syscall/net_xernel.go
+@@ -0,0 +1,76 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syscall
++
++const (
++	SHUT_RD   = 0x1
++	SHUT_WR   = 0x2
++	SHUT_RDWR = SHUT_RD | SHUT_WR
++)
++
++type sdflags = uint32
++
++func Socket(proto, sotype, unused int) (fd int, err error) {
++	return 0, ENOSYS
++}
++
++func Bind(fd int, sa Sockaddr) error {
++	return ENOSYS
++}
++
++func StopIO(fd int) error {
++	return ENOSYS
++}
++
++func Listen(fd int, backlog int) error {
++	return ENOSYS
++}
++
++func Accept(fd int) (int, Sockaddr, error) {
++	var newfd int32
++	errno := sock_accept(int32(fd), 0, &newfd)
++	return int(newfd), nil, errnoErr(errno)
++}
++
++func Connect(fd int, sa Sockaddr) error {
++	return ENOSYS
++}
++
++func Recvfrom(fd int, p []byte, flags int) (n int, from Sockaddr, err error) {
++	return 0, nil, ENOSYS
++}
++
++func Sendto(fd int, p []byte, flags int, to Sockaddr) error {
++	return ENOSYS
++}
++
++func Recvmsg(fd int, p, oob []byte, flags int) (n, oobn, recvflags int, from Sockaddr, err error) {
++	return 0, 0, 0, nil, ENOSYS
++}
++
++func SendmsgN(fd int, p, oob []byte, to Sockaddr, flags int) (n int, err error) {
++	return 0, ENOSYS
++}
++
++func GetsockoptInt(fd, level, opt int) (value int, err error) {
++	return 0, ENOSYS
++}
++
++func SetsockoptInt(fd, level, opt int, value int) error {
++	return ENOSYS
++}
++
++func SetReadDeadline(fd int, t int64) error {
++	return ENOSYS
++}
++
++func SetWriteDeadline(fd int, t int64) error {
++	return ENOSYS
++}
++
++func Shutdown(fd int, how int) error {
++	errno := sock_shutdown(int32(fd), sdflags(how))
++	return errnoErr(errno)
++}
+diff --git a/src/syscall/os_xernel.go b/src/syscall/os_xernel.go
+new file mode 100644
+index 00000000..ed663897
+--- /dev/null
++++ b/src/syscall/os_xernel.go
+@@ -0,0 +1,5 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syscall
+diff --git a/src/syscall/syscall_wasip1.go b/src/syscall/syscall_wasip1.go
+index 9b5f502e..6d97378f 100644
+--- a/src/syscall/syscall_wasip1.go
++++ b/src/syscall/syscall_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package syscall
+ 
+diff --git a/src/syscall/syscall_xernel.go b/src/syscall/syscall_xernel.go
+new file mode 100644
+index 00000000..59f3e089
+--- /dev/null
++++ b/src/syscall/syscall_xernel.go
+@@ -0,0 +1,489 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syscall
++
++import (
++	"errors"
++	"internal/oserror"
++	"internal/strconv"
++	"unsafe"
++)
++
++type Dircookie = uint64
++
++type Filetype = uint8
++
++const (
++	FILETYPE_UNKNOWN Filetype = iota
++	FILETYPE_BLOCK_DEVICE
++	FILETYPE_CHARACTER_DEVICE
++	FILETYPE_DIRECTORY
++	FILETYPE_REGULAR_FILE
++	FILETYPE_SOCKET_DGRAM
++	FILETYPE_SOCKET_STREAM
++	FILETYPE_SYMBOLIC_LINK
++)
++
++type Dirent struct {
++	// The offset of the next directory entry stored in this directory.
++	Next Dircookie
++	// The serial number of the file referred to by this directory entry.
++	Ino uint64
++	// The length of the name of the directory entry.
++	Namlen uint32
++	// The type of the file referred to by this directory entry.
++	Type Filetype
++	// Name of the directory entry.
++	Name *byte
++}
++
++func direntIno(buf []byte) (uint64, bool) {
++	return readInt(buf, unsafe.Offsetof(Dirent{}.Ino), unsafe.Sizeof(Dirent{}.Ino))
++}
++
++func direntReclen(buf []byte) (uint64, bool) {
++	namelen, ok := direntNamlen(buf)
++	return 24 + namelen, ok
++}
++
++func direntNamlen(buf []byte) (uint64, bool) {
++	return readInt(buf, unsafe.Offsetof(Dirent{}.Namlen), unsafe.Sizeof(Dirent{}.Namlen))
++}
++
++// An Errno is an unsigned number describing an error condition.
++// It implements the error interface. The zero Errno is by convention
++// a non-error, so code to convert from Errno to error should use:
++//
++//	var err = nil
++//	if errno != 0 {
++//		err = errno
++//	}
++type Errno uint32
++
++func (e Errno) Error() string {
++	if 0 <= int(e) && int(e) < len(errorstr) {
++		s := errorstr[e]
++		if s != "" {
++			return s
++		}
++	}
++	return "errno " + strconv.Itoa(int(e))
++}
++
++func (e Errno) Is(target error) bool {
++	switch target {
++	case oserror.ErrPermission:
++		return e == EACCES || e == EPERM
++	case oserror.ErrExist:
++		return e == EEXIST || e == ENOTEMPTY
++	case oserror.ErrNotExist:
++		return e == ENOENT
++	case errors.ErrUnsupported:
++		return e == ENOSYS
++	}
++	return false
++}
++
++func (e Errno) Temporary() bool {
++	return e == EINTR || e == EMFILE || e.Timeout()
++}
++
++func (e Errno) Timeout() bool {
++	return e == EAGAIN || e == ETIMEDOUT
++}
++
++// A Signal is a number describing a process signal.
++// It implements the [os.Signal] interface.
++type Signal uint8
++
++const (
++	SIGNONE Signal = iota
++	SIGHUP
++	SIGINT
++	SIGQUIT
++	SIGILL
++	SIGTRAP
++	SIGABRT
++	SIGBUS
++	SIGFPE
++	SIGKILL
++	SIGUSR1
++	SIGSEGV
++	SIGUSR2
++	SIGPIPE
++	SIGALRM
++	SIGTERM
++	SIGCHLD
++	SIGCONT
++	SIGSTOP
++	SIGTSTP
++	SIGTTIN
++	SIGTTOU
++	SIGURG
++	SIGXCPU
++	SIGXFSZ
++	SIGVTARLM
++	SIGPROF
++	SIGWINCH
++	SIGPOLL
++	SIGPWR
++	SIGSYS
++)
++
++func (s Signal) Signal() {}
++
++func (s Signal) String() string {
++	switch s {
++	case SIGNONE:
++		return "no signal"
++	case SIGHUP:
++		return "hangup"
++	case SIGINT:
++		return "interrupt"
++	case SIGQUIT:
++		return "quit"
++	case SIGILL:
++		return "illegal instruction"
++	case SIGTRAP:
++		return "trace/breakpoint trap"
++	case SIGABRT:
++		return "abort"
++	case SIGBUS:
++		return "bus error"
++	case SIGFPE:
++		return "floating point exception"
++	case SIGKILL:
++		return "killed"
++	case SIGUSR1:
++		return "user defined signal 1"
++	case SIGSEGV:
++		return "segmentation fault"
++	case SIGUSR2:
++		return "user defined signal 2"
++	case SIGPIPE:
++		return "broken pipe"
++	case SIGALRM:
++		return "alarm clock"
++	case SIGTERM:
++		return "terminated"
++	case SIGCHLD:
++		return "child exited"
++	case SIGCONT:
++		return "continued"
++	case SIGSTOP:
++		return "stopped (signal)"
++	case SIGTSTP:
++		return "stopped"
++	case SIGTTIN:
++		return "stopped (tty input)"
++	case SIGTTOU:
++		return "stopped (tty output)"
++	case SIGURG:
++		return "urgent I/O condition"
++	case SIGXCPU:
++		return "CPU time limit exceeded"
++	case SIGXFSZ:
++		return "file size limit exceeded"
++	case SIGVTARLM:
++		return "virtual timer expired"
++	case SIGPROF:
++		return "profiling timer expired"
++	case SIGWINCH:
++		return "window changed"
++	case SIGPOLL:
++		return "I/O possible"
++	case SIGPWR:
++		return "power failure"
++	case SIGSYS:
++		return "bad system call"
++	default:
++		return "signal " + strconv.Itoa(int(s))
++	}
++}
++
++const (
++	Stdin  = 0
++	Stdout = 1
++	Stderr = 2
++)
++
++const (
++	O_RDONLY = 0
++	O_WRONLY = 1
++	O_RDWR   = 2
++
++	O_CREAT     = 0100
++	O_CREATE    = O_CREAT
++	O_TRUNC     = 01000
++	O_APPEND    = 02000
++	O_EXCL      = 0200
++	O_SYNC      = 010000
++	O_DIRECTORY = 020000
++	O_NOFOLLOW  = 0400
++
++	O_CLOEXEC = 0
++)
++
++const (
++	F_DUPFD   = 0
++	F_GETFD   = 1
++	F_SETFD   = 2
++	F_GETFL   = 3
++	F_SETFL   = 4
++	F_GETOWN  = 5
++	F_SETOWN  = 6
++	F_GETLK   = 7
++	F_SETLK   = 8
++	F_SETLKW  = 9
++	F_RGETLK  = 10
++	F_RSETLK  = 11
++	F_CNVT    = 12
++	F_RSETLKW = 13
++
++	F_RDLCK   = 1
++	F_WRLCK   = 2
++	F_UNLCK   = 3
++	F_UNLKSYS = 4
++)
++
++const (
++	S_IFMT        = 0000370000
++	S_IFSHM_SYSV  = 0000300000
++	S_IFSEMA      = 0000270000
++	S_IFCOND      = 0000260000
++	S_IFMUTEX     = 0000250000
++	S_IFSHM       = 0000240000
++	S_IFBOUNDSOCK = 0000230000
++	S_IFSOCKADDR  = 0000220000
++	S_IFDSOCK     = 0000210000
++
++	S_IFSOCK = 0000140000
++	S_IFLNK  = 0000120000
++	S_IFREG  = 0000100000
++	S_IFBLK  = 0000060000
++	S_IFDIR  = 0000040000
++	S_IFCHR  = 0000020000
++	S_IFIFO  = 0000010000
++
++	S_UNSUP = 0000370000
++
++	S_ISUID = 0004000
++	S_ISGID = 0002000
++	S_ISVTX = 0001000
++
++	S_IREAD  = 0400
++	S_IWRITE = 0200
++	S_IEXEC  = 0100
++
++	S_IRWXU = 0700
++	S_IRUSR = 0400
++	S_IWUSR = 0200
++	S_IXUSR = 0100
++
++	S_IRWXG = 070
++	S_IRGRP = 040
++	S_IWGRP = 020
++	S_IXGRP = 010
++
++	S_IRWXO = 07
++	S_IROTH = 04
++	S_IWOTH = 02
++	S_IXOTH = 01
++)
++
++type WaitStatus uint32
++
++func (w WaitStatus) Exited() bool       { return false }
++func (w WaitStatus) ExitStatus() int    { return 0 }
++func (w WaitStatus) Signaled() bool     { return false }
++func (w WaitStatus) Signal() Signal     { return 0 }
++func (w WaitStatus) CoreDump() bool     { return false }
++func (w WaitStatus) Stopped() bool      { return false }
++func (w WaitStatus) Continued() bool    { return false }
++func (w WaitStatus) StopSignal() Signal { return 0 }
++func (w WaitStatus) TrapCause() int     { return 0 }
++
++// Rusage is a placeholder to allow compilation of the [os/exec] package
++// because we need Go programs to be portable across platforms. WASI does
++// not have a mechanism to spawn processes so there is no reason for an
++// application to take a dependency on this type.
++type Rusage struct {
++	Utime Timeval
++	Stime Timeval
++}
++
++// ProcAttr is a placeholder to allow compilation of the [os/exec] package
++// because we need Go programs to be portable across platforms. WASI does
++// not have a mechanism to spawn processes so there is no reason for an
++// application to take a dependency on this type.
++type ProcAttr struct {
++	Dir   string
++	Env   []string
++	Files []uintptr
++	Sys   *SysProcAttr
++}
++
++type SysProcAttr struct {
++}
++
++func Syscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
++	return 0, 0, ENOSYS
++}
++
++func Syscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errno) {
++	return 0, 0, ENOSYS
++}
++
++func RawSyscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
++	return 0, 0, ENOSYS
++}
++
++func RawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errno) {
++	return 0, 0, ENOSYS
++}
++
++func Sysctl(key string) (string, error) {
++	if key == "kern.hostname" {
++		return "wasip1", nil
++	}
++	return "", ENOSYS
++}
++
++func Getuid() int {
++	return 1
++}
++
++func Getgid() int {
++	return 1
++}
++
++func Geteuid() int {
++	return 1
++}
++
++func Getegid() int {
++	return 1
++}
++
++func Getgroups() ([]int, error) {
++	return []int{1}, nil
++}
++
++func Getpid() int {
++	return int(xernelSyscall(sysGETPID, 0, 0, 0))
++}
++
++func Getppid() int {
++	return 2
++}
++
++func Gettimeofday(tv *Timeval) error {
++	var time timestamp
++	if errno := clock_time_get(clockRealtime, 1e3, &time); errno != 0 {
++		return errno
++	}
++	tv.setTimestamp(time)
++	return nil
++}
++
++func Kill(pid int, signum Signal) error {
++	// WASI does not have the notion of processes nor signal handlers.
++	//
++	// Any signal that the application raises to the process itself will
++	// be interpreted as being cause for termination.
++	if pid > 0 && pid != Getpid() {
++		return ESRCH
++	}
++	ProcExit(128 + int32(signum))
++	return nil
++}
++
++func Sendfile(outfd int, infd int, offset *int64, count int) (written int, err error) {
++	return 0, ENOSYS
++}
++
++func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle uintptr, err error) {
++	return 0, 0, ENOSYS
++}
++
++func Wait4(pid int, wstatus *WaitStatus, options int, rusage *Rusage) (wpid int, err error) {
++	return 0, ENOSYS
++}
++
++func Umask(mask int) int {
++	return 0
++}
++
++type Timespec struct {
++	Sec  int64
++	Nsec int64
++}
++
++func (ts *Timespec) timestamp() timestamp {
++	return timestamp(ts.Sec*1e9) + timestamp(ts.Nsec)
++}
++
++func (ts *Timespec) setTimestamp(t timestamp) {
++	ts.Sec = int64(t / 1e9)
++	ts.Nsec = int64(t % 1e9)
++}
++
++type Timeval struct {
++	Sec  int64
++	Usec int64
++}
++
++func (tv *Timeval) timestamp() timestamp {
++	return timestamp(tv.Sec*1e9) + timestamp(tv.Usec*1e3)
++}
++
++func (tv *Timeval) setTimestamp(t timestamp) {
++	tv.Sec = int64(t / 1e9)
++	tv.Usec = int64((t % 1e9) / 1e3)
++}
++
++func setTimespec(sec, nsec int64) Timespec {
++	return Timespec{Sec: sec, Nsec: nsec}
++}
++
++func setTimeval(sec, usec int64) Timeval {
++	return Timeval{Sec: sec, Usec: usec}
++}
++
++type clockid = uint32
++
++const (
++	clockRealtime clockid = iota
++	clockMonotonic
++	clockProcessCPUTimeID
++	clockThreadCPUTimeID
++)
++
++func SetNonblock(fd int, nonblocking bool) error {
++	flags, err := fd_fdstat_get_flags(fd)
++	if err != nil {
++		return err
++	}
++	if nonblocking {
++		flags |= FDFLAG_NONBLOCK
++	} else {
++		flags &^= FDFLAG_NONBLOCK
++	}
++	errno := fd_fdstat_set_flags(int32(fd), flags)
++	return errnoErr(errno)
++}
++
++type Rlimit struct {
++	Cur uint64
++	Max uint64
++}
++
++const (
++	RLIMIT_NOFILE = iota
++)
++
++func Getrlimit(which int, lim *Rlimit) error {
++	return ENOSYS
++}
+diff --git a/src/syscall/tables_wasip1.go b/src/syscall/tables_wasip1.go
+index be178c1c..c0bfb3aa 100644
+--- a/src/syscall/tables_wasip1.go
++++ b/src/syscall/tables_wasip1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build wasip1
++//go:build wasip1 || xernel
+ 
+ package syscall
+ 
+diff --git a/src/syscall/tables_xernel.go b/src/syscall/tables_xernel.go
+new file mode 100644
+index 00000000..b4305c9e
+--- /dev/null
++++ b/src/syscall/tables_xernel.go
+@@ -0,0 +1,204 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package syscall
++
++import "runtime"
++
++// TODO: Auto-generate some day. (Hard-coded in binaries so not likely to change.)
++const (
++	E2BIG           Errno = 1
++	EACCES          Errno = 2
++	EADDRINUSE      Errno = 3
++	EADDRNOTAVAIL   Errno = 4
++	EAFNOSUPPORT    Errno = 5
++	EAGAIN          Errno = 6
++	EALREADY        Errno = 7
++	EBADF           Errno = 8
++	EBADMSG         Errno = 9
++	EBUSY           Errno = 10
++	ECANCELED       Errno = 11
++	ECHILD          Errno = 12
++	ECONNABORTED    Errno = 13
++	ECONNREFUSED    Errno = 14
++	ECONNRESET      Errno = 15
++	EDEADLK         Errno = 16
++	EDESTADDRREQ    Errno = 17
++	EDOM            Errno = 18
++	EDQUOT          Errno = 19
++	EEXIST          Errno = 20
++	EFAULT          Errno = 21
++	EFBIG           Errno = 22
++	EHOSTUNREACH    Errno = 23
++	EIDRM           Errno = 24
++	EILSEQ          Errno = 25
++	EINPROGRESS     Errno = 26
++	EINTR           Errno = 27
++	EINVAL          Errno = 28
++	EIO             Errno = 29
++	EISCONN         Errno = 30
++	EISDIR          Errno = 31
++	ELOOP           Errno = 32
++	EMFILE          Errno = 33
++	EMLINK          Errno = 34
++	EMSGSIZE        Errno = 35
++	EMULTIHOP       Errno = 36
++	ENAMETOOLONG    Errno = 37
++	ENETDOWN        Errno = 38
++	ENETRESET       Errno = 39
++	ENETUNREACH     Errno = 40
++	ENFILE          Errno = 41
++	ENOBUFS         Errno = 42
++	ENODEV          Errno = 43
++	ENOENT          Errno = 44
++	ENOEXEC         Errno = 45
++	ENOLCK          Errno = 46
++	ENOLINK         Errno = 47
++	ENOMEM          Errno = 48
++	ENOMSG          Errno = 49
++	ENOPROTOOPT     Errno = 50
++	ENOSPC          Errno = 51
++	ENOSYS          Errno = 52
++	ENOTCONN        Errno = 53
++	ENOTDIR         Errno = 54
++	ENOTEMPTY       Errno = 55
++	ENOTRECOVERABLE Errno = 56
++	ENOTSOCK        Errno = 57
++	ENOTSUP         Errno = 58
++	ENOTTY          Errno = 59
++	ENXIO           Errno = 60
++	EOVERFLOW       Errno = 61
++	EOWNERDEAD      Errno = 62
++	EPERM           Errno = 63
++	EPIPE           Errno = 64
++	EPROTO          Errno = 65
++	EPROTONOSUPPORT Errno = 66
++	EPROTOTYPE      Errno = 67
++	ERANGE          Errno = 68
++	EROFS           Errno = 69
++	ESPIPE          Errno = 70
++	ESRCH           Errno = 71
++	ESTALE          Errno = 72
++	ETIMEDOUT       Errno = 73
++	ETXTBSY         Errno = 74
++	EXDEV           Errno = 75
++	ENOTCAPABLE     Errno = 76
++	EBADFD          Errno = 77
++	// needed by src/net/error_unix_test.go
++	EOPNOTSUPP = ENOTSUP
++)
++
++// TODO: Auto-generate some day. (Hard-coded in binaries so not likely to change.)
++var errorstr = [...]string{
++	E2BIG:           "Argument list too long",
++	EACCES:          "Permission denied",
++	EADDRINUSE:      "Address already in use",
++	EADDRNOTAVAIL:   "Address not available",
++	EAFNOSUPPORT:    "Address family not supported by protocol family",
++	EAGAIN:          "Try again",
++	EALREADY:        "Socket already connected",
++	EBADF:           "Bad file number",
++	EBADFD:          "file descriptor in bad state",
++	EBADMSG:         "Trying to read unreadable message",
++	EBUSY:           "Device or resource busy",
++	ECANCELED:       "Operation canceled.",
++	ECHILD:          "No child processes",
++	ECONNABORTED:    "Connection aborted",
++	ECONNREFUSED:    "Connection refused",
++	ECONNRESET:      "Connection reset by peer",
++	EDEADLK:         "Deadlock condition",
++	EDESTADDRREQ:    "Destination address required",
++	EDOM:            "Math arg out of domain of func",
++	EDQUOT:          "Quota exceeded",
++	EEXIST:          "File exists",
++	EFAULT:          "Bad address",
++	EFBIG:           "File too large",
++	EHOSTUNREACH:    "Host is unreachable",
++	EIDRM:           "Identifier removed",
++	EILSEQ:          "EILSEQ",
++	EINPROGRESS:     "Connection already in progress",
++	EINTR:           "Interrupted system call",
++	EINVAL:          "Invalid argument",
++	EIO:             "I/O error",
++	EISCONN:         "Socket is already connected",
++	EISDIR:          "Is a directory",
++	ELOOP:           "Too many symbolic links",
++	EMFILE:          "Too many open files",
++	EMLINK:          "Too many links",
++	EMSGSIZE:        "Message too long",
++	EMULTIHOP:       "Multihop attempted",
++	ENAMETOOLONG:    "File name too long",
++	ENETDOWN:        "Network interface is not configured",
++	ENETRESET:       "Network dropped connection on reset",
++	ENETUNREACH:     "Network is unreachable",
++	ENFILE:          "File table overflow",
++	ENOBUFS:         "No buffer space available",
++	ENODEV:          "No such device",
++	ENOENT:          "No such file or directory",
++	ENOEXEC:         "Exec format error",
++	ENOLCK:          "No record locks available",
++	ENOLINK:         "The link has been severed",
++	ENOMEM:          "Out of memory",
++	ENOMSG:          "No message of desired type",
++	ENOPROTOOPT:     "Protocol not available",
++	ENOSPC:          "No space left on device",
++	ENOSYS:          "Not implemented on " + runtime.GOOS,
++	ENOTCONN:        "Socket is not connected",
++	ENOTDIR:         "Not a directory",
++	ENOTEMPTY:       "Directory not empty",
++	ENOTRECOVERABLE: "State not recoverable",
++	ENOTSOCK:        "Socket operation on non-socket",
++	ENOTSUP:         "Not supported",
++	ENOTTY:          "Not a typewriter",
++	ENXIO:           "No such device or address",
++	EOVERFLOW:       "Value too large for defined data type",
++	EOWNERDEAD:      "Owner died",
++	EPERM:           "Operation not permitted",
++	EPIPE:           "Broken pipe",
++	EPROTO:          "Protocol error",
++	EPROTONOSUPPORT: "Unknown protocol",
++	EPROTOTYPE:      "Protocol wrong type for socket",
++	ERANGE:          "Math result not representable",
++	EROFS:           "Read-only file system",
++	ESPIPE:          "Illegal seek",
++	ESRCH:           "No such process",
++	ESTALE:          "Stale file handle",
++	ETIMEDOUT:       "Connection timed out",
++	ETXTBSY:         "Text file busy",
++	EXDEV:           "Cross-device link",
++	ENOTCAPABLE:     "Capabilities insufficient",
++}
++
++// Do the interface allocations only once for common
++// Errno values.
++var (
++	errEAGAIN error = EAGAIN
++	errEINVAL error = EINVAL
++	errENOENT error = ENOENT
++)
++
++// errnoErr returns common boxed Errno values, to prevent
++// allocations at runtime.
++//
++// We set both noinline and nosplit to reduce code size, this function has many
++// call sites in the syscall package, inlining it causes a significant increase
++// of the compiled code; the function call ultimately does not make a difference
++// in the performance of syscall functions since the time is dominated by calls
++// to the imports and path resolution.
++//
++//go:noinline
++//go:nosplit
++func errnoErr(e Errno) error {
++	switch e {
++	case 0:
++		return nil
++	case EAGAIN:
++		return errEAGAIN
++	case EINVAL:
++		return errEINVAL
++	case ENOENT:
++		return errENOENT
++	}
++	return e
++}
+diff --git a/src/syscall/timestruct.go b/src/syscall/timestruct.go
+index b1d03ef2..7ccfa5bc 100644
+--- a/src/syscall/timestruct.go
++++ b/src/syscall/timestruct.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package syscall
+ 
+diff --git a/src/testing/run_example.go b/src/testing/run_example.go
+index b2c5c3d1..adea1a96 100644
+--- a/src/testing/run_example.go
++++ b/src/testing/run_example.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !js && !wasip1
++//go:build !js && !(wasip1 || xernel)
+ 
+ // TODO(@musiol, @odeke-em): re-unify this entire file back into
+ // example.go when js/wasm gets an os.Pipe implementation
+diff --git a/src/testing/run_example_wasm.go b/src/testing/run_example_wasm.go
+index b815fcdb..ec9569c1 100644
+--- a/src/testing/run_example_wasm.go
++++ b/src/testing/run_example_wasm.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build js || wasip1
++//go:build js || wasip1 || xernel
+ 
+ package testing
+ 
+diff --git a/src/time/sys_unix.go b/src/time/sys_unix.go
+index 63634ace..fd891b46 100644
+--- a/src/time/sys_unix.go
++++ b/src/time/sys_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix || (js && wasm) || wasip1
++//go:build unix || (js && wasm) || wasip1 || xernel
+ 
+ package time
+ 
+@@ -19,7 +19,7 @@ func interrupt() {
+ 	// somewhat defeats the purpose of TestSleep but we are still better off
+ 	// validating that time elapses when the process calls time.Sleep than
+ 	// skipping the test altogether.
+-	if runtime.GOOS != "wasip1" {
++	if runtime.GOOS != "wasip1" && runtime.GOOS != "xernel" {
+ 		syscall.Kill(syscall.Getpid(), syscall.SIGCHLD)
+ 	}
+ }
+diff --git a/src/time/zoneinfo_xernel.go b/src/time/zoneinfo_xernel.go
+new file mode 100644
+index 00000000..b6c8bbc3
+--- /dev/null
++++ b/src/time/zoneinfo_xernel.go
+@@ -0,0 +1,12 @@
++// Copyright 2023 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package time
++
++// in wasip1 zoneinfo is managed by the runtime.
++var platformZoneSources = []string{}
++
++func initLocal() {
++	localLoc.name = "Local"
++}

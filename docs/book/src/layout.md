@@ -7,7 +7,8 @@
 │   ├── libs/          xabi, xstd, xdriver, xlibc
 │   ├── servers/       rootserver, vfs, netstack, disp, pm
 │   ├── drivers/       virtio (Phase 4), …
-│   ├── userland/      xsh, …
+│   ├── userland/      init, libctest (C), gotest (Go), xsh, …
+│   ├── ports/         go (Patch für GOOS=xernel, seit 0.55)
 │   ├── targets/       x86_64-xernel.json, … (aarch64 geplant)
 │   ├── boot/          Limine-Config
 │   ├── xtask/         Build- / Run-Automation

@@ -5,5 +5,6 @@
 - [Status & Entwicklungsstand](./status.md)
 - [Syscall-ABI](./syscalls.md)
 - [xlibc — C auf Xernel](./xlibc.md)
+- [Go auf Xernel](./go.md)
 - [Repo-Layout](./layout.md)
 - [Phase 0 — Bootstrap](./phase-0.md)

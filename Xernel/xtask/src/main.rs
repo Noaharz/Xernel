@@ -296,6 +296,114 @@ fn build_c_program(workspace: &Path, arch: Arch, user_dir: &Path, src_dir: &str,
     Ok(elf)
 }
 
+/// The Go port (since 0.55): Go with `ports/go/<GO_VERSION>-xernel.patch`
+/// (`GOOS=xernel`), built once into `target/go`.
+const GO_VERSION: &str = "go1.27.3";
+/// What `userland/gotest` prints when every check passed.
+const GO_MARKER: &str = "Pruefungen bestanden";
+
+/// Whether the Go test belongs to this build: always, unless switched off
+/// explicitly with `XERNEL_NO_GO=1` (then without the Go toolchain).
+fn go_enabled() -> bool {
+    std::env::var_os("XERNEL_NO_GO").is_none_or(|v| v.is_empty() || v == "0")
+}
+
+/// FNV-1a: a fingerprint of the patch, so `target/go` is rebuilt when it
+/// changes.
+fn fnv1a(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn run(cmd: &mut Command, what: &str) -> Result<()> {
+    let status = cmd.status().with_context(|| format!("invoke {what}"))?;
+    if !status.success() {
+        bail!("{what} failed ({status})");
+    }
+    Ok(())
+}
+
+/// The Go toolchain for `GOOS=xernel`: a copy of the Go sources (the host
+/// `go`'s GOROOT, or `XERNEL_GOROOT_SRC`; it must be exactly [`GO_VERSION`],
+/// the patch is made against it), patched and built with `make.bash`.
+/// Returns its `go` binary.
+fn go_toolchain(workspace: &Path) -> Result<PathBuf> {
+    let patch_path = workspace.join("ports").join("go").join(format!("{GO_VERSION}-xernel.patch"));
+    let patch = fs_err::read(&patch_path)?;
+    let stamp_want = format!("{GO_VERSION} {:016x}\n", fnv1a(&patch));
+    let root = workspace.join("target").join("go");
+    let stamp = root.join(".xernel-stamp");
+    let go_bin = root.join("bin").join("go");
+    if go_bin.exists() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(stamp_want.as_str()) {
+        return Ok(go_bin);
+    }
+    let src = match std::env::var_os("XERNEL_GOROOT_SRC") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let go = which::which("go").context(
+                "go not found in PATH — the Go port needs Go 1.27.3 to start from (or XERNEL_GOROOT_SRC; XERNEL_NO_GO=1 leaves Go out)",
+            )?;
+            let out = Command::new(go).args(["env", "GOROOT"]).output().context("go env GOROOT")?;
+            PathBuf::from(String::from_utf8(out.stdout)?.trim())
+        }
+    };
+    let version = fs_err::read_to_string(src.join("VERSION"))?;
+    if version.lines().next() != Some(GO_VERSION) {
+        bail!(
+            "Go-Port: {} ist {}, der Patch passt nur auf {GO_VERSION} (XERNEL_GOROOT_SRC=<{GO_VERSION}-Baum> setzen)",
+            src.display(),
+            version.lines().next().unwrap_or("?")
+        );
+    }
+    println!("xtask: Go-Port: baue die Werkzeugkette ({GO_VERSION} + Xernel-Patch) nach target/go — einmalig");
+    let _ = fs_err::remove_dir_all(&root);
+    run(Command::new("cp").arg("-R").arg(&src).arg(&root), "cp (Go-Quellen)")?;
+    run(Command::new("chmod").args(["-R", "u+w"]).arg(&root), "chmod")?;
+    let _ = fs_err::remove_dir_all(root.join("bin"));
+    let _ = fs_err::remove_dir_all(root.join("pkg").join("tool"));
+    run(Command::new("patch").args(["-p1", "-s", "--forward", "-i"]).arg(&patch_path).current_dir(&root), "patch (Go-Port)")?;
+    run(
+        Command::new("bash")
+            .arg("make.bash")
+            .current_dir(root.join("src"))
+            .env("GOROOT_BOOTSTRAP", &src)
+            .env("GOTOOLCHAIN", "local")
+            .env_remove("GOROOT")
+            .env_remove("GOOS")
+            .env_remove("GOARCH")
+            .env_remove("GOFLAGS"),
+        "make.bash (Go-Port)",
+    )?;
+    fs_err::write(&stamp, stamp_want)?;
+    Ok(go_bin)
+}
+
+/// Build the Go program in `userland/<dir>` for `arch` with the Go port.
+fn build_go_program(workspace: &Path, arch: Arch, dir: &str) -> Result<PathBuf> {
+    let goarch = match arch {
+        Arch::X86_64 => "amd64",
+        Arch::Aarch64 => "arm64",
+        Arch::Riscv64 => bail!("Go-Port: kein riscv64 (XERNEL_NO_GO=1 laesst Go weg)"),
+    };
+    let go = go_toolchain(workspace)?;
+    let out = workspace.join("target").join(format!("{dir}-{goarch}.elf"));
+    run(
+        Command::new(go)
+            .args(["build", "-trimpath", "-o"])
+            .arg(&out)
+            .arg(".")
+            .current_dir(workspace.join("userland").join(dir))
+            .env("GOOS", "xernel")
+            .env("GOARCH", goarch)
+            .env("CGO_ENABLED", "0")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOCACHE", workspace.join("target").join("go-cache"))
+            .env_remove("GOROOT")
+            .env_remove("GOFLAGS"),
+        "go build (userland/gotest)",
+    )?;
+    Ok(out)
+}
+
 /// Kernel command line of a test boot (see `build_iso`).
 const TEST_CMDLINE: &str = "net_drop=7";
 /// What the network server prints when that loss is active.
@@ -333,6 +441,13 @@ fn build_iso(
         if !app.exists() {
             bail!("--app path does not exist: {}", app.display());
         }
+    }
+    // The Go test (since 0.55) runs first among the apps.
+    let mut apps = apps.to_vec();
+    if go_enabled() {
+        apps.insert(0, build_go_program(workspace, arch, "gotest")?);
+    } else {
+        println!("xtask: Go-Test AUSGELASSEN (XERNEL_NO_GO=1)");
     }
     let limine_dir = workspace.join("boot").join("limine");
     if !limine_dir.exists() {
@@ -489,6 +604,10 @@ fn run_qemu(
         }
         let tone = check_audio(&wav).with_context(|| format!("boot-test FAILED (Start {boot}: Ton)"))?;
         eprintln!("xtask: Start {boot}: Aufnahme von virtio-sound: {tone}");
+        // Go programs run (since 0.55): the Go test passed every check.
+        if go_enabled() && !output.lines().any(|l| l.contains("[gotest]") && l.trim_end().ends_with(GO_MARKER)) {
+            bail!("boot-test FAILED (Start {boot}: \"[gotest] … {GO_MARKER}\" fehlt — das Go-Programm lief nicht durch)");
+        }
         let want = format!("Startzaehler /data/boots: {boot} ");
         if !output.contains(&want) {
             bail!("boot-test FAILED (Start {boot}: \"{}\" fehlt — /data hat den Neustart nicht ueberlebt)", want.trim_end());

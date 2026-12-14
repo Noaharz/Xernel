@@ -106,6 +106,11 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
                        ICMP/DHCP/TCP/UDP, Loopback, TCP-Server (seit 0.49),
                        Sockets als "net" (Protokoll in
                        libs/xstd/src/net.rs, C-Seite libs/xlibc/src/net.rs)
+  ports/go/            der Go-Port (seit 0.55): go1.27.3-xernel.patch, ein
+                       Patch gegen Go 1.27.3 (GOOS=xernel, amd64/arm64).
+                       Doku: docs/book/src/go.md
+  userland/gotest/     das Go-Testprogramm (seit 0.55), läuft im Boot-Test
+                       als erste App
   servers/  drivers/   sonst noch STUBS (rootserver, disp, pm)
                        — die geplante Mikrokernel-Zerlegung.
 docs/
@@ -160,7 +165,11 @@ Hinweise:
   `/data/boots`; xtask verlangt in der Ausgabe `Startzaehler /data/boots: 1`,
   dann `: 2`, und schiebt dazwischen einen abgebrochenen Commit unter. Der Test
   dauert dadurch doppelt so lange. Ohne `--test` bleibt `data.img` erhalten.
-- Der Build braucht **clang** (für `userland/libctest` und `servers/crashd`).
+- Der Build braucht **clang** (für `userland/libctest` und `servers/crashd`)
+  und seit 0.55 **Go 1.27.3** im `PATH` (oder `XERNEL_GOROOT_SRC`): xtask
+  baut daraus einmalig die Xernel-Werkzeugkette nach `target/go` (~2 min)
+  und verlangt im Test `[gotest] … Pruefungen bestanden`. `XERNEL_NO_GO=1`
+  lässt Go weg (sichtbar gemeldet) — nicht für einen Abschluss-Test.
 - **Fremde Programme testen:** `cargo run --package xtask --release -- run --test
   --app <elf>` (mehrfach möglich). init startet sie nach libctest unter dem vollen
   System; ihr Exit-Code entscheidet über PASSED.
@@ -450,6 +459,21 @@ nicht pushen, melden.
   `Waiter::wait` bis zum nächsten fälligen Timer. Wer pro Runde nur einen
   Teil des Empfangsrings abholt, darf danach NICHT schlafen — der
   Interrupt für den Rest ist schon verbraucht.
+- **Der Go-Port (seit 0.55) ist ein Patch, kein Baum im Repo.** Ändern:
+  Go-1.27.3-Quellen nach `target/go-dev` kopieren, dort `git init` +
+  Commit, `patch -p1 < ports/go/go1.27.3-xernel.patch`, ändern, mit
+  `src/make.bash` bauen und testen, dann `git add -A src && git diff
+  --cached -- src > ports/go/go1.27.3-xernel.patch`. NICHT `git add -A`
+  über `bin/`/`pkg/` und keine von `make.bash` erzeugten Dateien
+  (`zdefaultcc.go`) mit in den Patch nehmen; neue Go-Dateien mit `gofmt`.
+  xtask merkt einen geänderten Patch am Hash und baut `target/go` neu.
+  Was die Go-Laufzeit von Xernel voraussetzt — wer das ändert, bricht Go:
+  `THREAD_CREATE` mit `arg` im ersten Register, `SET_TLS` (x86: `fs`, Go
+  liest `-8(fs)`), `WAIT_ON`/`WAKE`, `SBRK` ab `HEAP_START` bis `HEAP_MAX`
+  (Go-Heap höchstens so groß), der Startblock von `SPAWN_ENV` (env, leerer
+  Eintrag, Argumente), der Heap unter 4 GiB (Go rechnet mit 32
+  Adressbits), SSE-Sicherung bei jedem Wechsel (x86), `CNTVCT_EL0`/
+  `CNTFRQ_EL0` lesbar im User-Mode (Arm). Programme liegen ab 1 GiB.
 - **Ton-Test ist sample-genau (seit 0.52):** xtask vergleicht die
   WAV-Aufnahme Sample für Sample mit dem Testton aus init (`snd_demo`,
   440/880 Hz, Amplitude 16384). Wer den Testton ändert, ändert

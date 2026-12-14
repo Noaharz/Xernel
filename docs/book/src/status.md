@@ -278,6 +278,13 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
   Wanduhr (`REALTIME`): das Datum der Firmware beim Boot, über Limine, auf
   beiden Architekturen ohne RTC-Treiber; stellen darf nur, wer die
   `Clock`-Capability hält.
+- **Go (seit 0.55):** der normale Go-Compiler übersetzt Programme für
+  Xernel (`GOOS=xernel`, amd64 und arm64) — ein eigener Port als Patch gegen
+  Go 1.27.3 (`ports/go`), xtask baut die Werkzeugkette nach `target/go`. Die
+  Laufzeit läuft auf echten Xernel-Threads mit futex, Timern und
+  nebenläufigem Müllsammler; die Standardbibliothek ohne Dateien und Netz
+  (die liefern `ENOSYS`). Der Boot-Test startet `userland/gotest` (17
+  Prüfungen). Details und Grenzen in [Go auf Xernel](go.md).
 - **C-Programme (xlibc, seit 0.30):** eine eigene C-Bibliothek im User-Space
   (`string.h`, `ctype.h`, `stdlib.h` mit `malloc`, `stdio.h` mit `printf` ohne
   Gleitkomma, `unistd.h`, `errno.h`) auf Xernels eigenen Syscalls. Ein mit clang
@@ -331,6 +338,7 @@ der Root hat mit Exit-Code 0 bestätigt, dass seine Selbstprüfungen bestanden).
 | 0.37.0 Poll | **Warten mit Zeitlimit über viele Quellen:** `NOTIFICATION_NEW` (54, Untyped-gated), `WAIT_TIMEOUT` (55), `RECV_TIMEOUT` (56), `EP_BIND` (57) — Endpunkte signalisieren eine Notification, ein Warten deckt alle ab; Notification-Tabelle dynamisch (max. 256); xlibc `xernel_recv_timeout`/`xernel_notify_*`/`xernel_bind`, `printf` mit `%f %F %e %E %g %G` |
 | 0.51.0 Grafik | **Grafiktreiber im User-Space (virtio-gpu, 2D):** moderner virtio-PCI-Transport in `libs/xdriver` (PCI-Capabilities, Register-BAR per MMIO, Split-Virtqueue); `drivers/gpu` bedient den Bildschirm als Dienst `"gpu"` (Protokoll `xstd::gpu`: Sitzung, Größe, Bildspeicher als geteilter `Frame`, Flush eines Rechtecks); drei neue Kernel-Primitive: `IOMEM_DERIVE` (66, nur das eigene Register-BAR), `FRAME_PHYS` (67, das Gerät liest den geteilten Bildspeicher ohne Kopie), `PCI_COMMAND` (68, das eigene Gerät ein- und ausschalten); Root-Budget 16 MiB, `FRAME_ALLOC` bis 8 MiB; Beweis: xtask photographiert die virtio-gpu-Ausgabe per QMP und prüft Pixel |
 | 0.52.0 Ton | **Tontreiber im User-Space (virtio-sound, PCM-Ausgabe):** `drivers/snd` als Dienst `"snd"` (Protokoll `xstd::snd`: Sitzung, Format, geteilter Sample-Frame, `WRITE`, `DRAIN`); Virtqueues in `xdriver` mit mehreren Anfragen gleichzeitig (`submit`/`poll`, freie Descriptor-Liste); Ring aus 8 Perioden zu 4 KiB; init startet GPU und Ton über denselben Weg (`modern_driver_start`); keine neuen Syscalls; Beweis: QEMU nimmt die Ausgabe als WAV auf, xtask vergleicht jedes Sample mit dem berechneten Testton (440/880 Hz) |
+| 0.55.0 Go | **Go-Programme auf Xernel:** Port der Go-Werkzeugkette (`GOOS=xernel`, amd64/arm64) als Patch gegen Go 1.27.3 (`ports/go/go1.27.3-xernel.patch`, 160 Dateien); Linker-Header `Hxernel` (statisches ELF ab 1 GiB, TLS über `fs`); Laufzeit auf `THREAD_CREATE`/`SET_TLS`/`WAIT_ON`/`WAKE`/`CLOCK_NS`/`REALTIME`/`SBRK` (eigener 256-KiB-Startstack, `sbrk`-Speicher mit 4-MiB-Arenen und 32 Adressbits, keine Signale); syscall/os nach dem Muster von `wasip1` mit Xernel-Host-Schicht (Konsole, Uhren, Exit; Dateien/Netz/Zufall `ENOSYS`); xtask baut die Werkzeugkette und `userland/gotest` (17 Prüfungen: Kanäle, 32 Goroutinen auf mehreren Threads, Mutex, Timer, GC, 32 MiB am Stück, Stack-Wachstum, recover, JSON, fmt) und verlangt dessen Erfolgszeile; Kernel: Arm-User-Mode darf den virtuellen Zähler lesen (`CNTKCTL_EL1.EL0VCTEN`) |
 | 0.54.0 Netz-Interrupt | **Netz-Server schläft auf dem Interrupt der Netzwerkkarte:** statt jede Millisekunde nachzusehen, wartet `servers/netstack` auf eine Notification, an der der Interrupt der Karte (Bit 1, `IRQ_ATTACH`) und der Dienst-Endpunkt (Bit 2, `EP_BIND`) hängen — höchstens bis zum nächsten fälligen TCP-/ARP-/`poll`-Zeitlimit bzw. 100 ms; nur die Empfangs-Queue unterbricht, Senden wird weiter abgefragt; ohne Interrupt der alte 1-ms-Takt; `xdriver::irq::Waiter::wait` liefert die genommenen Bits, `notification()`; `OP_INFO`/`INFO_INTERRUPTS` (4) und xlibc `xernel_net_interrupts()`; libctest verlangt Interrupts nach dem 20000-Byte-Echo; init erwartet 4 Interrupt-Handler; keine neuen Syscalls |
 | 0.53.0 Interrupts | **Geräte-Interrupts für Treiber im User-Space:** `IRQ_ATTACH` (69) hängt die INTx-Leitung eines eigenen PCI-Geräts an eine Notification (`IrqHandler`-Cap), `IRQ_ACK` (70) gibt sie wieder frei; Leitungen sind teilbar, maskiert bis alle Handler quittiert haben; der Hardware-Handler maskiert nur und merkt vor, zugestellt wird unter der Kernel-Sperre (Verdrängung bzw. Leerlauf); x86: IO-APIC GSI 16–23 (ICH9), Arm: GIC SPI 3–6; `xdriver::irq::Waiter` (Interrupt oder Abfrage); blk, gpu und snd schlafen auf ihrem Interrupt, abfragende Queues setzen `NO_INTERRUPT`; SYSINFO 14/15 |
 | 0.50.1 Kommandozeile | **Fehlerinjektion nur noch im Test:** init startete den Netz-Server bei jedem Boot mit `XERNEL_NET_DROP=7` — jedes 7. TCP-Datensegment ging auch im Normalbetrieb verloren, Verbindungen nach draußen stockten bis zu ~9 s. Jetzt Boot-Parameter über die Kernel-Kommandozeile (`CMDLINE=`, `SYSINFO_STR(2)`), nur `xtask --test` setzt `net_drop=7` und prüft, dass er wirkt |
@@ -375,6 +383,10 @@ Userland und demselben Boot-Test. Ehrliche Grenzen auf Arm:
 
 ## Noch offen
 
+- **Go (0.55) ohne Betriebssystem-Dienste:** keine Dateien (kein Preopen
+  des Datei-Servers), keine Sockets, keine Zufallsquelle, keine Signale
+  (keine asynchrone Verdrängung, nil-Zugriff beendet den Prozess statt
+  `panic`); Heap höchstens 256 MiB und sofort belegt; 16 Threads pro Prozess
 - **Grafik ist ein Anfang:** nur virtio-gpu (QEMU und virtualisierte
   Umgebungen), nur 2D, ein Bildschirm, keine Komposition (jede Sitzung sieht
   denselben Bildspeicher), kein Cursor, kein Moduswechsel; kein Treiber für echte

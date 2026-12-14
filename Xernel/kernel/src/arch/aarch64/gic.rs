@@ -136,6 +136,16 @@ fn init_cpu() {
             "msr S3_0_C12_C12_7, {one}", "isb",
             t = out(reg) _, pmr = in(reg) 0xffu64, one = in(reg) 1u64, options(nostack));
     }
+
+    // EL0 may read the virtual counter and its frequency (CNTVCT_EL0,
+    // CNTFRQ_EL0) — as on Linux: a clock without a system call, which
+    // language runtimes use for spin delays (Go's procyield). Only reading:
+    // the physical counter and every timer register stay EL1-only.
+    // SAFETY: CNTKCTL_EL1.EL0VCTEN (bit 1).
+    unsafe {
+        core::arch::asm!("mrs {t}, cntkctl_el1", "orr {t}, {t}, #2", "msr cntkctl_el1, {t}", "isb",
+            t = out(reg) _, options(nostack));
+    }
 }
 
 /// Send the wake SGI to the CPU with affinity `mpidr`.

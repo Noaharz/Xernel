@@ -1,0 +1,234 @@
+================================================================================
+0.55.0 — GO-PROGRAMME AUF XERNEL (GOOS=xernel)
+================================================================================
+
+Zeitraum:      2026-12-14
+Ergebnis:      Der normale Go-Compiler uebersetzt Programme fuer Xernel.
+               - GOOS=xernel, GOARCH=amd64 und arm64.
+               - Ein eigener Port als Patch gegen Go 1.27.3
+                 (ports/go/go1.27.3-xernel.patch, 160 Dateien). Keine
+                 Linux-Emulation: die Go-Laufzeit spricht Xernels Syscalls.
+               - Die Laufzeit laeuft auf echten Xernel-Threads mit futex,
+                 Timern und nebenlaeufigem Muellsammler.
+               - Die Standardbibliothek funktioniert, solange sie kein
+                 Dateisystem und kein Netz braucht (fmt, sync, time, json,
+                 sort, strconv, ...).
+               - Der Boot-Test startet auf beiden Architekturen ein
+                 Go-Programm mit 17 Pruefungen.
+
+
+--------------------------------------------------------------------------------
+WARUM
+--------------------------------------------------------------------------------
+
+Wunsch: "Mach, dass Go auf Xernel geht."
+
+Drei Wege lagen auf dem Tisch:
+  1. Linux-Binaries von Go laufen lassen, indem der Kernel Linux-Syscalls
+     nachbildet. Das widerspricht Xernels Grundsatz, NICHT
+     Linux-ABI-kompatibel zu sein, und waere ein Spezialfall fuer eine
+     Sprache.
+  2. TinyGo: kleiner, aber nur eine Teilmenge der Sprache und der
+     Bibliothek.
+  3. Ein echter Port des Go-Werkzeugs: ein neues GOOS. Das ist der Weg,
+     den Go selbst fuer jedes System geht (plan9, wasip1, ...).
+
+Gewaehlt: 3. Er zeigt zugleich, dass Xernels Primitive fuer eine grosse
+Sprachlaufzeit reichen: Threads, futex, Thread-Zeiger, Uhren, Heap.
+Keinen davon gab es fuer Go; sie sind seit 0.36/0.37/0.45 da. Fuer Go kam
+genau EINE Kernel-Aenderung dazu (Arm-Zaehler, siehe unten).
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+Werkzeug (cmd/, internal/):
+  - "xernel" in internal/syslist, cmd/dist und internal/platform
+    (amd64, arm64); internal/goos neu erzeugt (IsXernel).
+  - Linker: Header-Typ Hxernel. Er erzeugt ein statisches ELF wie fuer
+    Linux, aber ab 0x4000_0000. Der Grund: Xernels Benutzerstapel liegt
+    bei 8 MiB und der Heap bei 256-512 MiB; Linux-Programme beginnen bei
+    4 MiB und stiessen bei 4 MiB Code an den Stapel.
+  - Assembler (x86): TLS ueber fs, g bei -8(fs) wie bei Linux.
+
+Laufzeit (runtime/):
+  - rt0_xernel_*.s: der Kernel startet einen Prozess auf 64 KiB Stapel
+    und ohne argc/argv. rt0_go nimmt aber 64 KiB unter dem Stapelzeiger
+    fuer g0. Darum schaltet rt0 zuerst auf einen eigenen Stapel von
+    256 KiB (xernelStack) und uebergibt ein leeres argv.
+  - os_xernel.go (nach dem Muster von os_linux/os_wasm):
+      Threads       THREAD_CREATE(xernelThreadStart, g0-Stapel, m)
+      Parken        lock_futex.go mit WAIT_ON/WAKE
+      Uhr           CLOCK_NS (monoton), REALTIME (Wanduhr)
+      Schlafen      WAIT_ON auf ein Wort, das niemand weckt, mit Frist
+      Konsole       WRITE auf fd 1/2
+      Startblock    goenvs liest GETENVP (env, leerer Eintrag, Argumente)
+                    -> os.Environ und os.Args
+      Signale       keine: preemptMSupported = false
+  - sys_xernel_*.s: xsyscall6 (x86: SYSCALL, Arm: SVC #0, Nummer in
+    R8), exitThread, settls (x86: SET_TLS auf &m.tls+8) und der
+    Thread-Einsprung.
+  - Speicher: wie plan9/wasm ueber mem_sbrk.go. Neu ist der Haken
+    sbrkBase(): der Xernel-Heap beginnt nicht hinter dem Programm,
+    sondern an HEAP_START, hinter dem Startblock.
+    Mit 48 Adressbits legt Go Verwaltungstabellen fuer den ganzen
+    Adressraum an (Arena-Index 32 MiB und mehr, Seitensummen mehrere
+    hundert MiB). Linux reserviert die nur und belegt sie beim ersten
+    Zugriff; Xernel belegt sbrk-Seiten sofort. Darum bekommt xernel,
+    wie wasm, 32 Adressbits und 4-MiB-Arenen (mpagealloc_32bit.go)
+    sowie arenaBaseOffset 0. Moeglich ist das, weil der Heap unter
+    4 GiB liegt.
+  - netpoll_xernel.go: kein Poller, aber netpoll schlaeft auf einer Note
+    bis zum naechsten Timer; netpollBreak weckt.
+  - tls_arm64.h: TPIDR_EL0 (nur fuer cgo; Xernel hat kein cgo).
+
+syscall/os/net/internal/poll:
+  - Die Schichten des wasip1-Ports: eine fd-Schnittstelle, bei der ein
+    Programm Dateien nur ueber vorab geoeffnete Verzeichnisse (Preopens)
+    erreicht. Das ist dasselbe Capability-Denken wie bei Xernel.
+  - Die rund 100 Build-Bedingungen mit wasip1 schliessen jetzt xernel
+    ein, die 20 *_wasip1.go-Dateien sind als *_xernel.go kopiert.
+  - syscall/host_xernel.go ersetzt die WebAssembly-Importe durch
+    Xernel-Syscalls (syscall/asm_xernel_*.s):
+      - Konsole: fd 1/2 schreiben.
+      - stdin: EOF.
+      - Uhren und Exit: echt.
+      - Dateien, Sockets und Zufall: ENOSYS.
+      - Preopens: keine.
+
+Kernel (eine Aenderung): arch/aarch64/gic.rs, init_cpu.
+  CNTKCTL_EL1.EL0VCTEN = 1. Der User-Mode darf damit CNTVCT_EL0 und
+  CNTFRQ_EL0 lesen. Go wartet damit in procyield; ohne das Bit fiel jedes
+  Go-Programm auf Arm mit "EC 0x18" (gesperrter Systemregister-Zugriff)
+  aus. Linux erlaubt dasselbe. Timer-Register und der physische Zaehler
+  bleiben dem Kernel.
+
+x86: Go nutzt SSE ueberall (memmove, Hash, Gleitkomma). Der Kernel
+sichert den Zustand schon seit 0.48 bei jedem Wechsel (fxsave/fxrstor).
+AVX nutzt Go nicht: Xernel setzt CR4.OSXSAVE nicht, und Go prueft das.
+
+xtask:
+  - go_toolchain(): kopiert die Quellen von Go 1.27.3 (GOROOT des go im
+    PATH oder XERNEL_GOROOT_SRC; die Version wird geprueft), wendet den
+    Patch an und baut mit make.bash nach target/go. Das geschieht nur
+    einmal; neu gebaut wird, wenn sich der FNV-Hash des Patches aendert.
+  - build_go_program(): baut userland/gotest mit GOOS=xernel,
+    CGO_ENABLED=0 und -trimpath.
+  - Das Ergebnis ist die erste App im Boot-Test. xtask verlangt
+    "[gotest] ... Pruefungen bestanden" in BEIDEN Starts.
+  - XERNEL_NO_GO=1 laesst Go weg und meldet das.
+
+userland/gotest (17 Pruefungen):
+  - os.Args aus dem Startblock;
+  - Kanaele, select mit Zeitlimit;
+  - 32 rechnende Goroutinen;
+  - mehrere OS-Threads (Profil threadcreate);
+  - sync.Mutex unter Konkurrenz;
+  - Sleep, Ticker, Wanduhr;
+  - Muellsammler (64 MiB umgewaelzt, NumGC > 0);
+  - 32 MiB am Stueck;
+  - Rekursion 20000 tief (Stack waechst);
+  - panic/recover;
+  - os.Open liefert einen Fehler statt abzustuerzen;
+  - sort, map, encoding/json, fmt.
+
+
+--------------------------------------------------------------------------------
+DER WEG (was unterwegs schiefging)
+--------------------------------------------------------------------------------
+
+- Erster Lauf: "fatal error: runtime: cannot allocate memory" in
+  persistentalloc. initBloc() lief nie: plan9 und wasm rufen es in
+  osinit. Danach liefen Goroutinen und Kanaele auf x86.
+- Auf Arm: "user fault: EC 0x18" in procyieldAsm (MRS CNTFRQ_EL0). Das
+  fuehrte zur Kernel-Aenderung oben.
+- Die Massen-Aenderung der Build-Tags traf erst auch runtime/ und cmd/:
+  grep liefert Pfade ohne "./", das Ausschlussmuster griff nicht.
+  Zurueckgesetzt.
+- netpoll: die js-Attrappe schlaeft nie, der plan9-Stub kennt die
+  Poll-Deskriptoren nicht. netpoll_xernel.go verbindet beides.
+- Im ersten Patch steckten zwei von make.bash erzeugte Dateien
+  (zdefaultcc.go). Herausgenommen; AGENTS.md beschreibt den
+  Patch-Arbeitsablauf jetzt.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+Frischer Bau aus dem Patch:
+  xtask: Go-Port: baue die Werkzeugkette (go1.27.3 + Xernel-Patch) nach
+    target/go — einmalig
+  Installed Go for darwin/arm64 in .../target/go
+
+x86_64, 2 Kerne:
+   [gotest] Go go1.27.3 auf xernel/amd64: GOMAXPROCS 2, 4 OS-Threads,
+    32 Goroutinen in 38ms, 23 GC-Laeufe, Sleep(30ms) 40ms
+   [gotest] 17/17 Pruefungen bestanden
+  xtask: boot-test PASSED
+
+x86_64, XERNEL_CPUS=4:
+   [gotest] Go go1.27.3 auf xernel/amd64: GOMAXPROCS 4, 6 OS-Threads,
+    32 Goroutinen in 36ms, 22 GC-Laeufe, Sleep(30ms) 39ms
+   [gotest] 17/17 Pruefungen bestanden
+  xtask: boot-test PASSED
+
+AArch64:
+   [gotest] Go go1.27.3 auf xernel/arm64: GOMAXPROCS 2, 4 OS-Threads,
+    32 Goroutinen in 27ms, 17 GC-Laeufe, Sleep(30ms) 40ms
+   [gotest] 17/17 Pruefungen bestanden
+  xtask: boot-test PASSED
+
+Gegenprobe: futexwakeup in der Go-Laufzeit wird zu "return"; kein
+schlafender Thread wacht mehr auf.
+   app 0 (Image 1) starten
+  Error: boot-test FAILED (timeout after 150 s — guest hung)
+  (mit XERNEL_TEST_TIMEOUT=150; danach wiederhergestellt.)
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Keine Dateien: es gibt noch keine Preopens. os.Open & Co. liefern
+  ENOSYS. Naechster Schritt: den Datei-Server (vfs) als Preopen "/" in
+  host_xernel.go anbinden.
+- Kein Netz: net uebersetzt, Sockets liefern ENOSYS.
+- Keine Zufallsquelle: Xernel hat keinen Entropie-Syscall. crypto/rand
+  scheitert mit ENOSYS; die Laufzeit nimmt einen Startwert aus der Uhr.
+- Keine Signale:
+  - keine asynchrone Verdraengung: eine Schleife ohne Funktionsaufrufe
+    haelt ihren Thread fest;
+  - kein CPU-Profiler;
+  - ein Hardwarefehler (nil-Zugriff, Division durch null) beendet den
+    Prozess, statt ein panic zu werden. FAULT_SET koennte das spaeter
+    umsetzen.
+- Heap hoechstens 256 MiB (SBRK-Fenster) und sofort belegt.
+- Hoechstens 16 Threads pro Prozess. Go startet fuer jeden blockierenden
+  Syscall einen Thread; viele gleichzeitig blockierende Goroutinen
+  scheitern dann mit "failed to create new OS thread".
+- Kein cgo, kein os/exec, kein -race, keine Plugins.
+- Der Patch passt nur auf Go 1.27.3.
+- Der Boot-Test braucht jetzt Go 1.27.3 auf dem Entwicklungsrechner; der
+  erste Bau der Werkzeugkette dauert etwa 2 Minuten.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/ports/go/go1.27.3-xernel.patch  der Go-Port (160 Dateien, ~5200
+                                       Zeilen; die meisten nur Build-Tags)
+Xernel/userland/gotest/{go.mod,main.go}  das Go-Testprogramm
+Xernel/xtask/src/main.rs               go_toolchain, build_go_program,
+                                       Go-App im Test, GO_MARKER
+Xernel/kernel/src/arch/aarch64/gic.rs  CNTKCTL_EL1.EL0VCTEN
+Xernel/kernel/src/syscall.rs           KERNEL_VERSION 0.55.0
+docs/book/src/go.md                    neue Seite "Go auf Xernel"
+docs/book/src/SUMMARY.md               Link
+docs/book/src/status.md                Go-Abschnitt, Phasenzeile, Grenzen
+docs/book/src/syscalls.md              Arm: Zaehler im User-Mode lesbar
+docs/book/src/layout.md                ports/, userland/gotest
+AGENTS.md                              Repo-Karte, Build-Voraussetzung Go,
+                                       Falle: Go-Port als Patch pflegen
