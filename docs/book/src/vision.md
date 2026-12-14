@@ -1,34 +1,26 @@
 # Vision & Grundentscheidungen
 
-Drei nicht-verhandelbare Eigenschaften:
+Drei Grundsätze:
 
-1. **Stabilität durch Isolation** — Treiber, Dateisysteme, Netz im User-Space.
-2. **Sicherheit durch Rust** — Kernel ist `#![forbid(unsafe_code)]`, außer in
-   klar markierten HAL-Bereichen.
+1. **Stabilität durch Isolation — als Standardwahl (seit 0.56).** Treiber,
+   Dateisysteme und Netz laufen als eigene Prozesse im User-Space. Xernel
+   besteht aus Modulen, und jedes Modul lässt sich beim Bauen auch in den
+   Kern holen oder weglassen: die Wahl zwischen Isolation (wenige Module im
+   Kern) und weniger Wechseln (viele) trifft der Nutzer. Ohne eigene Wahl
+   liegt nichts im Kern. Siehe [Module](module.md) und
+   `docs/design/0002-module-und-stellungen.md`.
+2. **Sicherheit durch Rust** — `unsafe` nur mit `SAFETY`-Begründung und
+   möglichst im HAL (`arch/`); `unsafe_op_in_unsafe_fn` ist verboten. (Bis
+   0.56 stand hier `#![forbid(unsafe_code)]` — das galt nie: auch Prozess-,
+   Speicher- und Syscall-Code brauchen `unsafe`.)
 3. **Sicherheit durch Capabilities** — kein „Root darf alles". Jeder Zugriff
    ist eine explizite, weitergebbare Capability (seL4-Stil).
 
 Details siehe `docs/design/0001-architecture-decisions.md`.
 
-## Portierbarkeit — zweites Target: aarch64
+## Portierbarkeit
 
-Xernel läuft heute **ausschließlich auf x86_64**. Ein zweites Target ist
-beschlossen: **aarch64** (QEMU `virt`). Der Anspruch, ein *universelles*
-Fundament zu sein, ist erst eingelöst, wenn der Kernel auf mehr als einer
-Architektur bootet — und ein zweites Target ist die einzige ehrliche Probe
-darauf, ob die Architektur-Abstraktion (`kernel/src/arch/`) trägt oder ob
-x86-Annahmen ins Portable durchgesickert sind.
-
-Was dafür ansteht (noch **keine Zeile Code**):
-
-- Boot über QEMU `virt` statt Limine/BIOS+UEFI
-- MMU: 4-Level-Paging existiert konzeptionell auch auf aarch64, aber mit
-  eigenen Deskriptor-Formaten (TTBR0/TTBR1 statt CR3)
-- Exception-Levels (EL0/EL1) statt Ring 3 / Ring 0, `svc` statt `syscall`
-- GIC statt LAPIC/IO-APIC, Generic Timer statt LAPIC-Timer
-- PL011-UART statt 16550-seriell
-- virtio-**mmio** statt virtio-**pci** für Block und Netz
-
-Die User-Space-Teile (Treiber, XernelFS, TCP/IP-Stack) sind an die Syscall-ABI
-gebunden, nicht an die Architektur — sie sollten mit einem Rebuild mitkommen.
-Genau diese Annahme wird die Portierung prüfen.
+Seit 0.39 läuft Xernel auf **x86_64 und AArch64** (QEMU `q35` und `virt`)
+mit demselben Kernel-Kern, demselben Userland und demselben Boot-Test.
+Offen sind ein Device-Tree-/ACPI-Leser für echte Boards und RISC-V; die
+Grenzen stehen in [Status](status.md#portierung).

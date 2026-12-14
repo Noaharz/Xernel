@@ -183,6 +183,9 @@ struct Process {
     /// Next free address in this space's DMA and shared-frame windows.
     next_dma_va: u64,
     next_shared_va: u64,
+    /// A kernel module (since 0.56, see `kmod`): runs in kernel mode from
+    /// `entry`, never in user mode; the kernel trusts its pointers.
+    kmod: bool,
 }
 
 /// The per-space windows the kernel picks mapping addresses from.
@@ -272,8 +275,22 @@ extern "C" fn trampoline() -> ! {
     unsafe { arch::enter_user_arg(entry, stack_top, arg) }
 }
 
+/// First run of a kernel module (since 0.56): call its main function right
+/// here, in kernel mode. It keeps the big kernel lock — like any kernel code
+/// path — and gives the CPU up only by blocking or yielding.
+extern "C" fn kmod_trampoline() -> ! {
+    let entry = {
+        let guard = SCHED.lock();
+        let s = guard.as_ref().expect("no scheduler");
+        s.procs[s.cur()].entry
+    };
+    // SAFETY: `entry` was stored from a `fn() -> !` by `create_kmod`.
+    let main: fn() -> ! = unsafe { core::mem::transmute(entry as usize) };
+    main()
+}
+
 fn create(pid: u64, module: &[u8]) -> Option<Process> {
-    let mut kstack = new_kstack()?;
+    let kstack = new_kstack()?;
     let space = arch::vspace_new()?;
     let loaded = elf::load(module, space).ok().filter(|_| {
         (0..USER_STACK_PAGES).all(|i| arch::vspace_alloc_map(space, USER_STACK_VA + i * PAGE, true, false))
@@ -284,13 +301,35 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         return None;
     };
     let user_stack_top = (USER_STACK_VA + USER_STACK_PAGES * PAGE) - 16 + xabi::ENTRY_SP_MOD16;
-    let ksp = arch::init_thread_stack(&mut kstack, trampoline);
+    Some(new_process(pid, space, entry, user_stack_top, kstack, trampoline, false))
+}
+
+/// A kernel module as a kernel thread (since 0.56): no image to load, it
+/// starts at `main` in kernel mode. It still gets an address space of its
+/// own — empty, for an environment block and so that switching to it is
+/// like switching to any process.
+fn create_kmod(pid: u64, main: fn() -> !) -> Option<Process> {
+    let kstack = new_kstack()?;
+    let space = arch::vspace_new()?;
+    Some(new_process(pid, space, main as usize as u64, 0, kstack, kmod_trampoline, true))
+}
+
+fn new_process(
+    pid: u64,
+    space: u64,
+    entry: u64,
+    user_stack_top: u64,
+    mut kstack: Vec<u64>,
+    start: extern "C" fn() -> !,
+    kmod: bool,
+) -> Process {
+    let ksp = arch::init_thread_stack(&mut kstack, start);
     let kstack_top = kstack.as_ptr_range().end as u64 & !0xf;
     // Grows on demand up to LOG_BUF_CAP; most processes log little, and an
     // up-front 64 KiB per process exhausted the kernel heap once a handful of
     // servers ran.
     let log_buf = VecDeque::new();
-    Some(Process {
+    Process {
         pid,
         space,
         entry,
@@ -320,7 +359,22 @@ fn create(pid: u64, module: &[u8]) -> Option<Process> {
         kstack_payer: None,
         next_dma_va: 0x6000_0000,
         next_shared_va: 0x7000_0000,
-    })
+        kmod,
+    }
+}
+
+/// Create the process for image `index` (`kmod::image`): load a boot
+/// module, or start a kernel module as a kernel thread.
+fn create_image(pid: u64, index: u64) -> Option<Process> {
+    let index = (index & !xabi::nr::SPAWN_SUSPENDED) as usize;
+    match crate::kmod::image(index)? {
+        crate::kmod::Image::Elf(module) => create(pid, module),
+        crate::kmod::Image::Builtin(b) => {
+            let p = create_kmod(pid, b.entry)?;
+            println!("[kmod] {} laeuft im Kern (pid {pid}, Image {index})", b.name);
+            Some(p)
+        }
+    }
 }
 
 /// Build a process's initial capability space. The root task (pid 0) is the
@@ -571,6 +625,7 @@ fn activate(s: &mut Scheduler, i: usize) -> u64 {
     let p = &s.procs[i];
     arch::set_kernel_stack(p.kstack_top);
     arch::set_tls(p.tls);
+    crate::kmod::set_active(p.kmod);
     // SAFETY: `p.space` is a valid address space (kernel half shared). We are
     // running on the kernel stack in the shared higher half, so the CR3 change
     // keeps our code and stack mapped.
@@ -682,14 +737,23 @@ pub fn run() -> ! {
     arch::init_syscalls();
     let module = arch::init_module().expect("init boot module missing");
     println!("[xernel] init module: {} bytes", module.len());
-    for i in 0..arch::module_count() {
-        println!(
-            "[xernel] image {}: {} ({} bytes)",
-            i,
-            arch::module_name(i).unwrap_or("?"),
-            arch::module_by_index(i).map(|m| m.len()).unwrap_or(0)
-        );
+    for i in 0..crate::kmod::image_count() {
+        match crate::kmod::image(i) {
+            Some(crate::kmod::Image::Elf(m)) => {
+                println!("[xernel] image {}: {} ({} bytes)", i, crate::kmod::image_name(i).unwrap_or("?"), m.len());
+            }
+            Some(crate::kmod::Image::Builtin(b)) => {
+                println!("[xernel] image {}: {} (Kern-Modul {})", i, b.image, b.name);
+            }
+            None => {}
+        }
     }
+    let mut list = [0u8; 64];
+    let n = crate::kmod::list(&mut list);
+    println!(
+        "[xernel] Kern-Module: {}",
+        if n == 0 { "keine" } else { core::str::from_utf8(&list[..n]).unwrap_or("?") }
+    );
 
     let mut procs = Vec::new();
     for pid in 0..NUM_PROCESSES {
@@ -941,12 +1005,12 @@ pub fn cap_dropped(cap: Option<CapEntry>) {
 pub fn spawn(module_index: u64, cap_slot: u64) -> Option<u64> {
     reap();
     let suspended = module_index & xabi::nr::SPAWN_SUSPENDED != 0;
-    let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
+    crate::kmod::image((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     let pid = s.next_pid;
     let payer = charge_kstack(s)?;
-    let Some(mut p) = create(pid, module) else {
+    let Some(mut p) = create_image(pid, module_index) else {
         refund_to(s, payer, KSTACK_COST);
         return None;
     };
@@ -990,12 +1054,12 @@ pub fn spawn_env(module_index: u64, envp_ptr: u64, envp_len: u64, cap_slot: u64)
     }
     let suspended = module_index & xabi::nr::SPAWN_SUSPENDED != 0;
     reap();
-    let module = arch::module_by_index((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
+    crate::kmod::image((module_index & !xabi::nr::SPAWN_SUSPENDED) as usize)?;
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     let pid = s.next_pid;
     let payer = charge_kstack(s)?;
-    let Some(mut p) = create(pid, module) else {
+    let Some(mut p) = create_image(pid, module_index) else {
         refund_to(s, payer, KSTACK_COST);
         return None;
     };
@@ -1422,6 +1486,8 @@ pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<u64> {
         kstack_payer: Some(payer),
         next_dma_va: 0,
         next_shared_va: 0,
+        // A thread always starts in user mode, also one of a kernel module.
+        kmod: false,
     }));
     s.next_pid += 1;
     Some(tid)

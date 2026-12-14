@@ -6,6 +6,11 @@ authors.workspace = true
 license.workspace = true
 description = "Name server — publish and look up capabilities by name"
 
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false
+
 [[bin]]
 name = "names"
 path = "src/main.rs"

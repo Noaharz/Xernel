@@ -1,0 +1,13 @@
+# Beispiel fuer eine eigene Konfiguration. Als `xernel.toml` in den
+# Workspace kopieren (die Datei ist deine eigene und nicht in git), oder mit
+# `--config <datei>` angeben.
+#
+# Eine Vorlage ist die Grundlage; jede Zeile unter [module] ueberschreibt
+# sie. Ohne `vorlage` gilt "standard". Auf der Kommandozeile geht
+# zusaetzlich `--modul name=stellung`.
+
+vorlage = "standard"
+
+[module]
+names = "kern"   # Namensdienst im Kern
+snd   = "aus"    # kein Ton

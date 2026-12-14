@@ -31,6 +31,7 @@ mod elf;
 mod endpoint;
 mod frame_ref;
 mod irq;
+mod kmod;
 mod ipc;
 mod mm;
 mod notification;

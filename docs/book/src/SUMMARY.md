@@ -3,6 +3,7 @@
 - [Einführung](./intro.md)
 - [Vision & Grundentscheidungen](./vision.md)
 - [Status & Entwicklungsstand](./status.md)
+- [Module & Konfiguration](./module.md)
 - [Syscall-ABI](./syscalls.md)
 - [xlibc — C auf Xernel](./xlibc.md)
 - [Go auf Xernel](./go.md)

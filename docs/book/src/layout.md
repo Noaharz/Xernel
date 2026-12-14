@@ -9,6 +9,7 @@
 │   ├── drivers/       virtio (Phase 4), …
 │   ├── userland/      init, libctest (C), gotest (Go), xsh, …
 │   ├── ports/         go (Patch für GOOS=xernel, seit 0.55)
+│   ├── config/        Modul-Vorlagen (seit 0.56): minimal, standard, hybrid
 │   ├── targets/       x86_64-xernel.json, … (aarch64 geplant)
 │   ├── boot/          Limine-Config
 │   ├── xtask/         Build- / Run-Automation

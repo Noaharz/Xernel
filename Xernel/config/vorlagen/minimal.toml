@@ -1,0 +1,14 @@
+# Vorlage "minimal" — so wenig wie moeglich.
+# Nichts liegt im Kern, und alles, was weggelassen werden kann, ist aus.
+# Was hier noch "prozess" ist, braucht das System heute zum Starten.
+
+[module]
+names  = "prozess"
+blk    = "prozess"
+net    = "prozess"
+gpu    = "aus"
+snd    = "aus"
+vfs    = "prozess"
+crashd = "prozess"
+c      = "prozess"
+go     = "aus"

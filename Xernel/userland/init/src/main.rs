@@ -1846,6 +1846,57 @@ fn start_child(img: u64, env: &[u8], proc_slot: u64, badge: u64, budget: u64) ->
     ok && syscall3(SYS_RESUME, proc_slot, 0, 0) == 0
 }
 
+/// Print `parts` as ONE write (at most 160 bytes), so other output cannot
+/// tear the line — for lines the boot test looks for.
+fn print_line(parts: &[&[u8]]) {
+    let mut line = [0u8; 160];
+    let mut n = 0;
+    for p in parts {
+        let k = p.len().min(line.len() - n);
+        line[n..n + k].copy_from_slice(&p[..k]);
+        n += k;
+    }
+    print(core::str::from_utf8(&line[..n]).unwrap_or("?\n"));
+}
+
+/// Calls per round of [`names_bench`], and rounds.
+const BENCH_CALLS: u64 = 400;
+const BENCH_ROUNDS: u64 = 5;
+
+/// What one call to the name service costs (since 0.56): `BENCH_ROUNDS`
+/// rounds of `BENCH_CALLS` lookups of a missing name, start to answer. The
+/// best round is the cost of the path; the worst shows how much the rest
+/// of the system (other processes, the emulator) disturbed it. The name service may run as
+/// its own process or built into the kernel (`SYSINFO_STR(3)` lists the
+/// kernel modules); both must answer every call.
+fn names_bench() -> bool {
+    let mut mods = [0u8; 64];
+    let n = syscall3(SYS_SYSINFO_STR, INFO_STR_KERNEL_MODULES, mods.as_mut_ptr() as u64, mods.len() as u64);
+    let mods = if n == u64::MAX { &b"?"[..] } else { &mods[..(n as usize).min(64)] };
+    let mut ok = true;
+    let (mut best, mut worst) = (u64::MAX, 0);
+    for _ in 0..BENCH_ROUNDS {
+        let start = syscall3(SYS_CLOCK_NS, 0, 0, 0);
+        for _ in 0..BENCH_CALLS {
+            ok &= names_call(NAMES_OP_LOOKUP, b"gibtsnicht", NO_CAP, NO_CAP) == -2;
+        }
+        let per_call = syscall3(SYS_CLOCK_NS, 0, 0, 0).saturating_sub(start) / BENCH_CALLS;
+        best = best.min(per_call);
+        worst = worst.max(per_call);
+    }
+    print_line(&[b"   Kern-Module: ", if mods.is_empty() { b"keine" } else { mods }, b"\n"]);
+    print("   Namensdienst-Messung: ");
+    print_u64(BENCH_ROUNDS);
+    print(" x ");
+    print_u64(BENCH_CALLS);
+    print(" Aufrufe, beste Runde ");
+    print_u64(best);
+    print(" ns, schlechteste ");
+    print_u64(worst);
+    print(if ok { " ns je Aufruf\n" } else { " ns je Aufruf — FEHLER (falsche Antwort)\n" });
+    ok
+}
+
 /// Wait (yielding) until `name` is published.
 fn await_name(name: &[u8]) -> bool {
     for _ in 0..1000 {
@@ -1925,6 +1976,7 @@ fn services_start() -> bool {
     print("\n");
     let ok = budget_moved && untyped_send == u64::MAX && found && missing == -2 && dup == -17 && steal == -1;
     print(if ok { "   Namensdienst — ok\n" } else { "   Namensdienst — FEHLER\n" });
+    let ok = ok && names_bench();
     // The crash-report service (a C program); it needs the file server.
     let crashd_img = image(b"crashd.elf");
     let crashd_ok = crashd_img != u64::MAX
@@ -2031,13 +2083,17 @@ const VIRTIO_SND_ID: u16 = 0x1059;
 #[allow(clippy::too_many_arguments)]
 fn modern_driver_start(label: &str, img_name: &[u8], devid: u16, proc_slot: u64, badge: u64, budget: u64, name: &[u8]) -> bool {
     let dev = pci_find_virtio_nth(devid, 0);
-    print(" ");
-    print(label);
-    if dev == 0xFF {
-        print(": kein Geraet — uebersprungen\n");
+    let img = image(img_name);
+    if dev == 0xFF || img == u64::MAX {
+        // No device, or the module configuration left this driver out
+        // (position `aus`, since 0.56): the machine boots without it. One
+        // write, so the line cannot be torn by other output.
+        let why: &[u8] = if dev == 0xFF { b": kein Geraet" } else { b": kein Image (Modul aus)" };
+        print_line(&[b" ", label.as_bytes(), why, " — uebersprungen\n".as_bytes()]);
         return true;
     }
-    let img = image(img_name);
+    print(" ");
+    print(label);
     let window = xdriver::virtio::register_window(dev);
     print(": Image ");
     print_u64(img);
@@ -2275,6 +2331,8 @@ fn snd_demo() -> bool {
 
 /// `SYSINFO_STR(which, buf, len)`.
 const SYS_SYSINFO_STR: u64 = 33;
+/// `SYSINFO_STR(3)`: the modules built into the kernel (since 0.56).
+const INFO_STR_KERNEL_MODULES: u64 = 3;
 /// The kernel command line (`xabi::nr::info_str::CMDLINE`).
 const INFO_STR_CMDLINE: u64 = 2;
 

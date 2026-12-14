@@ -150,6 +150,10 @@ pub mod info_str {
     /// The kernel command line from the boot loader (since 0.50.1), e.g.
     /// `net_drop=7`. Empty if none. Read-only, for any process.
     pub const CMDLINE: u64 = 2;
+    /// The modules built into this kernel (since 0.56), comma-separated
+    /// (`names`), or empty: which services run as part of the kernel
+    /// instead of as their own process.
+    pub const KERNEL_MODULES: u64 = 3;
 }
 
 /// Every syscall reports failure as this value in `rax`. The kernel gives no

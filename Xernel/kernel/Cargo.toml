@@ -17,6 +17,9 @@ limine = "0.6.3"
 spin = { version = "0.9", default-features = false, features = ["spin_mutex", "once"] }
 linked_list_allocator = "0.10"
 xabi = { path = "../libs/xabi" }
+# Kernel modules (since 0.56): services built into the kernel, chosen by
+# the module configuration (xtask turns position `kern` into `mod-<name>`).
+names = { path = "../servers/names", optional = true }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = { version = "0.15", default-features = false, features = [
@@ -33,3 +36,6 @@ verbose-boot = []
 # When set, the kernel runs its in-kernel self-tests and exits QEMU with a
 # pass/fail status instead of idling. Used by `cargo xtask run --test`.
 boot-test = []
+# Kernel modules (position `kern`): the module's code is linked into the
+# kernel and its syscalls become direct calls (`xabi/kcall`).
+mod-names = ["dep:names", "xabi/kcall"]

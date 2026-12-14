@@ -12,3 +12,4 @@ Eine Entscheidung gehört hierhin, sobald sie
 Bestehende ADRs:
 
 - [0001 — Architektur-Grundentscheidungen für Xernel](0001-architecture-decisions.md)
+- [0002 — Xernel besteht aus Modulen; Isolation ist die Standardwahl](0002-module-und-stellungen.md)

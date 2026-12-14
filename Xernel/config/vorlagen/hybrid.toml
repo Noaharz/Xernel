@@ -1,0 +1,15 @@
+# Vorlage "hybrid" — der Namensdienst liegt im Kern, alles andere bleibt
+# ein eigener Prozess. Jeder Aufruf des Namensdienstes spart damit den
+# Wechsel in einen anderen Prozess; dafuer ist ein Fehler im Namensdienst
+# ein Fehler des Kerns.
+
+[module]
+names  = "kern"
+blk    = "prozess"
+net    = "prozess"
+gpu    = "prozess"
+snd    = "prozess"
+vfs    = "prozess"
+crashd = "prozess"
+c      = "prozess"
+go     = "prozess"

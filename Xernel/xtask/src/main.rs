@@ -8,6 +8,9 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
+mod module;
+use module::{Config, ModArgs, Pos};
+
 #[derive(Parser, Debug)]
 #[command(
     name = "xtask",
@@ -28,6 +31,14 @@ enum Cmd {
         arch: Arch,
         #[arg(long)]
         release: bool,
+        #[command(flatten)]
+        modules: ModArgs,
+    },
+    /// Show the modules, the positions each supports, the templates and
+    /// what the module configuration resolves to.
+    Module {
+        #[command(flatten)]
+        modules: ModArgs,
     },
     /// Build a bootable ISO image with the Limine bootloader.
     Iso {
@@ -47,6 +58,8 @@ enum Cmd {
         /// May be given several times; apps run one after another.
         #[arg(long = "app", value_name = "PATH")]
         apps: Vec<PathBuf>,
+        #[command(flatten)]
+        modules: ModArgs,
     },
     /// Build the ISO and launch QEMU.
     Run {
@@ -75,6 +88,8 @@ enum Cmd {
         /// May be given several times; apps run one after another.
         #[arg(long = "app", value_name = "PATH")]
         apps: Vec<PathBuf>,
+        #[command(flatten)]
+        modules: ModArgs,
     },
     /// Fetch the Limine bootloader binaries into `boot/limine/`.
     FetchLimine,
@@ -129,16 +144,31 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let workspace = workspace_root()?;
     match cli.cmd {
-        Cmd::Build { arch, release } => build_kernel(&workspace, arch, release, false).map(|_| ()),
-        Cmd::Iso { arch, release, init, apps } => {
-            build_iso(&workspace, arch, release, false, init.as_deref(), &apps).map(|_| ())
+        Cmd::Build { arch, release, modules } => {
+            let cfg = configure(&workspace, &modules)?;
+            build_kernel(&workspace, arch, release, false, &cfg).map(|_| ())
         }
-        Cmd::Run { arch, release, gdb, kvm, test, init, apps } => {
-            run_qemu(&workspace, arch, release, gdb, kvm, test, init.as_deref(), &apps)
+        Cmd::Module { modules } => module::show(&workspace, &modules),
+        Cmd::Iso { arch, release, init, apps, modules } => {
+            let cfg = configure(&workspace, &modules)?;
+            build_iso(&workspace, arch, release, false, init.as_deref(), &apps, &cfg).map(|_| ())
+        }
+        Cmd::Run { arch, release, gdb, kvm, test, init, apps, modules } => {
+            let cfg = configure(&workspace, &modules)?;
+            run_qemu(&workspace, arch, release, gdb, kvm, test, init.as_deref(), &apps, &cfg)
         }
         Cmd::FetchLimine => fetch_limine(&workspace),
         Cmd::Clean => clean(&workspace),
     }
+}
+
+/// Resolve the module configuration and say what it is.
+fn configure(workspace: &Path, args: &ModArgs) -> Result<Config> {
+    let cfg = module::load(workspace, args)?;
+    println!("xtask: Module ({}): {}", cfg.origin, cfg.summary());
+    let k = cfg.in_kernel();
+    println!("xtask: im Kern: {}", if k.is_empty() { "nichts (reiner Mikrokernel)".to_string() } else { k.join(", ") });
+    Ok(cfg)
 }
 
 fn workspace_root() -> Result<PathBuf> {
@@ -147,7 +177,7 @@ fn workspace_root() -> Result<PathBuf> {
     Ok(cwd)
 }
 
-fn build_kernel(workspace: &Path, arch: Arch, release: bool, test: bool) -> Result<PathBuf> {
+fn build_kernel(workspace: &Path, arch: Arch, release: bool, test: bool, cfg: &Config) -> Result<PathBuf> {
     let target_json = arch.target_json(workspace);
     if !target_json.exists() {
         bail!(
@@ -169,8 +199,13 @@ fn build_kernel(workspace: &Path, arch: Arch, release: bool, test: bool) -> Resu
         .arg("build-std=core,compiler_builtins,alloc")
         .arg("-Z")
         .arg("build-std-features=compiler-builtins-mem");
+    // Modules in position `kern` are cargo features of the kernel.
+    let mut features = cfg.kernel_features();
     if test {
-        cmd.arg("--features").arg("boot-test");
+        features.push("boot-test".into());
+    }
+    if !features.is_empty() {
+        cmd.arg("--features").arg(features.join(","));
     }
     if release {
         cmd.arg("--release");
@@ -302,12 +337,6 @@ const GO_VERSION: &str = "go1.27.3";
 /// What `userland/gotest` prints when every check passed.
 const GO_MARKER: &str = "Pruefungen bestanden";
 
-/// Whether the Go test belongs to this build: always, unless switched off
-/// explicitly with `XERNEL_NO_GO=1` (then without the Go toolchain).
-fn go_enabled() -> bool {
-    std::env::var_os("XERNEL_NO_GO").is_none_or(|v| v.is_empty() || v == "0")
-}
-
 /// FNV-1a: a fingerprint of the patch, so `target/go` is rebuilt when it
 /// changes.
 fn fnv1a(data: &[u8]) -> u64 {
@@ -340,7 +369,7 @@ fn go_toolchain(workspace: &Path) -> Result<PathBuf> {
         Some(p) => PathBuf::from(p),
         None => {
             let go = which::which("go").context(
-                "go not found in PATH — the Go port needs Go 1.27.3 to start from (or XERNEL_GOROOT_SRC; XERNEL_NO_GO=1 leaves Go out)",
+                "go not found in PATH — the Go port needs Go 1.27.3 to start from (or XERNEL_GOROOT_SRC; --modul go=aus leaves Go out)",
             )?;
             let out = Command::new(go).args(["env", "GOROOT"]).output().context("go env GOROOT")?;
             PathBuf::from(String::from_utf8(out.stdout)?.trim())
@@ -382,7 +411,7 @@ fn build_go_program(workspace: &Path, arch: Arch, dir: &str) -> Result<PathBuf> 
     let goarch = match arch {
         Arch::X86_64 => "amd64",
         Arch::Aarch64 => "arm64",
-        Arch::Riscv64 => bail!("Go-Port: kein riscv64 (XERNEL_NO_GO=1 laesst Go weg)"),
+        Arch::Riscv64 => bail!("Go-Port: kein riscv64 (--modul go=aus laesst Go weg)"),
     };
     let go = go_toolchain(workspace)?;
     let out = workspace.join("target").join(format!("{dir}-{goarch}.elf"));
@@ -416,8 +445,9 @@ fn build_iso(
     test: bool,
     init_override: Option<&Path>,
     apps: &[PathBuf],
+    cfg: &Config,
 ) -> Result<PathBuf> {
-    let elf = build_kernel(workspace, arch, release, test)?;
+    let elf = build_kernel(workspace, arch, release, test, cfg)?;
     // Always build the user-space crates: xlibc is needed for the C program
     // even when an external init replaces `userland/init`.
     let user_dir = build_user(workspace, arch, release)?;
@@ -444,10 +474,10 @@ fn build_iso(
     }
     // The Go test (since 0.55) runs first among the apps.
     let mut apps = apps.to_vec();
-    if go_enabled() {
+    if cfg.pos("go") == Pos::Prozess {
         apps.insert(0, build_go_program(workspace, arch, "gotest")?);
     } else {
-        println!("xtask: Go-Test AUSGELASSEN (XERNEL_NO_GO=1)");
+        println!("xtask: Modul go = aus — kein Go-Test");
     }
     let limine_dir = workspace.join("boot").join("limine");
     if !limine_dir.exists() {
@@ -469,19 +499,35 @@ fn build_iso(
     fs_err::copy(&libctest_elf, iso_root.join("boot").join("libctest.elf"))?;
     // The file server: its own image since 0.33 (servers/vfs).
     fs_err::copy(user_dir.join("vfs"), iso_root.join("boot").join("vfs.elf"))?;
-    // The name service (since 0.34): how programs find each other.
-    fs_err::copy(user_dir.join("names"), iso_root.join("boot").join("names.elf"))?;
+    // The name service (since 0.34): how programs find each other. In
+    // position `kern` (0.56) the kernel brings it along instead.
+    if cfg.pos("names") == Pos::Prozess {
+        fs_err::copy(user_dir.join("names"), iso_root.join("boot").join("names.elf"))?;
+    }
     fs_err::copy(&crashd_elf, iso_root.join("boot").join("crashd.elf"))?;
     // The virtio-blk driver (since 0.41): its own process, serves "blk".
     fs_err::copy(user_dir.join("virtio"), iso_root.join("boot").join("virtio.elf"))?;
     // The network server (since 0.42): NIC + TCP/IP, serves sockets as "net".
     fs_err::copy(user_dir.join("netstack"), iso_root.join("boot").join("netstack.elf"))?;
     // The display driver (since 0.51): virtio-gpu, serves the screen as "gpu".
-    fs_err::copy(user_dir.join("gpu"), iso_root.join("boot").join("gpu.elf"))?;
+    if cfg.pos("gpu") == Pos::Prozess {
+        fs_err::copy(user_dir.join("gpu"), iso_root.join("boot").join("gpu.elf"))?;
+    }
     // The sound driver (since 0.52): virtio-sound, serves audio as "snd".
-    fs_err::copy(user_dir.join("snd"), iso_root.join("boot").join("snd.elf"))?;
+    if cfg.pos("snd") == Pos::Prozess {
+        fs_err::copy(user_dir.join("snd"), iso_root.join("boot").join("snd.elf"))?;
+    }
     // Applications: appN.elf, found by init through IMAGE_FIND.
     let mut cfg = fs_err::read_to_string(workspace.join("boot").join("limine.cfg"))?;
+    // Images the module configuration left out (or built into the kernel)
+    // are not on the ISO: the boot loader must not ask for them.
+    cfg = cfg
+        .lines()
+        .filter(|l| {
+            l.trim().strip_prefix("MODULE_PATH=boot:///").is_none_or(|f| iso_root.join(f).exists())
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
     // Boot parameters for the test only (kernel command line, read by init
     // through SYSINFO_STR(2)): lose every 7th TCP data segment, so the
     // network test proves retransmission. A normal boot runs loss-free.
@@ -557,8 +603,9 @@ fn run_qemu(
     test: bool,
     init_override: Option<&Path>,
     apps: &[PathBuf],
+    cfg: &Config,
 ) -> Result<()> {
-    let iso = build_iso(workspace, arch, release, test, init_override, apps)?;
+    let iso = build_iso(workspace, arch, release, test, init_override, apps, cfg)?;
     if !test {
         let data = data_disk(workspace, false)?;
         let status = qemu_command(workspace, arch, &iso, &data, gdb, kvm, false, None)?.status().context("invoke qemu")?;
@@ -590,22 +637,28 @@ fn run_qemu(
         if !output.contains(TEST_NET_DROP_LINE) {
             bail!("boot-test FAILED (Start {boot}: \"{TEST_NET_DROP_LINE}\" fehlt — Netz lief ohne Fehlerinjektion)");
         }
+        // The system that ran is the one configured (0.56).
+        check_modules(&output, cfg).with_context(|| format!("boot-test FAILED (Start {boot}: Module)"))?;
         // The display driver drew the test picture and the screen shows it:
         // QEMU's own screenshot of the virtio-gpu output, pixel by pixel.
-        if !output.contains(GPU_MARKER) {
-            bail!("boot-test FAILED (Start {boot}: \"{GPU_MARKER}\" fehlt — kein Testbild auf virtio-gpu)");
+        if cfg.pos("gpu") == Pos::Prozess {
+            if !output.contains(GPU_MARKER) {
+                bail!("boot-test FAILED (Start {boot}: \"{GPU_MARKER}\" fehlt — kein Testbild auf virtio-gpu)");
+            }
+            shot_result.and_then(|()| check_screen(&shot)).with_context(|| format!("boot-test FAILED (Start {boot}: Bildschirm)"))?;
+            eprintln!("xtask: Start {boot}: Bildschirm-Aufnahme von virtio-gpu zeigt das Testbild ({})", shot.display());
         }
-        shot_result.and_then(|()| check_screen(&shot)).with_context(|| format!("boot-test FAILED (Start {boot}: Bildschirm)"))?;
-        eprintln!("xtask: Start {boot}: Bildschirm-Aufnahme von virtio-gpu zeigt das Testbild ({})", shot.display());
         // The sound driver played the test tone: QEMU recorded it, and the
         // recording must hold it — frequency, level, length per channel.
-        if !output.contains(SND_MARKER) {
-            bail!("boot-test FAILED (Start {boot}: \"{SND_MARKER}\" fehlt — kein Testton auf virtio-sound)");
+        if cfg.pos("snd") == Pos::Prozess {
+            if !output.contains(SND_MARKER) {
+                bail!("boot-test FAILED (Start {boot}: \"{SND_MARKER}\" fehlt — kein Testton auf virtio-sound)");
+            }
+            let tone = check_audio(&wav).with_context(|| format!("boot-test FAILED (Start {boot}: Ton)"))?;
+            eprintln!("xtask: Start {boot}: Aufnahme von virtio-sound: {tone}");
         }
-        let tone = check_audio(&wav).with_context(|| format!("boot-test FAILED (Start {boot}: Ton)"))?;
-        eprintln!("xtask: Start {boot}: Aufnahme von virtio-sound: {tone}");
         // Go programs run (since 0.55): the Go test passed every check.
-        if go_enabled() && !output.lines().any(|l| l.contains("[gotest]") && l.trim_end().ends_with(GO_MARKER)) {
+        if cfg.pos("go") == Pos::Prozess && !output.lines().any(|l| l.contains("[gotest]") && l.trim_end().ends_with(GO_MARKER)) {
             bail!("boot-test FAILED (Start {boot}: \"[gotest] … {GO_MARKER}\" fehlt — das Go-Programm lief nicht durch)");
         }
         let want = format!("Startzaehler /data/boots: {boot} ");
@@ -622,6 +675,40 @@ fn run_qemu(
         }
     }
     eprintln!("xtask: boot-test PASSED");
+    Ok(())
+}
+
+/// The boot must show the configured system (since 0.56): the kernel and
+/// init both report exactly the configured kernel modules, every module in
+/// the kernel was started there, every driver left out was skipped — and
+/// the name service answered the measured calls.
+fn check_modules(output: &str, cfg: &Config) -> Result<()> {
+    let k = cfg.in_kernel();
+    let list = if k.is_empty() { "keine".to_string() } else { k.join(",") };
+    for want in [format!("[xernel] Kern-Module: {list}"), format!("   Kern-Module: {list}")] {
+        if !output.lines().any(|l| l.trim_end() == want) {
+            bail!("\"{want}\" fehlt — der Kern hat nicht die konfigurierten Module");
+        }
+    }
+    for name in &k {
+        let want = format!("[kmod] {name} laeuft im Kern");
+        if !output.contains(&want) {
+            bail!("\"{want}\" fehlt — Modul {name} wurde nicht im Kern gestartet");
+        }
+    }
+    for (name, label) in [("gpu", "Grafiktreiber (gpu.elf)"), ("snd", "Tontreiber (snd.elf)")] {
+        let skipped = format!("{label}: kein Image (Modul aus)");
+        if (cfg.pos(name) == Pos::Aus) != output.contains(&skipped) {
+            bail!("{name}: konfiguriert {}, aber der Start meldet es anders", cfg.pos(name).name());
+        }
+    }
+    let Some(bench) = output.lines().find(|l| l.contains("Namensdienst-Messung:")) else {
+        bail!("\"Namensdienst-Messung\" fehlt");
+    };
+    if bench.contains("FEHLER") {
+        bail!("{}", bench.trim());
+    }
+    eprintln!("xtask: {} (im Kern: {list})", bench.trim());
     Ok(())
 }
 

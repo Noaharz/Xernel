@@ -1,0 +1,257 @@
+================================================================================
+0.56.0 — MODULE UND STELLUNGEN: AUS, PROZESS ODER KERN
+================================================================================
+
+Zeitraum:      2026-12-14
+Ergebnis:      Xernel besteht aus Modulen, und jedes Modul bekommt beim Bauen
+               eine Stellung:
+                 aus      nicht dabei,
+                 prozess  eigener, isolierter Prozess (Standard),
+                 kern     in den Kern einkompiliert.
+               - Es gibt Vorlagen (minimal, standard, hybrid). Jede Stellung
+                 laesst sich aber auch selbst waehlen: xernel.toml,
+                 --config, --modul name=stellung.
+               - Der Namensdienst laeuft auf Wunsch als Teil des Kerns:
+                 derselbe Code wie der Prozess, mit direkten Aufrufen statt
+                 Syscalls.
+               - GPU, Ton und Go lassen sich weglassen.
+               - Der Boot-Test prueft, dass das gebaute System dem
+                 konfigurierten entspricht.
+               - Der Boot-Test misst, was ein Aufruf des Namensdienstes in
+                 beiden Stellungen kostet.
+
+
+--------------------------------------------------------------------------------
+WARUM
+--------------------------------------------------------------------------------
+
+Wunsch: "Der Kernel besteht aus Modulen. Standard: nur absolut notwendige.
+Man kann aber Module in den Kernel einbinden; sie sind dann normaler Teil
+des Kernels. Da hat der Nutzer die Entscheidung: wie viel Sicherheit
+(wenige Module) im Gegensatz zu Komfort (viele Module)." Und: "Es gibt
+Vorlagen, aber du kannst auch alles selber konfigurieren."
+
+Bis 0.55 war die Isolation Pflicht. Jeder Dienst war ein Prozess, und
+welche Dienste es gab, stand fest in xtask. Ab jetzt ist sie die
+Standardwahl. Festgehalten ist das in docs/design/0002-module-und-
+stellungen.md; die ADR ersetzt Grundsatz 1 in vision.md.
+
+Zwei Dinge waren dabei zu entscheiden:
+
+- Go und C sind keine Kern-Module. Sie sind Laufzeiten fuer Programme.
+  Laege eine Go-Laufzeit im Kern, haette jedes Go-Programm Kernrechte,
+  und das Capability-Modell waere wertlos. Sie kennen darum nur "aus" und
+  "prozess".
+- Ein Kern-Modul ist DERSELBE Code wie der Prozess. Zwei Fassungen eines
+  Dienstes wuerden auseinanderlaufen. Fuer Clients aendert sich nichts:
+  gleiche Caps, gleiches Protokoll, gleicher Image-Name.
+
+
+--------------------------------------------------------------------------------
+DER MECHANISMUS
+--------------------------------------------------------------------------------
+
+Konfiguration (xtask/src/module.rs):
+  MODULES     jedes Modul mit Beschreibung und den Stellungen, die es
+              heute kann:
+                names                 prozess, kern
+                gpu, snd, go          aus, prozess
+                blk, net, vfs,
+                crashd, c             prozess
+  Aufloesung  in drei Stufen:
+                1. eine Vorlage (--vorlage, sonst "vorlage =" in der Datei,
+                   sonst standard);
+                2. die Datei (--config, sonst xernel.toml im Workspace,
+                   wenn vorhanden; gitignored);
+                3. --modul name=stellung.
+              Eine Vorlage muss jedes Modul festlegen.
+  Pruefung    eine Stellung, die ein Modul noch nicht kann, wird mit
+              Begruendung abgelehnt:
+                "net = aus geht noch nicht — net (...) kann heute nur:
+                 prozess"
+  Anzeige     cargo xtask module zeigt Module, Vorlagen und die aktuelle
+              Wahl.
+  Wirkung     - kern -> Kernel-Feature mod-<name>;
+              - kern oder aus -> das Image kommt nicht auf die ISO, und die
+                MODULE_PATH-Zeile faellt aus limine.cfg (sonst bricht
+                Limine mit "Failed to open module" ab — so beim ersten
+                Versuch geschehen);
+              - go = aus -> keine Werkzeugkette, kein gotest. Das ersetzt
+                XERNEL_NO_GO.
+
+Kern-Module (kernel/src/kmod.rs):
+  - servers/names ist jetzt Bibliothek (lib.rs, names::serve) plus duennes
+    Programm (main.rs). Das Kernel-Feature mod-names linkt die Bibliothek
+    in den Kern und schaltet xabi/kcall ein.
+  - xabi::syscall::raw (Feature kcall): syscall6 ruft __xernel_kcall(nr,
+    args) statt SYSCALL/SVC. Der Kernel definiert diese Funktion; sie ruft
+    syscall::dispatch und danach retire_if_done.
+  - Image-Tabelle: hinter den Boot-Modulen folgen die Kern-Module
+    (kmod::image). IMAGE_FIND("names.elf") findet das eingebaute.
+    SPAWN/SPAWN_ENV legen dafuer create_kmod an: einen Prozesseintrag mit
+    kmod = true, eigenem Kernel-Stack, leerem Adressraum, eigener
+    Capability-Tabelle und dem Startpunkt kmod_trampoline. Das Trampolin
+    ruft die Hauptfunktion im Kernel-Modus auf, statt in den User-Mode zu
+    springen.
+  - Sperre: das Modul behaelt die grosse Kernel-Sperre und die gesperrten
+    Interrupts, wie jeder Kern-Code. Es gibt die CPU nur ab, wenn es
+    blockiert (block_on -> switch_away) oder YIELD ruft. Verdraengt wird
+    es nie.
+  - Zeiger: activate setzt pro CPU den Merker kmod::active.
+    user_slice/user_slice_mut vertrauen dann den Zeigern des Moduls: sein
+    Stack und seine Daten liegen im Kern.
+  - SYSINFO_STR(3) nennt die Kern-Module. Der Kernel meldet sie beim
+    Start ("[xernel] Kern-Module: names") und jeden Start eines
+    Kern-Moduls ("[kmod] names laeuft im Kern").
+
+init:
+  - Fehlt ein Treiber-Image, ist das Modul aus: "kein Image (Modul aus) —
+    uebersprungen". Den Rest (Interrupt-Zaehlung, Demos, Ende) konnte init
+    schon ohne Geraet.
+  - names_bench: 5 Runden zu je 400 Lookups eines fehlenden Namens; die
+    beste und die schlechteste Runde je Aufruf. Die Messung laeuft in JEDER
+    Konfiguration; jede Antwort muss stimmen (ENOENT).
+  - print_line: Zeilen, die xtask sucht, gehen in EINEM Schreibaufruf
+    hinaus. Bei "minimal" hatte andere Ausgabe die GPU-Zeile zerteilt, und
+    der Test wurde zu Recht rot.
+
+xtask prueft (check_modules):
+  - Kernel UND init melden genau die konfigurierten Kern-Module.
+  - Jedes Kern-Modul wurde im Kern gestartet.
+  - gpu/snd sind genau dann uebersprungen, wenn sie aus sind; Testbild und
+    Testton werden nur verlangt, wenn sie dabei sind.
+  - Die Messung lief ohne falsche Antwort.
+
+
+--------------------------------------------------------------------------------
+DER BEWEIS (cargo xtask run --test)
+--------------------------------------------------------------------------------
+
+Alle Laeufe: boot-test PASSED, jeweils zwei Starts auf derselben Platte.
+Messung: beste Runde je Aufruf (Start 1 / Start 2).
+
+  Konfiguration                         Arch     Kerne   je Aufruf
+  standard  (names = prozess)           x86_64   1       46.6 / 46.9 us
+  hybrid    (names = kern)              x86_64   1       42.2 / 42.8 us
+  standard                              x86_64   2       77.6 / 78.4 us
+  hybrid                                x86_64   4       119.7 / 119.3 us
+  minimal   (gpu, snd, go aus)          x86_64   2       73.8 / 77.8 us
+  hybrid                                aarch64  2       58.2 / 58.7 us
+  minimal                               aarch64  2       79.6 / 81.6 us
+
+Aus dem Lauf mit hybrid:
+  [xernel] image 9: names.elf (Kern-Modul names)
+  [xernel] Kern-Module: names
+  [kmod] names laeuft im Kern (pid 396, Image 9)
+  [names] bereit
+     Namensdienst — ok
+     Kern-Module: names
+  xtask: Namensdienst-Messung: 5 x 400 Aufrufe, beste Runde 42154 ns,
+    schlechteste 43255 ns je Aufruf (im Kern: names)
+
+Aus dem Lauf mit minimal:
+   Grafiktreiber (gpu.elf): kein Image (Modul aus) — uebersprungen
+   Tontreiber (snd.elf): kein Image (Modul aus) — uebersprungen
+   Treiber-Interrupts: 2 Handler (erwartet 2: blk, net, gpu, snd), ...
+  xtask: Modul go = aus — kein Go-Test
+
+Gegenprobe 1 (Funktion): user_slice_mut vertraut dem Kern-Modul nicht
+mehr. Der Namensdienst im Kern kann dann keine Nachricht empfangen:
+  [kmod] names laeuft im Kern (pid 396, Image 9)
+  [names] bereit
+  [names] kein Service-Endpoint — Ende
+  Error: boot-test FAILED (qemu exit code Some(35), Start 1)
+  (wiederhergestellt)
+
+Gegenprobe 2 (Pruefung, ungewollt): Bei minimal zerteilte andere Ausgabe
+die Zeile "Grafiktreiber (gpu.elf): kein Image (Modul aus)":
+  boot-test FAILED (... Module): gpu: konfiguriert aus, aber der Start
+  meldet es anders
+  -> behoben mit print_line; die Pruefung greift also.
+
+Abgelehnte Konfigurationen:
+  --modul net=aus     "net = aus geht noch nicht — net (Netz-Server: ...)
+                       kann heute nur: prozess"
+  --modul names=kurz  "unbekannte Stellung `kurz` fuer names (aus,
+                       prozess oder kern)"
+
+
+--------------------------------------------------------------------------------
+WAS DIE MESSUNG SAGT
+--------------------------------------------------------------------------------
+
+Alles laeuft in QEMU ohne KVM, also emuliert; die absoluten Zahlen sind
+keine Hardware-Werte. Der Unterschied zwischen den Stellungen ist aber
+echt: Im Kern spart der Dienst seinen Wechsel von Adressraum und
+Privilegstufe, etwa 10 % pro Aufruf. Der Client tritt weiter per SYSCALL in
+den Kern ein.
+
+Den Grossteil kostet der IPC-Weg selbst (CALL, Blockieren, Wecken,
+Kontextwechsel). Mit mehreren Kernen kommt das Wecken eines schlafenden
+Kerns per IPI hinzu. Wer Tempo will, gewinnt also mehr, wenn er den
+IPC-Weg schneller macht, als wenn er Dienste in den Kern holt. Diese
+Erkenntnis fehlte bisher, um ueber die Stellung "kern" fundiert zu
+entscheiden.
+
+
+--------------------------------------------------------------------------------
+GRENZEN
+--------------------------------------------------------------------------------
+
+- Nur der Namensdienst kann in den Kern.
+  - vfs, blk und net brauchen dafuer zuerst Interrupts, DMA und
+    MAP_FRAME aus dem Kernel-Modus. Heute landen diese Abbildungen im
+    leeren Adressraum des Moduls.
+  - Ausserdem fehlt THREAD_CREATE fuer Kern-Module.
+- Nur GPU, Ton und Go koennen aus.
+  - Namensdienst, vfs, blk, net, crashd und C setzt init heute voraus.
+  - Der Boot-Test prueft sie: das Netz mit Fehlerinjektion, /data ueber
+    zwei Starts, libctest.
+  - Damit sie weglassbar werden, muessen init und der Test lernen, ohne
+    sie auszukommen.
+- Ein Kern-Modul wird nicht verdraengt und haelt die grosse
+  Kernel-Sperre, solange es rechnet. Ein Fehler darin haelt das System an.
+  Das ist der Preis von "kern"; die ADR nennt ihn.
+- Eine "makro"-Vorlage fehlt noch. Solange nur ein Modul in den Kern
+  kann, waere sie dasselbe wie "hybrid".
+- Der Kernel vertraut den Zeigern eines Kern-Moduls nur in
+  user_slice/user_slice_mut. Syscalls, die Zeiger anders pruefen (z. B.
+  WAIT_ON, THREAD_CREATE gegen USER_ADDR_MAX), scheitern im Kern-Modul.
+  Der Namensdienst braucht sie nicht.
+
+
+--------------------------------------------------------------------------------
+BETEILIGTE DATEIEN
+--------------------------------------------------------------------------------
+
+Xernel/xtask/src/module.rs             neu: Module, Stellungen, Vorlagen,
+                                       Aufloesung, cargo xtask module
+Xernel/xtask/src/main.rs               --config/--vorlage/--modul fuer build,
+                                       iso, run; Kernel-Features; ISO und
+                                       limine.cfg nach Konfiguration;
+                                       check_modules; XERNEL_NO_GO entfernt
+Xernel/config/vorlagen/{minimal,standard,hybrid}.toml   die Vorlagen
+Xernel/config/beispiel.toml            Beispiel fuer eine eigene xernel.toml
+Xernel/.gitignore                      /xernel.toml
+Xernel/boot/limine.cfg                 Kommentar
+Xernel/kernel/src/kmod.rs              neu: Kern-Module, __xernel_kcall,
+                                       Image-Tabelle
+Xernel/kernel/src/process.rs           kmod-Feld, create_kmod,
+                                       kmod_trampoline, create_image,
+                                       Bootliste
+Xernel/kernel/src/syscall.rs           Zeiger von Kern-Modulen,
+                                       IMAGE_FIND ueber kmod,
+                                       SYSINFO_STR(3), KERNEL_VERSION 0.56.0
+Xernel/kernel/src/main.rs, kernel/Cargo.toml   mod kmod, Feature mod-names
+Xernel/libs/xabi/                      Feature kcall, info_str::KERNEL_MODULES
+Xernel/servers/names/                  lib.rs (serve) + main.rs, [lib]
+Xernel/userland/init/src/main.rs       Modul aus, names_bench, print_line
+docs/design/0002-module-und-stellungen.md   neue Grundsatzentscheidung
+docs/design/README.md                  Verweis
+docs/book/src/module.md                neue Seite "Module & Konfiguration"
+docs/book/src/{SUMMARY,vision,status,syscalls,go,layout}.md   nachgezogen;
+                                       vision.md: veraltete Arm-Aussage und
+                                       die nie zutreffende Aussage
+                                       "forbid(unsafe_code)" korrigiert
+AGENTS.md                              Repo-Karte, Test mit Konfigurationen,
+                                       Rezept F, Fallen

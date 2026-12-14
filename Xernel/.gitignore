@@ -34,3 +34,6 @@ core.*
 # Local tooling
 /.envrc
 /.direnv
+
+# Eigene Modul-Konfiguration (config/beispiel.toml)
+/xernel.toml

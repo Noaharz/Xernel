@@ -9,3 +9,9 @@ description = "Xernel raw syscall and capability ABI (shared kernel<->userspace)
 [lib]
 name = "xabi"
 path = "src/lib.rs"
+
+[features]
+default = []
+# Built into the kernel as a kernel module (since 0.56): syscalls become
+# direct calls into the kernel's dispatcher instead of a trap.
+kcall = []

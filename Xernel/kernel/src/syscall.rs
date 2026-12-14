@@ -406,7 +406,7 @@ const INFO_STR_CPU_NAME: u64 = 1;
 
 /// Kernel version as reported by `SYSINFO_STR(0)`: the development phase from
 /// `docs/history/` (release tags bundle phases and are numbered separately).
-const KERNEL_VERSION: &str = "0.55.0";
+const KERNEL_VERSION: &str = "0.56.0";
 
 /// Highest user virtual address (exclusive). User pointers must stay in the
 /// lower canonical half; this keeps a stray pointer from reaching kernel space.
@@ -562,6 +562,11 @@ fn user_slice(ptr: u64, len: u64) -> Option<&'static [u8]> {
         return None;
     }
     let end = ptr.checked_add(len)?;
+    if crate::kmod::active() {
+        // SAFETY: a kernel module is part of the kernel; its buffers (on its
+        // kernel stack, in kernel data) are trusted like the kernel's own.
+        return Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) });
+    }
     if ptr >= USER_ADDR_MAX || end > USER_ADDR_MAX {
         return None;
     }
@@ -601,6 +606,10 @@ fn user_slice_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
         return None;
     }
     let end = ptr.checked_add(len)?;
+    if crate::kmod::active() {
+        // SAFETY: as in `user_slice` — a kernel module's buffer is trusted.
+        return Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) });
+    }
     if ptr >= USER_ADDR_MAX || end > USER_ADDR_MAX {
         return None;
     }
@@ -1044,6 +1053,10 @@ fn sys_sysinfo_str(which: u64, buf: u64, len: u64) -> u64 {
             &tmp[..n]
         }
         xabi::nr::info_str::CMDLINE => arch::cmdline().as_bytes(),
+        xabi::nr::info_str::KERNEL_MODULES => {
+            let n = crate::kmod::list(&mut tmp);
+            &tmp[..n]
+        }
         _ => return u64::MAX,
     };
     if len > 0 {
@@ -1647,8 +1660,8 @@ fn sys_image_find(name_ptr: u64, len: u64) -> u64 {
     let Some(name) = user_slice(name_ptr, len) else {
         return u64::MAX;
     };
-    (0..arch::module_count())
-        .find(|&i| arch::module_name(i).is_some_and(|n| n.as_bytes() == name))
+    (0..crate::kmod::image_count())
+        .find(|&i| crate::kmod::image_name(i).is_some_and(|n| n.as_bytes() == name))
         .map_or(u64::MAX, |i| i as u64)
 }
 

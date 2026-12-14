@@ -67,6 +67,8 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
     smp.rs         Mehrere Kerne (seit 0.48): Kernel-Sperre (BKL), Weck-IPI,
                    Zweitkerne starten; die Leerlauf-Schleife `cpu_loop`
                    steht in process.rs
+    kmod.rs        Kern-Module (seit 0.56): Dienste in Stellung `kern`,
+                   `__xernel_kcall`, Image-Tabelle (Boot-Module + Kern-Module)
   libs/
     xabi/          die ABI-KONSTANTEN, von Kernel UND Userland geteilt
                    (z. B. CapType lebt in xabi/src/cap.rs)
@@ -106,6 +108,10 @@ Xernel/                         <- der Cargo-Workspace (hier baust du)
                        ICMP/DHCP/TCP/UDP, Loopback, TCP-Server (seit 0.49),
                        Sockets als "net" (Protokoll in
                        libs/xstd/src/net.rs, C-Seite libs/xlibc/src/net.rs)
+  config/vorlagen/     Modul-Vorlagen (seit 0.56): minimal, standard, hybrid;
+                       config/beispiel.toml zeigt eine eigene xernel.toml.
+                       Module + ihre Stellungen: xtask/src/module.rs.
+                       Doku: docs/book/src/module.md, ADR-0002
   ports/go/            der Go-Port (seit 0.55): go1.27.3-xernel.patch, ein
                        Patch gegen Go 1.27.3 (GOOS=xernel, amd64/arm64).
                        Doku: docs/book/src/go.md
@@ -168,8 +174,15 @@ Hinweise:
 - Der Build braucht **clang** (für `userland/libctest` und `servers/crashd`)
   und seit 0.55 **Go 1.27.3** im `PATH` (oder `XERNEL_GOROOT_SRC`): xtask
   baut daraus einmalig die Xernel-Werkzeugkette nach `target/go` (~2 min)
-  und verlangt im Test `[gotest] … Pruefungen bestanden`. `XERNEL_NO_GO=1`
-  lässt Go weg (sichtbar gemeldet) — nicht für einen Abschluss-Test.
+  und verlangt im Test `[gotest] … Pruefungen bestanden`. `--modul go=aus`
+  lässt Go weg (sichtbar gemeldet).
+- **Module (seit 0.56):** jeder Build hat eine Modul-Konfiguration
+  (`cargo xtask module` zeigt sie). Ohne Angabe: `xernel.toml` im
+  Workspace, wenn es sie gibt, sonst Vorlage `standard`. Achtung: eine
+  lokale `xernel.toml` ändert JEDEN Lauf — für einen Abschluss-Test nicht
+  vergessen. Eine Änderung ist erst fertig, wenn `standard`, `hybrid` und
+  `minimal` PASSED melden (mindestens x86; `hybrid` auch auf Arm). Der Test
+  prüft, dass das gebaute System dem konfigurierten entspricht.
 - **Fremde Programme testen:** `cargo run --package xtask --release -- run --test
   --app <elf>` (mehrfach möglich). init startet sie nach libctest unter dem vollen
   System; ihr Exit-Code entscheidet über PASSED.
@@ -298,6 +311,31 @@ Ergebnis:   <2–6 Zeilen: was kann das System jetzt, das es vorher nicht konnte
 Danach: neues Kapitel auch in `docs/book/src/status.md` als Phasen-Zeile ergänzen.
 **Und:** `KERNEL_VERSION` in `kernel/src/syscall.rs` auf die neue Phase setzen —
 `SYSINFO_STR(0)` und `uname()` melden sie (in 0.32 vergessen, s. 0.33.0).
+
+---
+
+### Rezept F — Ein Modul kern-fähig machen (Stellung `kern`, seit 0.56)
+
+Vorbild: der Namensdienst (`servers/names`).
+
+1. **Bibliothek + Programm:** die Server-Logik nach `src/lib.rs` als
+   `pub fn serve() -> !` (`#![no_std]`, nur `xstd`), `src/main.rs` ruft nur
+   noch `serve()` und hat den `panic_handler`. In `Cargo.toml` ein `[lib]`.
+2. **Kernel:** in `kernel/Cargo.toml` die optionale Abhängigkeit und das
+   Feature `mod-<name> = ["dep:<crate>", "xabi/kcall"]`; in
+   `kernel/src/kmod.rs` einen `Builtin` in `BUILTINS` (Name, Image-Name,
+   `serve`) mit `#[cfg(feature = "mod-<name>")]`.
+3. **xtask:** in `xtask/src/module.rs` `Kern` zu den Stellungen des Moduls;
+   in `build_iso` das Image nur bei `Pos::Prozess` auf die ISO legen.
+4. **Was ein Kern-Modul darf:** es läuft unter der Kernel-Sperre, mit
+   gesperrten Interrupts, ohne Verdrängung — es muss blockieren oder
+   `YIELD` rufen. Kein Gleitkomma (Kernel-Target, Arm soft-float), kein
+   eigener `global_allocator`, kein `SBRK`/User-Heap. Was es heute (noch)
+   nicht kann: `MAP_FRAME`/`DMA_ALLOC` sinnvoll nutzen (die Abbildung landet
+   in seinem leeren Adressraum), `THREAD_CREATE`. Wer einen Treiber
+   kern-fähig macht, muss das zuerst lösen.
+5. Testen mit `--modul <name>=kern` auf beiden Architekturen und mit
+   `XERNEL_CPUS=4`; Gegenprobe.
 
 ---
 
@@ -459,6 +497,17 @@ nicht pushen, melden.
   `Waiter::wait` bis zum nächsten fälligen Timer. Wer pro Runde nur einen
   Teil des Empfangsrings abholt, darf danach NICHT schlafen — der
   Interrupt für den Rest ist schon verbraucht.
+- **Kern-Module (seit 0.56):** der Kernel vertraut den Zeigern eines
+  Kern-Moduls (`kmod::active()` in `user_slice`/`user_slice_mut`). Neue
+  Syscalls, die Zeiger anders prüfen (direkt gegen `USER_ADDR_MAX` oder
+  `user_range_ok`), müssen das auch tun, sonst scheitert der Syscall im
+  Kern-Modul. Ein Kern-Modul ist ein Eintrag in der Prozess-Tabelle mit
+  `kmod = true`; `activate` setzt den Merker pro CPU. Es hält die
+  Kernel-Sperre durchgehend — wer es zu einem langen Rechner macht, hält
+  alle anderen CPUs aus dem Kern. Ein `panic` darin ist ein Kernel-Panic.
+- **Ausgabe, die xtask prüft, in EINEM Schreibaufruf** (`print_line` in
+  init): mehrere `print` hintereinander werden von anderen Prozessen
+  zerteilt, die Zeile ist dann nicht zu finden (so geschehen in 0.56).
 - **Der Go-Port (seit 0.55) ist ein Patch, kein Baum im Repo.** Ändern:
   Go-1.27.3-Quellen nach `target/go-dev` kopieren, dort `git init` +
   Commit, `patch -p1 < ports/go/go1.27.3-xernel.patch`, ändern, mit

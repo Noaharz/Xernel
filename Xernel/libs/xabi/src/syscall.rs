@@ -30,7 +30,7 @@ pub unsafe fn invoke(_cap: CapPtr, _method: Method, _args: &[u64]) -> i64 {
 /// These are the only place outside the kernel where the trap itself is
 /// written; `xstd` and `xlibc` build on them instead of each carrying its own
 /// inline assembly.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "kcall")))]
 pub mod raw {
     use core::arch::asm;
 
@@ -71,7 +71,7 @@ pub mod raw {
 }
 
 /// AArch64: `svc #0`, number in `x8`, arguments in `x0..x5`, result in `x0`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(feature = "kcall")))]
 pub mod raw {
     use core::arch::asm;
 
@@ -93,6 +93,38 @@ pub mod raw {
                  options(nostack));
         }
         ret
+    }
+
+    /// Three-argument form.
+    ///
+    /// # Safety
+    /// See [`syscall6`].
+    #[inline]
+    pub unsafe fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+        // SAFETY: forwarded contract.
+        unsafe { syscall6(nr, a1, a2, a3, 0, 0, 0) }
+    }
+}
+
+/// Kernel modules (since 0.56): code built INTO the kernel (`xtask` position
+/// `kern`) uses the same `xstd` as a process, but a "syscall" is a direct
+/// call into the kernel's dispatcher — no trap, no change of privilege. The
+/// kernel defines `__xernel_kcall` (`kernel/src/kmod.rs`).
+#[cfg(feature = "kcall")]
+pub mod raw {
+    extern "Rust" {
+        fn __xernel_kcall(nr: u64, args: [u64; 6]) -> u64;
+    }
+
+    /// Call the kernel's syscall dispatcher directly.
+    ///
+    /// # Safety
+    /// Same contract as the trapping variant; the kernel trusts a module's
+    /// pointers (it is part of the kernel), so a wrong one is a kernel bug.
+    #[inline]
+    pub unsafe fn syscall6(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
+        // SAFETY: defined by the kernel this module is linked into.
+        unsafe { __xernel_kcall(nr, [a1, a2, a3, a4, a5, a6]) }
     }
 
     /// Three-argument form.

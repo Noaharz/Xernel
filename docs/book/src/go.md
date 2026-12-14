@@ -16,7 +16,8 @@ cargo run --package xtask --release -- run --test --app prog.elf
 Die Werkzeugkette entsteht aus **Go 1.27.3** (dem `go` im `PATH` oder
 `XERNEL_GOROOT_SRC=<go1.27.3-Baum>`) plus `ports/go/go1.27.3-xernel.patch`,
 gebaut mit `make.bash` nach `target/go`. Ändert sich der Patch, baut xtask neu.
-`XERNEL_NO_GO=1` lässt Go ganz weg (der Boot-Test meldet das).
+Go ist ein Modul (seit 0.56): `--modul go=aus` (oder die Vorlage
+`minimal`) lässt Go samt Werkzeugkette weg. Siehe [Module](module.md).
 
 Der Boot-Test startet `userland/gotest` als erste App auf beiden
 Architekturen und verlangt die Zeile `[gotest] N/N Pruefungen bestanden`.

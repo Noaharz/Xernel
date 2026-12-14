@@ -1,0 +1,17 @@
+# Vorlage "standard" — der reine Mikrokernel mit allen Modulen.
+# Nichts liegt im Kern; jeder Dienst und Treiber ist ein eigener, isolierter
+# Prozess. Das ist die Grundeinstellung, wenn nichts anderes gewaehlt ist.
+#
+# Stellungen: aus = nicht dabei, prozess = eigener Prozess, kern = im Kern.
+# `cargo xtask module` zeigt, welches Modul heute welche Stellung kann.
+
+[module]
+names  = "prozess"
+blk    = "prozess"
+net    = "prozess"
+gpu    = "prozess"
+snd    = "prozess"
+vfs    = "prozess"
+crashd = "prozess"
+c      = "prozess"
+go     = "prozess"
