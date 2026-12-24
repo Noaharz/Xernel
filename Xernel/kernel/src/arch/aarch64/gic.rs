@@ -254,7 +254,11 @@ pub fn on_timer() {
         next += step;
         n += 1;
     }
-    TICKS.fetch_add(n.max(1), Ordering::Relaxed);
+    // n == 0: nothing was due — an interrupt that came after `idle_once`
+    // had already handled its tick (under hvf the timer interrupt can come
+    // late, or after all). Until 0.57 this still counted one tick, and the
+    // tick clock ran ahead of the counter.
+    TICKS.fetch_add(n, Ordering::Relaxed);
     NEXT.store(next, Ordering::Relaxed);
     arm_timer(next);
 }

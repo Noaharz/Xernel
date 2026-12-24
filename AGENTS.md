@@ -514,6 +514,13 @@ nicht pushen, melden.
   Frist aus `monotonic_ns`. Die Daten-Platte ist seit 0.57 16 MiB groß;
   xtask legt zwischen den Starts Ballast hinein (`add_ballast`, Format wie
   `simulate_torn_commit`), libctest prüft ihn.
+- **Netz-Sockets freigeben (seit 0.57.1):** jeder Weg, der einen
+  Socket-Zustand ändert (Segment, `close`, `shutdown`), muss danach
+  `finish_if_done` fragen — ein Socket, auf den kein Segment mehr kommt,
+  wird sonst nur vom Timer abgeräumt, und 40 Plätze sind bei kurzen
+  Verbindungen in Millisekunden voll. Die Prüfung im Boot-Test: libctest
+  „danach 40 Sockets frei“. Zeitmessungen taugen dort nicht als Beweis:
+  `net_drop=7` verliert auch auf Loopback jedes 7. Datensegment (RTO 400 ms).
 - **Arm-Leerlauf und Ende (seit 0.57):** Test-Ende per PSCI
   `SYSTEM_OFF` (`hvc`, QEMU `virt`), nicht Semihosting (gibt es unter
   hvf/KVM nicht); xtask verlangt darum `[xernel] boot-test: ok` in der

@@ -1137,10 +1137,18 @@ static void test_persistence(void) {
     }
 }
 
-/* Read exactly n bytes (or until EOF/error). */
+/* Read exactly n bytes (or until EOF/error, or 60 s without data). The
+ * limit is the test's own: a socket without SO_RCVTIMEO whose peer never
+ * sends would otherwise hang the boot test instead of failing it (0.57:
+ * seen after failed connections, "Client -> Server"). */
 static size_t recv_all(int fd, unsigned char *buf, size_t n) {
     size_t got = 0;
     while (got < n) {
+        struct pollfd p = {fd, POLLIN, 0};
+        if (poll(&p, 1, 60000) <= 0) {
+            printf("   [libctest] recv_all: 60 s ohne Daten (%lu von %lu Bytes)\n", (unsigned long)got, (unsigned long)n);
+            break;
+        }
         ssize_t r = recv(fd, buf + got, n - got, 0);
         if (r <= 0) break;
         got += (size_t)r;
@@ -1239,6 +1247,70 @@ static void *echo_server(void *arg) {
         if (send(c, buf, (size_t)n, 0) != n) return (void *)2L;
     close(c);
     return n == 0 ? 0 : (void *)3L;
+}
+
+/* Many short connections, closed the way HTTP servers do (0.57): reply,
+ * shutdown(SHUT_WR), read the client's EOF, close. Both FINs are through
+ * before the close — until 0.57 such a socket then waited 3 s for its timer,
+ * the 40 sockets filled up and new SYNs were dropped (A4: ~1 in 100 requests
+ * timed out). */
+enum { SHORT_CONNS = 200 };
+static int short_listener;
+static void *short_server(void *arg) {
+    (void)arg;
+    for (int i = 0; i < SHORT_CONNS; i++) {
+        int c = accept(short_listener, 0, 0);
+        if (c < 0) return (void *)1L;
+        char req[4];
+        if (recv_all(c, (unsigned char *)req, 4) != 4) return (void *)2L;
+        if (send(c, "pong", 4, 0) != 4) return (void *)3L;
+        shutdown(c, SHUT_WR);
+        char b;
+        if (recv(c, &b, 1, 0) != 0) return (void *)4L; /* the client's EOF */
+        close(c);
+    }
+    return 0;
+}
+
+static void test_tcp_many_short(void) {
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = loop_addr(8081);
+    check(bind(l, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(l, SOMAXCONN) == 0, "bind + listen auf 127.0.0.1:8081");
+    struct timeval tv = {10, 0};
+    setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    short_listener = l;
+    pthread_t t;
+    pthread_create(&t, 0, short_server, 0);
+    int ok = 0;
+    uint64_t worst = 0;
+    for (int i = 0; i < SHORT_CONNS; i++) {
+        uint64_t t0 = now_ns();
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        char buf[8];
+        int good = connect(c, (struct sockaddr *)&sa, sizeof sa) == 0 && send(c, "ping", 4, 0) == 4 &&
+                   recv_all(c, (unsigned char *)buf, 4) == 4 && memcmp(buf, "pong", 4) == 0 &&
+                   recv(c, buf, 1, 0) == 0;
+        close(c);
+        uint64_t d = now_ns() - t0;
+        if (d > worst) worst = d;
+        ok += good;
+        if (!good) break; /* fail fast: the server thread may be gone */
+    }
+    void *rv = (void *)9L;
+    pthread_join(t, &rv);
+    close(l);
+    /* Right away (well within the old 3-s timer), the sockets must be free
+     * again: take as many as the server gives. (Timing alone proves nothing
+     * here: the boot test drops every 7th data segment, also on loopback.) */
+    enum { PROBE = 40 };
+    int probe[PROBE], got = 0;
+    while (got < PROBE && (probe[got] = socket(AF_INET, SOCK_STREAM, 0)) >= 0) got++;
+    for (int i = 0; i < got; i++) close(probe[i]);
+    printf("   [libctest] %d kurze Verbindungen: %d ok, laengste %lu ms; danach %d Sockets frei\n", SHORT_CONNS, ok,
+           (unsigned long)(worst / 1000000), got);
+    check(ok == SHORT_CONNS && rv == 0, "200 kurze Verbindungen (shutdown, EOF, close) alle bedient");
+    check(got >= 36, "nach dem Schliessen sind die Sockets sofort wieder frei");
 }
 
 /* TCP servers over loopback (since 0.49). */
@@ -1633,6 +1705,7 @@ int main(int argc, char **argv, char **envp) {
     test_network();
     test_udp();
     test_tcp_server();
+    test_tcp_many_short();
     test_socket_poll();
     test_dns();
 

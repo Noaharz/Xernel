@@ -897,9 +897,17 @@ impl Stack {
         let Some(l) = self.socks.iter().position(|s| s.st == St::Listen && s.lport == dport) else {
             return false;
         };
-        let waiting = self.socks.iter().filter(|s| s.parent == Some(l)).count();
-        if waiting >= self.socks[l].backlog {
-            return true; // full: drop the SYN, the peer retries (as BSD does)
+        // Two queues, each up to `backlog` (as Linux): half-open
+        // connections and finished ones waiting for `accept`. Until 0.57
+        // both counted together, and a burst of SYNs beyond the backlog was
+        // dropped — the peer retries only after its own timeout (SLIRP:
+        // about 3 s). A connection that completes while the accept queue is
+        // full stays half-open (its ACK is ignored, see `tcp_input`); our
+        // SYN+ACK timer then asks again after 800 ms.
+        let backlog = self.socks[l].backlog;
+        let half_open = self.socks.iter().filter(|s| s.parent == Some(l) && s.st == St::SynRcvd).count();
+        if half_open >= backlog || self.socks[l].acceptq.len() >= backlog {
+            return true; // full: drop the SYN, the peer retries
         }
         let Some(c) = self.free_slot() else {
             return true;
@@ -996,6 +1004,11 @@ impl Stack {
             if flags & TCP_ACK == 0 || ack != self.socks[i].snd_nxt {
                 return;
             }
+            if let Some(l) = self.socks[i].parent {
+                if self.socks[l].acceptq.len() >= self.socks[l].backlog {
+                    return; // accept queue full: stay half-open, ask again later
+                }
+            }
             let s = &mut self.socks[i];
             s.snd_una = ack;
             s.peer_wnd = wnd;
@@ -1074,6 +1087,17 @@ impl Stack {
         }
         self.try_recv(i);
         self.push(i);
+        self.finish_if_done(i);
+    }
+
+    /// A closed socket whose both directions are finished (the peer's FIN
+    /// came, ours is acknowledged) is free at once. Checked after every
+    /// segment AND on close: with `shutdown(SHUT_WR)` before `close`, both
+    /// FINs are often through before the close — no segment follows, and
+    /// until 0.57 such a socket waited for its 3-s timer. A server taking
+    /// one short connection after another filled all MAX_SOCKS that way,
+    /// and new SYNs were dropped (about 1 in 100 requests timed out).
+    fn finish_if_done(&mut self, i: usize) {
         let s = &self.socks[i];
         if s.st == St::FinWait && s.fin_in && s.snd_una == s.snd_nxt {
             self.socks[i].st = St::Free;
@@ -1334,6 +1358,7 @@ impl Stack {
                 self.socks[i].st = St::FinWait;
                 self.socks[i].timer = now + RTO_MS;
                 self.push(i);
+                self.finish_if_done(i);
             }
             St::Listen => {
                 // Connections nobody accepted are refused now.

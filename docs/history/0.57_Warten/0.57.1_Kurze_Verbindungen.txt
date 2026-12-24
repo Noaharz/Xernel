@@ -1,0 +1,131 @@
+==============================================================================
+0.57.1 — KURZE TCP-VERBINDUNGEN, NACHTRAEGE ZU 0.57.0
+==============================================================================
+
+Zeitraum:   2026-12-24
+Ergebnis:   Ein TCP-Server, der eine kurze Verbindung nach der anderen
+            bedient (HTTP), verliert keine mehr: unter hvf 1000 von 1000
+            Anfragen statt 990. Gleichzeitige Verbindungen ueber den Backlog
+            hinaus bleiben halboffen, statt dass ihr SYN verworfen wird.
+            Dazu drei Nachtraege aus dem Einsatz unter hvf: die letzte
+            Zaehlschleife in init, ein falscher Exit-Code, ein moeglicher
+            Haenger in libctest — und ein Fehler, den 0.57.0 selbst
+            eingefuehrt hatte (Ticks zu schnell auf Arm mit 4 Kernen).
+
+--- A4: WARUM DER SERVER VERBINDUNGEN VERLOR ---
+
+Gemeldet: 100 HTTP-Anfragen nacheinander ueber hostfwd, 4 ohne Antwort in
+3 s; Server in C auf xlibc: accept, recv, send, shutdown(SHUT_WR), close.
+
+Nachgestellt mit demselben Server (Arm, hvf, Vorlage minimal), 1000
+Anfragen: 990 ok, die Ausfaelle paarweise alle ~165 Verbindungen. Der
+Mitschnitt (QEMU filter-dump) zeigte: der Gast beantwortet das SYN nicht,
+erst ein spaeteres SYN-Retransmit von SLIRP (nach 6-19 s). Diagnose im
+netstack: die Zahl belegter Sockets stieg mit jeder Verbindung bis 40,
+dann "kein freier Sock", dann wurden alle auf einmal frei.
+
+Ursache: shutdown(SHUT_WR) schickt unser FIN; der Client bestaetigt es und
+schickt sein FIN — alles, waehrend der Socket noch Est ist. Danach close():
+der Socket geht nach FinWait, ist in beiden Richtungen fertig, aber die
+Pruefung "fertig -> frei" stand nur am Ende von tcp_input. Es kommt kein
+Segment mehr, also blieb er bis zu seinem 3-s-Timer liegen. 40 Sockets
+sind bei schnellen Verbindungen in weniger als 3 s voll.
+
+Behoben: Stack::finish_if_done(i), gerufen am Ende von tcp_input UND in
+close(). Ergebnis: 1000/1000.
+
+--- A4: GLEICHZEITIGE VERBINDUNGEN ---
+
+30 gleichzeitige Anfragen gegen backlog 8: vorher zaehlten halboffene und
+fertige Verbindungen zusammen gegen den Backlog; was darueber ging, verlor
+sein SYN, und SLIRP wiederholt erst nach ~3 s. Jetzt zwei Warteschlangen
+wie Linux: halboffen bis backlog, fertig (wartet auf accept) bis backlog;
+kommt das letzte ACK bei voller Accept-Warteschlange, bleibt die
+Verbindung halboffen (ACK ignoriert), und unser SYN+ACK-Timer fragt nach
+800 ms erneut.
+
+Messung (300 Anfragen, 30 gleichzeitig, backlog 8, mit Mitschnitt):
+270 erreichten den Gast, 255 beantwortet; die 15 unbeantworteten alle im
+allerersten Schub (28 SYNs in 1 ms, mehr als 2 x backlog). Die 30, die den
+Gast nie erreichten, scheiterten an der Host-Seite: ein Host-Socket mit
+kleinem Listen-Backlog weist auf macOS einen Schub per Reset ab (Probe
+ohne Xernel: listen(1), 30 gleichzeitig -> 8 von 300 ok, Rest
+ConnectionResetError). Darauf hat Xernel keinen Einfluss.
+
+--- NACHTRAEGE ---
+
+1. init, virtio-blk-Selbsttest: wartete 200 Mio. Runden auf das Geraet.
+   Unter hvf mit langsamer Host-Platte zu kurz ("format FEHLER", 6 von 25
+   Starts gemeldet). Jetzt nach Uhr (BLK_WAIT_NS = 30 s), mit YIELD
+   zwischendurch.
+2. init: scheiterte die Platte, endete init mit exit(0), obwohl kein
+   Dienst lief. Jetzt "XernelFS-Disk FEHLER — Dienste nicht gestartet"
+   und Exit 1.
+3. libctest: recv_all wartete ohne Grenze. Gemeldet: nach gescheiterten
+   Verbindungen haengt der Test nach "FEHLER: Client -> Server" (2 von 25
+   Starts). recv_all wartet jetzt per poll hoechstens 60 s auf Daten;
+   der Test mit 200 Verbindungen bricht beim ersten Fehler ab. WARUM
+   accept dort eine fremde Verbindung meldete, ist NICHT geklaert: ohne
+   Echo-Server liefen 6 Starts ohne diesen Fehler, im Code fand sich kein
+   veralteter Accept-Aufruf (die Zeitlimits liegen nur beim Server).
+4. Arm, von 0.57.0 eingefuehrt: idle_once behandelt einen abgelaufenen
+   Timer selbst. Kam der Interrupt unter hvf danach doch noch, zaehlte
+   on_timer wegen n.max(1) einen Tick, der nicht faellig war — mit 4
+   Kernen meldete init "20 Ticks: CLOCK_NS +99998 us, erwartet ~200000".
+   Jetzt zaehlt ein Interrupt ohne faelligen Tick nichts.
+
+--- DER BEWEIS ---
+
+Host gegen den C-Server (Arm, hvf, minimal):
+    vorher: 990/1000 ok; max 3.00s
+    jetzt:  1000/1000 ok
+
+libctest (neu, im Boot-Test):
+    [libctest] 200 kurze Verbindungen: 200 ok, laengste 1235 ms; danach 40 Sockets frei
+
+Arm hvf, 4 Kerne, nach Nachtrag 4 (3 Laeufe):
+    20 Ticks: CLOCK_NS +200000 us, erwartet ~200000 us — ok
+
+Gegenproben:
+  - finish_if_done in close() entfernt:
+        ... danach 31 Sockets frei
+        FEHLER: nach dem Schliessen sind die Sockets sofort wieder frei
+    (Erster Versuch einer Pruefung per Zeit — "keine Verbindung ueber
+    700 ms" — war mit UND ohne Fix rot: die Fehlerinjektion verliert auch
+    auf Loopback Daten, 400-ms-RTOs. Darum zaehlt der Test freie Sockets.)
+  - BLK_WAIT_NS = 0:
+        virtio-blk: TIMEOUT (30 s)
+        XernelFS-Disk FEHLER — Dienste nicht gestartet
+        [xernel] boot-test: root exited with Some(1) — FAILED
+  - recv_all mit 1 ms: der Test wird rot (exit 35) statt zu haengen. Der
+    erste Versuch lief noch in den Timeout: 200 Verbindungen warteten je
+    10 s auf einen toten Server-Thread — darum bricht der Test jetzt beim
+    ersten Fehler ab.
+
+Matrix, alle PASSED: x86 standard/hybrid/minimal, Arm hvf, Arm TCG standard/hybrid,
+XERNEL_CPUS=4 auf x86 und Arm hvf. Danach mit dem Endstand nochmals:
+    1000/1000 ok (Host gegen C-Server, Arm hvf, minimal).
+
+--- GRENZEN ---
+
+- Ein Schub von SYNs ueber 2 x backlog verliert weiter SYNs (Linux haette
+  SYN-Cookies). SOMAXCONN ist 16, MAX_SOCKS 40 (B12 offen).
+- Nach Nachtrag 3 haengt der Test nicht mehr, aber die falsche Verbindung
+  aus accept ist ungeklaert.
+- Arm hvf, 4 Kerne, einmal: ein Zweitkern kam nicht in der 1-s-Frist an,
+  danach Kernel-Panic bei PC 0x58. In 3 weiteren Laeufen nicht wieder.
+  Ursache offen.
+- Ein Socket, der zuerst schliesst, geht ohne TIME_WAIT sofort frei (wie
+  schon vorher in tcp_input). Verspaetete Duplikate einer alten Verbindung
+  mit gleichem Port-Paar koennten eine neue stoeren; die ISS ist zeit- und
+  portabhaengig, das Risiko klein, aber nicht null.
+
+--- BETEILIGTE DATEIEN ---
+
+Xernel/servers/netstack/src/main.rs    finish_if_done (tcp_input, close),
+                                       halboffen/fertig getrennt, ACK bei vollem accept
+Xernel/kernel/src/arch/aarch64/gic.rs  on_timer zaehlt n statt n.max(1)
+Xernel/kernel/src/syscall.rs           KERNEL_VERSION 0.57.1
+Xernel/userland/init/src/main.rs       BLK_WAIT_NS, Exit 1 bei kaputter Platte
+Xernel/userland/libctest/main.c        recv_all mit poll-Grenze, test_tcp_many_short
+docs/book/src/status.md, AGENTS.md

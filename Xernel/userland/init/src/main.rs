@@ -40,6 +40,8 @@ const SYS_KILL: u64 = 29;
 const SYS_WAIT_PID: u64 = 30;
 const SYS_CAP_GRANT: u64 = 31;
 const SYS_CLOCK_NS: u64 = 32;
+/// How long a disk request may take before init gives up (0.57).
+const BLK_WAIT_NS: u64 = 30_000_000_000;
 const SYS_ENDPOINT_NEW: u64 = 34;
 const SYS_FAULT_SET: u64 = 35;
 const SYS_FAULT_INFO: u64 = 36;
@@ -412,8 +414,11 @@ fn blk_rw(b: &mut Blk, sector: u64, write: bool, buf: *mut u8) -> bool {
 
     port_out(b.io + VIO_QUEUE_NOTIFY, 2, 0);
 
-    // Poll the used ring until it catches up to our submitted count.
+    // Poll the used ring until it catches up to our submitted count — by
+    // the clock (30 s), not by a number of spins: under hvf 200 million spins
+    // were over before a slow host disk had written (0.57).
     let used_idx = (b.q_va + b.used_off + 2) as *const u16;
+    let until = syscall3(SYS_CLOCK_NS, 0, 0, 0).saturating_add(BLK_WAIT_NS);
     let mut spins = 0u64;
     loop {
         // SAFETY: used-ring index lives in our mapped queue buffer.
@@ -421,9 +426,12 @@ fn blk_rw(b: &mut Blk, sector: u64, write: bool, buf: *mut u8) -> bool {
             break;
         }
         spins += 1;
-        if spins > 200_000_000 {
-            print(" virtio-blk: TIMEOUT\n");
-            return false;
+        if spins % 1024 == 0 {
+            if syscall3(SYS_CLOCK_NS, 0, 0, 0) >= until {
+                print(" virtio-blk: TIMEOUT (30 s)\n");
+                return false;
+            }
+            syscall3(SYS_YIELD, 0, 0, 0); // let the others run meanwhile
         }
     }
 
@@ -2600,6 +2608,11 @@ pub extern "C" fn _start() -> ! {
             notify(NOTIF_SLOT, READY_BIT);
             print(" Service-Host: Bereitschaft signalisiert (notify)\n");
             combined_service(&mut blk);
+        } else {
+            // The disk failed: no service (and nothing after them) ran.
+            // Until 0.57 this ended with exit(0), a failed boot looking fine.
+            print(" XernelFS-Disk FEHLER — Dienste nicht gestartet\n");
+            root_status = 1;
         }
     } else {
         // Without disk and NIC none of the services (and nothing after
