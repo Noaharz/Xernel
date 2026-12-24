@@ -505,6 +505,23 @@ nicht pushen, melden.
   `kmod = true`; `activate` setzt den Merker pro CPU. Es hält die
   Kernel-Sperre durchgehend — wer es zu einem langen Rechner macht, hält
   alle anderen CPUs aus dem Kern. Ein `panic` darin ist ein Kernel-Panic.
+- **Warten heißt: auf ein Ereignis oder nach Uhr, nie Versuche zählen
+  (seit 0.57).** `for _ in 0..1000 { lookup; yield }` war unter hvf mit
+  gefülltem `/data` zu kurz (Boot schlug fehl). Auf einen Dienst wartet man
+  mit Namensdienst-`AWAIT` (`names_await` in init, `xstd::names::
+  await_name`, `xernel_name_await`), auf ein Gerät mit
+  `xdriver::virtio::spin_until(SPIN_LIMIT_NS, ..)`, sonst mit einer
+  Frist aus `monotonic_ns`. Die Daten-Platte ist seit 0.57 16 MiB groß;
+  xtask legt zwischen den Starts Ballast hinein (`add_ballast`, Format wie
+  `simulate_torn_commit`), libctest prüft ihn.
+- **Arm-Leerlauf und Ende (seit 0.57):** Test-Ende per PSCI
+  `SYSTEM_OFF` (`hvc`, QEMU `virt`), nicht Semihosting (gibt es unter
+  hvf/KVM nicht); xtask verlangt darum `[xernel] boot-test: ok` in der
+  Ausgabe. `idle_once` prüft vor `wfi`, ob der virtuelle Timer schon
+  abgelaufen ist (unter hvf ging dessen Interrupt verloren, `wfi` kehrte
+  sofort zurück, ein Host-Kern lief auf 100 %). Wer den Leerlauf ändert,
+  misst die Host-CPU unter `--kvm` (hvf) nach. Wer das System beendet,
+  gibt vorher die Kernel-Sperre frei (`process::stop_cpu`).
 - **Ausgabe, die xtask prüft, in EINEM Schreibaufruf** (`print_line` in
   init): mehrere `print` hintereinander werden von anderen Prozessen
   zerteilt, die Zeile ist dann nicht zu finden (so geschehen in 0.56).

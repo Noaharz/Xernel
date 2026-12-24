@@ -227,6 +227,24 @@ lazy gemappt (nur Angefasstes kostet RAM).
   Bibliothek über die Block-Primitive). Die Wanduhr gibt es seit 0.45
   (`REALTIME`), aber keine Zeitzonen.
 
+## Namensdienst-Protokoll (Dienst, kein Syscall)
+
+Der Namensdienst (`servers/names`, Protokoll `libs/xstd/src/names.rs`) wird
+per `CALL` angesprochen; das Wort ist die Op, `data` trägt den Namen
+(höchstens 64 Bytes), die Antwort ist 0 oder ein negatives Errno.
+
+| Op | Name | Daten / Cap | Antwort |
+|---|---|---|---|
+| 1 | `REGISTER` | Name, Cap mitgesendet | 0, `EEXIST` |
+| 2 | `LOOKUP` | Name | 0 + Cap, `ENOENT` |
+| 3 | `UNREGISTER` | Name | 0, `EPERM` (nur wer registriert hat) |
+| 4 | `AWAIT` (seit 0.57) | 8 Bytes Zeitlimit in ms (LE), dann der Name | 0 + Cap, sobald der Name registriert ist; `ETIMEDOUT` nach dem Zeitlimit; `EBUSY`, wenn schon 16 warten |
+
+`AWAIT` ersetzt das Abfragen in einer Schleife: wer auf einen Dienst wartet,
+der gerade startet, wartet auf das Ereignis „registriert“, nicht eine feste
+Zahl von Versuchen (die je nach Rechner zu kurz ist, s. 0.57.0). Rust:
+`xstd::names::await_name`, C: `xernel_name_await`.
+
 ## Speicher-Layout (User-Sicht)
 
 | Bereich | Adresse |

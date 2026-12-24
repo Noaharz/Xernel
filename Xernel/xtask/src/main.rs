@@ -627,10 +627,14 @@ fn run_qemu(
         let (code, output, shot_result) = run_captured(cmd, &qmp_socket(workspace, arch), &shot)?;
         let success = match arch {
             Arch::X86_64 => QEMU_TEST_SUCCESS,
-            _ => 0, // semihosting SYS_EXIT passes the code through as is
+            _ => 0, // PSCI SYSTEM_OFF: QEMU ends normally
         };
         if code != Some(success) {
             bail!("boot-test FAILED (qemu exit code {code:?}, Start {boot})");
+        }
+        // The kernel's own verdict (on Arm the only one: PSCI has no status).
+        if !output.lines().any(|l| l.trim_end() == "[xernel] boot-test: ok") {
+            bail!("boot-test FAILED (Start {boot}: \"[xernel] boot-test: ok\" fehlt)");
         }
         // The test must have run WITH packet loss, or it proves nothing
         // about retransmission (the parameter travels via the command line).
@@ -666,7 +670,22 @@ fn run_qemu(
             bail!("boot-test FAILED (Start {boot}: \"{}\" fehlt — /data hat den Neustart nicht ueberlebt)", want.trim_end());
         }
         eprintln!("xtask: Start {boot}: /data/boots = {boot} — wie erwartet");
+        if boot == 2 {
+            let want = format!(
+                "Bestand /data: {BALLAST_FILES} Ballast-Dateien, {} Bytes, {BALLAST_FILES} unversehrt",
+                BALLAST_FILES * BALLAST_BYTES
+            );
+            if !output.contains(&want) {
+                bail!("boot-test FAILED (Start 2: \"{want}\" fehlt — Start mit gefuelltem /data)");
+            }
+            eprintln!("xtask: Start 2: {want}");
+        }
         if boot == 1 {
+            let n = add_ballast(&data)?;
+            eprintln!(
+                "xtask: /data gefuellt: {BALLAST_FILES} Dateien, Schnappschuss jetzt {} KiB",
+                n / 1024
+            );
             let g = simulate_torn_commit(&data)?;
             eprintln!(
                 "xtask: abgebrochener Commit simuliert: Generation {} mit falscher Pruefsumme (Inhalt: boots = 99)",
@@ -977,8 +996,9 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
         }
         Arch::Aarch64 => {
             // QEMU `virt` with GICv3, booted through UEFI (edk2) and Limine's
-            // BOOTAA64.EFI from the ISO. The test exit goes through Arm
-            // semihosting (SYS_EXIT), which QEMU turns into its exit status.
+            // BOOTAA64.EFI from the ISO. The test ends with PSCI SYSTEM_OFF
+            // (since 0.57; semihosting does not exist under hvf/KVM), so
+            // the verdict is the kernel's "boot-test: ok" line.
             // `highmem=off` keeps the PCIe ECAM in the low 1 GiB the kernel
             // maps as device memory. Disk and NIC as on x86 (virtio-pci).
             let firmware = find_aarch64_firmware()?;
@@ -1000,8 +1020,7 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
                 .args(["-device", "virtio-net-pci,netdev=net0"])
                 .args(["-device", "virtio-gpu-pci,id=gpu0"])
                 .args(["-device", "virtio-sound-pci,audiodev=snd0,streams=1"])
-                .args(["-serial", "stdio", "-no-reboot", "-display", "none"])
-                .args(["-semihosting-config", "enable=on,target=native"]);
+                .args(["-serial", "stdio", "-no-reboot", "-display", "none"]);
             if !test {
                 cmd.args(["-d", "int,guest_errors", "-D", "qemu.log"]);
             }
@@ -1072,13 +1091,61 @@ fn simulate_torn_commit(path: &Path) -> Result<u64> {
     Ok(gen)
 }
 
-/// The data disk (4 MiB, zeroed when created). `fresh`: recreate it, so a
+/// Files and bytes [`add_ballast`] puts into `/data` (must match
+/// `test_persistence` in libctest).
+const BALLAST_FILES: usize = 4;
+const BALLAST_BYTES: usize = 1000 * 1024;
+
+/// Fill `/data` between the boots (since 0.57): append `BALLAST_FILES`
+/// files of `BALLAST_BYTES` (byte i of file k = (i * 7 + k) & 0xff) to the
+/// current snapshot, with a correct checksum. The second boot must come up
+/// with a full disk — which it did not before 0.57: init gave the file
+/// server a fixed number of tries to start, and loading a few MiB took
+/// longer.
+fn add_ballast(path: &Path) -> Result<usize> {
+    const SECTOR: usize = 512;
+    let mut disk = fs_err::read(path)?;
+    let region = disk.len() / SECTOR / 2 * SECTOR;
+    let header = |r: usize| -> Option<u64> {
+        let h = &disk[r * region..r * region + 32];
+        (&h[..8] == b"XERNFS02").then(|| u64::from_le_bytes(h[8..16].try_into().unwrap()))
+    };
+    let active = match (header(0), header(1)) {
+        (Some(a), Some(b)) => usize::from(b > a),
+        (Some(_), None) => 0,
+        (None, Some(_)) => 1,
+        (None, None) => bail!("Daten-Platte ohne Schnappschuss nach Start 1"),
+    };
+    let base = active * region;
+    let len = u64::from_le_bytes(disk[base + 16..base + 24].try_into().unwrap()) as usize;
+    let mut payload = disk[base + SECTOR..base + SECTOR + len].to_vec();
+    for k in 0..BALLAST_FILES {
+        let name = format!("ballast{k}");
+        let data: Vec<u8> = (0..BALLAST_BYTES).map(|i| ((i * 7 + k) & 0xff) as u8).collect();
+        payload.push(1); // a file
+        payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // parent: /data
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.extend_from_slice(&data);
+    }
+    if SECTOR + payload.len() > region {
+        bail!("Ballast passt nicht in eine Region der Daten-Platte");
+    }
+    disk[base + 16..base + 24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    disk[base + 24..base + 32].copy_from_slice(&fnv1a(&payload).to_le_bytes());
+    disk[base + SECTOR..base + SECTOR + payload.len()].copy_from_slice(&payload);
+    fs_err::write(path, &disk)?;
+    Ok(payload.len())
+}
+
+/// The data disk (16 MiB since 0.57, zeroed when created). `fresh`: recreate it, so a
 /// test starts from an empty disk.
 fn data_disk(workspace: &Path, fresh: bool) -> Result<PathBuf> {
     let path = workspace.join("target").join("data.img");
     if fresh || !path.exists() {
         fs_err::create_dir_all(path.parent().unwrap())?;
-        fs_err::write(&path, vec![0u8; 4 * 1024 * 1024])?;
+        fs_err::write(&path, vec![0u8; 16 * 1024 * 1024])?;
     }
     Ok(path)
 }

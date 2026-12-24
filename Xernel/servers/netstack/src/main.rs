@@ -278,13 +278,7 @@ impl Nic {
         if hw::port_out(self.io + VIO_QUEUE_NOTIFY, 2, 1).is_err() {
             return false;
         }
-        for _ in 0..1_000_000u32 {
-            if self.tx.pop().is_some() {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        xdriver::virtio::spin_until(xdriver::virtio::SPIN_LIMIT_NS, || self.tx.pop().is_some())
     }
 }
 

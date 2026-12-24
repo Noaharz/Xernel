@@ -1706,7 +1706,23 @@ fn retire_current() -> ! {
 /// blocked with nothing left to wake them: a deadlock. (Until 0.38 both read
 /// "all processes exited", and a deadlocked boot test passed with the root's
 /// unset exit code 0.)
+/// Set by the CPU that found the system finished (since 0.57).
+static SYSTEM_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Stop this CPU at the end of the system: give the big kernel lock back
+/// first and wake the others, so they see the end and stop too. Until 0.57
+/// the first CPU halted HOLDING the lock, and every other CPU spun on it at
+/// full speed forever.
+fn stop_cpu() -> ! {
+    crate::smp::bkl_unlock();
+    crate::smp::kick();
+    arch::halt_forever()
+}
+
 fn finished() -> ! {
+    if SYSTEM_DONE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        stop_cpu(); // another CPU reported the end already
+    }
     let (stuck, root_code): (Vec<(u64, u64)>, Option<u64>) = {
         let guard = SCHED.lock();
         guard.as_ref().map_or((Vec::new(), None), |s| {
@@ -1739,7 +1755,8 @@ fn finished() -> ! {
     #[cfg(not(feature = "boot-test"))]
     {
         let _ = root_code;
-        arch::halt_forever();
+        println!("[xernel] System angehalten.");
+        stop_cpu();
     }
 }
 

@@ -73,6 +73,9 @@ int xernel_bind(xernel_slot_t ep, xernel_slot_t n, uint64_t bits); /* n = NO_CAP
  * Errors: ENOENT (no such name), EEXIST (taken), EPERM (not yours), EINVAL. */
 int xernel_name_register(const char *name, xernel_slot_t cap);
 int xernel_name_lookup(const char *name, xernel_slot_t *out);
+/* Since 0.57: like xernel_name_lookup, but sleep until the name is
+ * published, at most timeout_ms. -1 + ETIMEDOUT if it never came. */
+int xernel_name_await(const char *name, uint64_t timeout_ms, xernel_slot_t *out);
 int xernel_name_unregister(const char *name);
 
 #endif

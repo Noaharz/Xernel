@@ -1,0 +1,160 @@
+==============================================================================
+0.57.0 — WARTEN AUF EREIGNISSE STATT VERSUCHE ZAEHLEN, ECHTER LEERLAUF AUF ARM
+==============================================================================
+
+Zeitraum:   2026-12-24
+Ergebnis:   Ein Dienst, der langsam startet, laesst den Boot nicht mehr
+            scheitern: wer auf ihn wartet, wartet auf das Ereignis
+            "registriert" (Namensdienst-Op AWAIT) statt auf 1000 Versuche.
+            Der volle Boot-Test laeuft zum ersten Mal unter Hardware-
+            Virtualisierung (QEMU --kvm = hvf auf Arm-Macs). Ein leeres
+            System verbraucht dort 0,7 % statt 98 % eines Host-Kerns, ein
+            beendetes 0 % statt 197 %. Der Neustart-Test laeuft mit gefuelltem
+            /data (4 x 1000 KiB, Byte fuer Byte geprueft).
+
+Anlass: eine Liste offener Probleme aus dem Einsatz unter hvf (Arm, 0.56.0):
+A1 Boot scheitert mit ~2 MB in /data, A2 sporadisch "Grafiktreiber FEHLER",
+A3 ein Kern dauerhaft auf 100 % im Leerlauf. Diese Phase erledigt A1-A3.
+
+--- WARUM DIESES PRIMITIV ---
+
+init wartete auf vfs (und auf jeden Treiber) so:
+
+    for _ in 0..1000 { if lookup("vfs") == 0 { break } yield }
+
+Wie lange das ist, haengt vom Rechner ab: ein yield kostet unter TCG viel,
+unter hvf wenig. vfs liest beim Start die ganze Daten-Platte; mit mehr Daten
+dauert das laenger, und 1000 schnelle Versuche waren vorbei, bevor vfs sich
+registrierte. Mehr Versuche verschieben die Grenze nur. Die allgemeine Form:
+ein Dienst kann sagen "antworte mir, sobald dieser Name da ist". Das ist
+ein Namensdienst-Op, kein neuer Syscall; jeder Client (Rust, C, init)
+bekommt es.
+
+Dasselbe Muster (Versuche zaehlen) steckte im virtio-Reset von xdriver
+(davon haengt der Grafiktreiber ab, A2), im Senden des netstack und beim
+Warten auf den crashd-Bericht in libctest. Die zaehlen jetzt nach Uhr.
+
+--- DER MECHANISMUS ---
+
+Namensdienst (servers/names/src/lib.rs, Protokoll libs/xstd/src/names.rs):
+  OP_AWAIT = 4, Daten: 8 Bytes Zeitlimit in ms (LE), dann der Name.
+  - Name schon da: sofort Antwort 0 + Cap (wie LOOKUP).
+  - sonst: ein Warter (hoechstens AWAIT_MAX = 16); seine Antwort-Cap wird
+    in Slot 64 + i verschoben. Die Schleife empfaengt mit recv_timeout bis
+    zur naechsten Frist; abgelaufene Warter bekommen -ETIMEDOUT, ein
+    REGISTER erloest alle Warter auf diesen Namen mit der Cap.
+  - voll: EBUSY; kaputte Daten: EINVAL.
+  Funktioniert als Prozess und als Kern-Modul (hybrid) gleich.
+xstd::names::await_name(names, name, dst_slot, timeout_ms)
+xlibc: int xernel_name_await(const char *name, uint64_t timeout_ms,
+       xernel_slot_t *out)  (<xernel/ipc.h>; -1 + errno ETIMEDOUT)
+init: names_await() — vfs, crashd und die Treiber werden so erwartet
+  (SERVICE_WAIT_MS = 120 s); das Grant-Kind wartet mit 10-s-Frist nach Uhr.
+xdriver::virtio::spin_until(timeout_ns, done): Spin bis done() oder Frist
+  (SPIN_LIMIT_NS = 1 s), ohne laufende Uhr Rueckfall aufs Zaehlen.
+
+Neustart-Test mit gefuelltem /data (xtask):
+  Daten-Platte 16 MiB (vorher 4). Nach Start 1 haengt add_ballast vier
+  Dateien /data/ballast0..3 (je 1000 KiB, Byte i von Datei k =
+  (i*7+k) & 0xff) an den Inhalt der aktiven Region und rechnet die
+  Pruefsumme neu — derselbe Weg wie simulate_torn_commit. libctest prueft
+  in Start 2 jedes Byte; xtask verlangt
+  "Bestand /data: 4 Ballast-Dateien, 4096000 Bytes, 4 unversehrt".
+
+Arm unter hvf — drei Fehler, gefunden beim Versuch, A1 dort nachzustellen:
+  1. Der Boot-Test endete per Semihosting (hlt #0xf000). Das gibt es unter
+     hvf nicht: die Instruktion ist dort unbekannt, der Kernel lief in eine
+     Panic-Schleife ("CPU exception: vector 4 EC 0x0 ... ELR ..."), der
+     Test lief in den Timeout. arch::exit nutzt jetzt PSCI SYSTEM_OFF
+     (hvc, QEMU virt); xtask liest das Urteil aus der Zeile
+     "[xernel] boot-test: ok" (PSCI traegt keinen Status) und verlangt sie
+     auf beiden Architekturen.
+  2. Leerlauf: auf Kern 1 war der virtuelle Timer abgelaufen (CNTV_CTL =
+     0x5), aber PPI 27 war weder anstehend noch aktiv (ICC_HPPIR1 = 1023).
+     hvf maskiert den Timer, wenn er ausloest, und gibt ihn erst frei, wenn
+     der Gast ihn neu stellt — der Interrupt ging verloren, wfi kehrte
+     sofort zurueck, Millionen Runden pro Sekunde. idle_once prueft jetzt
+     vor wfi gic::timer_expired() und behandelt den Tick dann selbst
+     (on_timer stellt den Timer neu).
+  3. Ende des Systems: der erste Kern hielt die Kernel-Sperre und hielt
+     an; jeder andere drehte darauf fuer immer. finished() geht jetzt
+     ueber stop_cpu(): Sperre frei, andere Kerne wecken, anhalten.
+     halt_forever schaltet auf Arm Timer und GIC-Prioritaetsmaske ab und
+     den Kern per PSCI CPU_OFF aus (wfi allein kehrte unter hvf zurueck).
+  Neu: arch::aarch64::power_off() und reset() (PSCI) — Grundlage fuer B11
+  (geordnetes Ausschalten), noch ohne Syscall.
+
+--- DER BEWEIS (cargo xtask run --test) ---
+
+x86 standard/hybrid/minimal, Arm hvf standard, Arm TCG standard/hybrid,
+XERNEL_CPUS=4 auf x86 und Arm hvf: alle
+
+    xtask: Start 2: Bestand /data: 4 Ballast-Dateien, 4096000 Bytes, 4 unversehrt
+    xtask: boot-test PASSED
+
+Arm unter hvf vorher (0.56-Stand mit Ballast):
+
+    [xernel] boot-test: ok
+    [xernel] PANIC: panicked at kernel/src/arch/aarch64/trap.rs:225:13:
+    CPU exception: vector 4 EC 0x0 ESR 0x2000000 FAR 0x50000000 ELR 0xffffffff80015948
+    Error: boot-test FAILED (timeout after 200 s — guest hung)
+
+Host-CPU des QEMU-Prozesses (hvf, 2 Kerne, je 5 Proben im Sekundenabstand):
+    System beendet, vorher:              197 %   (beide Kerne)
+    nur halt_forever repariert:           99 %   (Kern auf der Sperre)
+    + Sperre frei + PSCI CPU_OFF:          0 %
+    System laeuft, Go-Programm schlaeft:  98 %   vorher
+                                           0,7 % mit timer_expired in idle_once
+    (System beendet, 1 Kern statt 2, nur halt_forever repariert: 0 % —
+    der Rest lag am Zweitkern.)
+
+Gegenproben:
+  - A1: die alte Schleife (1000 Versuche) fuer vfs zurueck, Arm hvf mit
+    Ballast:
+        lookup("vfs"): FEHLT, ...
+        [xernel] boot-test: root exited with Some(1) — FAILED
+    (unter x86 TCG lief dieselbe Schleife durch — die Grenze haengt vom
+    Rechner ab, genau das war der Fehler.) Derselbe Lauf zeigt auch die
+    neue xtask-Pruefung: Error: boot-test FAILED (Start 2: "[xernel]
+    boot-test: ok" fehlt).
+  - Ballast: ein Byte in ballast2 verfaelscht:
+        [libctest] Bestand /data: 4 Ballast-Dateien, 4096000 Bytes, 3 unversehrt
+        Error: boot-test FAILED (qemu exit code Some(35), Start 2)
+  - libctest prueft AWAIT selbst: "vfs" kommt sofort, ein nie
+    registrierter Name liefert -1/ETIMEDOUT nach >= 40 ms und < 5 s.
+
+--- GRENZEN ---
+
+- Ein x86-hybrid-Lauf hing einmal (Timeout) und war danach in 11 Laeufen
+  nicht wieder zu sehen; der Log war ueberschrieben. Ursache unbekannt;
+  ob er mit dieser Phase zusammenhaengt, ist offen.
+- PSCI-Conduit fest hvc (QEMU virt ohne EL2/EL3-Firmware); auf echter
+  Hardware mit smc-Conduit oder ohne PSCI waere hvc undefiniert. Wie die
+  festen virt-Adressen: erst mit Device Tree zu loesen.
+- Der verlorene Timer-Interrupt unter hvf ist umgangen, nicht verstanden:
+  ob QEMU/hvf oder der Kernel (Reihenfolge Neu-Stellen/EOI) schuld ist,
+  bleibt offen. Die Umgehung ist harmlos (ein abgelaufener Timer wird
+  behandelt, wie sein Interrupt es getan haette).
+- Die Ballast-Pruefung deckt ~4 MB ab; die Grenzen des Speichers (1 MiB pro
+  Datei, alles im RAM, voller Neu-Schrieb) bleiben — das ist B6.
+- A4 (TCP-Timeouts), A5 (Go net.Listen) und B6-B13 sind nicht Teil dieser
+  Phase.
+
+--- BETEILIGTE DATEIEN ---
+
+Xernel/servers/names/src/lib.rs        AWAIT: Warter, Fristen, Erloesen bei REGISTER
+Xernel/libs/xstd/src/names.rs          OP_AWAIT, AWAIT_MAX, await_name
+Xernel/libs/xlibc/src/xernel.rs        xernel_name_await
+Xernel/libs/xlibc/include/xernel/ipc.h Deklaration
+Xernel/libs/xdriver/src/virtio.rs      spin_until, SPIN_LIMIT_NS; reset nach Uhr
+Xernel/servers/netstack/src/main.rs    Senden nach Uhr
+Xernel/userland/init/src/main.rs       names_await statt Versuche, Grant-Kind nach Uhr
+Xernel/userland/libctest/main.c        AWAIT-Pruefungen, Ballast-Pruefung, crashd nach Uhr
+Xernel/xtask/src/main.rs               16-MiB-Platte, add_ballast, Bestand-Pruefung,
+                                       PSCI-Ende, "boot-test: ok" Pflicht
+Xernel/kernel/src/arch/aarch64/mod.rs  PSCI (SYSTEM_OFF/RESET/CPU_OFF), halt_forever,
+                                       idle_once mit timer_expired
+Xernel/kernel/src/arch/aarch64/gic.rs  timer_expired
+Xernel/kernel/src/process.rs           stop_cpu, SYSTEM_DONE
+Xernel/kernel/src/syscall.rs           KERNEL_VERSION 0.57.0
+docs/book/src/{syscalls,xlibc,status}.md, AGENTS.md

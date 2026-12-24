@@ -235,13 +235,7 @@ impl Transport {
     /// Reset the device; it forgets queues and features.
     pub fn reset(&self) -> bool {
         self.set_status(0);
-        for _ in 0..1_000_000 {
-            if self.status() == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(SPIN_LIMIT_NS, || self.status() == 0)
     }
 
     pub fn num_queues(&self) -> u16 {
@@ -457,4 +451,31 @@ impl Queue {
 /// never pass, as before 0.53's polling counted iterations).
 pub fn now_ns() -> u64 {
     xstd::time::monotonic_ns().unwrap_or(0)
+}
+
+/// How long a device may take for a step it does at once in QEMU (reset,
+/// a transmit) before the driver gives up.
+pub const SPIN_LIMIT_NS: u64 = 1_000_000_000;
+
+/// Spin until `done()` holds or `timeout_ns` have passed. Until 0.57 such
+/// waits counted iterations (`for _ in 0..1_000_000`) — how long that is
+/// depends on the machine; under hardware virtualisation it was far too
+/// short. Without a running clock it falls back to counting.
+pub fn spin_until(timeout_ns: u64, mut done: impl FnMut() -> bool) -> bool {
+    let start = now_ns();
+    let mut spins = 0u64;
+    loop {
+        if done() {
+            return true;
+        }
+        spins += 1;
+        if start == 0 {
+            if spins >= 100_000_000 {
+                return false;
+            }
+        } else if spins % 1024 == 0 && now_ns().saturating_sub(start) >= timeout_ns {
+            return done();
+        }
+        core::hint::spin_loop();
+    }
 }

@@ -394,6 +394,36 @@ pub unsafe extern "C" fn xernel_name_lookup(name: *const c_char, out: *mut xerne
     }
 }
 
+/// Like [`xernel_name_lookup`], but wait (sleeping, no polling) until
+/// `name` is published, at most `timeout_ms` (since 0.57). `ETIMEDOUT` if
+/// it never came.
+#[no_mangle]
+pub unsafe extern "C" fn xernel_name_await(name: *const c_char, timeout_ms: u64, out: *mut xernel_slot_t) -> c_int {
+    if out.is_null() {
+        return fail(errno::EFAULT, -1);
+    }
+    // SAFETY: forwarded C contract.
+    let (n, ns) = match (unsafe { name_of(name) }, names()) {
+        (Ok(n), Ok(ns)) => (n, ns),
+        (Err(e), _) | (_, Err(e)) => return fail(e, -1),
+    };
+    let s = xernel_slot_alloc();
+    if s == NO_CAP {
+        return -1;
+    }
+    match xstd::names::await_name(ns, n, s, timeout_ms) {
+        Ok(()) => {
+            // SAFETY: checked non-null.
+            unsafe { *out = s };
+            0
+        }
+        Err(e) => {
+            xernel_slot_free(s);
+            fail(e as c_int, -1)
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn xernel_name_unregister(name: *const c_char) -> c_int {
     // SAFETY: forwarded C contract.

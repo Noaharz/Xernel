@@ -544,6 +544,8 @@ static int child_role(const char *role, int argc, char **argv) {
     return 99;
 }
 
+static uint64_t now_ns(void);
+
 static void test_native_api(void) {
     xernel_slot_t ep, found, child, cap, none;
 
@@ -558,6 +560,15 @@ static void test_native_api(void) {
     check(xernel_name_unregister("libctest.echo") == 0, "xernel_name_unregister");
     errno = 0;
     check(xernel_name_lookup("libctest.echo", &found) == -1 && errno == ENOENT, "nach unregister -> ENOENT");
+    /* Waiting for a name (0.57): there at once, or ETIMEDOUT after the limit. */
+    check(xernel_name_await("vfs", 1000, &found) == 0 && found != XERNEL_NO_CAP, "xernel_name_await(vfs) sofort");
+    xernel_slot_free(found);
+    uint64_t w0 = now_ns();
+    errno = 0;
+    int aw = xernel_name_await("libctest.niemals", 40, &found);
+    uint64_t waited = now_ns() - w0;
+    check(aw == -1 && errno == ETIMEDOUT && waited >= 40000000ull && waited < 5000000000ull,
+          "xernel_name_await ohne Anmeldung -> ETIMEDOUT nach dem Zeitlimit");
 
     /* Call/Reply: a child serves one call on our endpoint. */
     char *echo_env[] = {"LIBCTEST_ROLE=echo", 0};
@@ -619,7 +630,9 @@ static void test_native_api(void) {
      * parallel: the file can exist before its content does (the data lands
      * at fclose). Read until the report is complete. */
     int have_file = 0, saw_addr = 0, saw_version = 0, saw_kind = 0;
-    for (int i = 0; i < 2000 && !(saw_addr && saw_version && saw_kind); i++) {
+    /* Wait by the clock (10 s), not by a number of tries (0.57). */
+    uint64_t report_deadline = now_ns() + 10000000000ull;
+    while (!(saw_addr && saw_version && saw_kind) && now_ns() < report_deadline) {
         FILE *rep = fopen(path, "r");
         if (rep) {
             have_file = 1;
@@ -1012,15 +1025,12 @@ static void test_call_lifetime(void) {
              xernel_budget_split(XERNEL_BUDGET_SLOT, 1024, &budget) == 0 &&
              xernel_cap_grant(child, budget, XERNEL_BUDGET_SLOT) == 0 && xernel_resume(child) == 0;
     check(up, "Server-Kind mit eigenem Budget gestartet");
+    /* Since 0.57: sleep in the name service until the child registers. */
     found = XERNEL_NO_CAP;
-    for (int i = 0; i < 200 && found == XERNEL_NO_CAP; i++) {
-        if (xernel_name_lookup("libctest.dier", &found) != 0) {
-            found = XERNEL_NO_CAP;
-            struct timespec d = {0, 1000000};
-            nanosleep(&d, 0);
-        }
+    if (xernel_name_await("libctest.dier", 30000, &found) != 0) {
+        found = XERNEL_NO_CAP;
     }
-    check(found != XERNEL_NO_CAP, "Kind hat sich angemeldet");
+    check(found != XERNEL_NO_CAP, "Kind hat sich angemeldet (xernel_name_await)");
     dier_ep = found;
     pthread_t t;
     pthread_create(&t, 0, call_dier, 0);
@@ -1094,6 +1104,37 @@ static void test_persistence(void) {
     if (f) fclose(f);
     check(lines == boots, "eine Log-Zeile pro Start");
     printf("   [libctest] Startzaehler /data/boots: %d (Zeilen in /data/log/starts: %d)\n", boots, lines);
+
+    /* A full /data (since 0.57): between the boots xtask puts BALLAST_FILES
+     * files into the snapshot; byte i of file k is (i * 7 + k) & 0xff. The
+     * system must start with them and hand back every byte. */
+    enum { BALLAST_FILES = 4, BALLAST_BYTES = 1000 * 1024 };
+    int present = 0, intact = 0;
+    long total = 0;
+    static unsigned char buf[16384];
+    for (int k = 0; k < BALLAST_FILES; k++) {
+        char path[32];
+        snprintf(path, sizeof path, "/data/ballast%d", k);
+        f = fopen(path, "r");
+        if (!f) continue;
+        present++;
+        long off = 0;
+        int ok = 1;
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+            for (size_t i = 0; i < n; i++) {
+                if (buf[i] != (unsigned char)(((off + (long)i) * 7 + k) & 0xff)) ok = 0;
+            }
+            off += (long)n;
+        }
+        fclose(f);
+        total += off;
+        if (ok && off == BALLAST_BYTES) intact++;
+    }
+    if (present > 0) {
+        check(present == BALLAST_FILES && intact == BALLAST_FILES, "Ballast in /data vollstaendig und unversehrt");
+        printf("   [libctest] Bestand /data: %d Ballast-Dateien, %ld Bytes, %d unversehrt\n", present, total, intact);
+    }
 }
 
 /* Read exactly n bytes (or until EOF/error). */

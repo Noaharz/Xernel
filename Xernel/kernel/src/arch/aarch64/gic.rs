@@ -57,6 +57,15 @@ fn interval() -> u64 {
     freq() * TICK_NS / 1_000_000_000
 }
 
+/// The virtual timer is enabled, unmasked and its deadline has passed
+/// (CNTV_CTL_EL0: ENABLE, IMASK clear, ISTATUS).
+pub fn timer_expired() -> bool {
+    let ctl: u64;
+    // SAFETY: reading a system register.
+    unsafe { core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) ctl, options(nomem, nostack)) };
+    ctl & 0b111 == 0b101
+}
+
 fn arm_timer(deadline: u64) {
     // SAFETY: programming the EL1 virtual timer: absolute deadline + enable,
     // unmasked.

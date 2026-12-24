@@ -15,6 +15,13 @@ use crate::vfs::err;
 pub const OP_REGISTER: u64 = 1;
 pub const OP_LOOKUP: u64 = 2;
 pub const OP_UNREGISTER: u64 = 3;
+/// Like `LOOKUP`, but if the name is not there yet, wait until it is
+/// published or the time limit runs out (since 0.57). Payload: the time
+/// limit in milliseconds (8 bytes, little endian), then the name. Errors:
+/// `ETIMEDOUT`, `EBUSY` (too many waiters at once).
+pub const OP_AWAIT: u64 = 4;
+/// How many callers the server holds waiting at once.
+pub const AWAIT_MAX: usize = 16;
 
 /// Longest name (bytes). Names are opaque bytes; by convention short and
 /// lowercase, e.g. `"vfs"`.
@@ -44,6 +51,26 @@ pub fn register(names: u64, name: &[u8], cap_slot: u64) -> Result<(), Errno> {
 /// Fetch the cap published as `name` into `dst_slot` (must be free).
 pub fn lookup(names: u64, name: &[u8], dst_slot: u64) -> Result<(), Errno> {
     request(names, OP_LOOKUP, name, ipc::NO_CAP, dst_slot)
+}
+
+/// Wait until `name` is published (at most `timeout_ms`), then fetch its
+/// cap into `dst_slot` (must be free). The caller sleeps in the kernel
+/// meanwhile — no polling. This is how a program waits for a service it
+/// depends on, however long that service takes to start.
+pub fn await_name(names: u64, name: &[u8], dst_slot: u64, timeout_ms: u64) -> Result<(), Errno> {
+    if name.is_empty() || name.len() > NAME_MAX {
+        return Err(err::EINVAL);
+    }
+    let mut buf = [0u8; 8 + NAME_MAX];
+    buf[..8].copy_from_slice(&timeout_ms.to_le_bytes());
+    buf[8..8 + name.len()].copy_from_slice(name);
+    let mut m = Msg::with_data(OP_AWAIT, &buf[..8 + name.len()]);
+    ipc::call(names, &mut m, ipc::NO_CAP, dst_slot).map_err(|_| err::EIO)?;
+    match m.word as i64 {
+        0 => Ok(()),
+        e if e < 0 => Err(-e),
+        _ => Err(err::EIO),
+    }
 }
 
 /// Withdraw `name` (only its publisher may).

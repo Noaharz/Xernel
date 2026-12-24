@@ -1164,7 +1164,9 @@ fn granted_child() -> ! {
     print("\n");
     let mut va = 0u64;
     let mut mapped = false;
-    for _ in 0..200 {
+    // The parent grants right after the spawn; wait by time, not by tries.
+    let until = syscall3(SYS_CLOCK_NS, 0, 0, 0).saturating_add(10_000_000_000);
+    while syscall3(SYS_CLOCK_NS, 0, 0, 0) < until {
         if map_frame(GRANTED_FRAME_SLOT, &mut va) == 0 {
             mapped = true;
             break;
@@ -1804,6 +1806,12 @@ const SYS_IMAGE_FIND: u64 = 46;
 const NAMES_OP_REGISTER: u64 = 1;
 const NAMES_OP_LOOKUP: u64 = 2;
 const NAMES_OP_UNREGISTER: u64 = 3;
+/// `AWAIT` (since 0.57): a lookup that waits until the name is published.
+const NAMES_OP_AWAIT: u64 = 4;
+/// How long the root waits for a service to come up. Generous on purpose:
+/// a file server loads its whole disk before it publishes itself, and a
+/// slow (emulated) machine is no reason to fail a boot.
+const SERVICE_WAIT_MS: u64 = 120_000;
 
 /// `xabi::ipc::Msg`.
 #[repr(C)]
@@ -1898,14 +1906,27 @@ fn names_bench() -> bool {
 }
 
 /// Wait (yielding) until `name` is published.
-fn await_name(name: &[u8]) -> bool {
-    for _ in 0..1000 {
-        if names_call(NAMES_OP_LOOKUP, name, NO_CAP, NO_CAP) == 0 {
-            return true;
-        }
-        syscall3(SYS_YIELD, 0, 0, 0);
+/// Wait until `name` is published — sleeping in the name service's
+/// `AWAIT`, at most `SERVICE_WAIT_MS` — and fetch its cap into `recv_slot`.
+/// A fixed number of polling tries (before 0.57) failed whenever a service
+/// took longer to start, e.g. the file server with a full disk.
+fn names_await(name: &[u8], recv_slot: u64) -> i64 {
+    let mut m = Msg { word: NAMES_OP_AWAIT, badge: 0, len: (8 + name.len()) as u64, data: [0; 104] };
+    m.data[..8].copy_from_slice(&SERVICE_WAIT_MS.to_le_bytes());
+    m.data[8..8 + name.len()].copy_from_slice(name);
+    let r = syscall4(SYS_CALL, NAMES_ROOT_SLOT, core::ptr::addr_of_mut!(m) as u64, NO_CAP, recv_slot);
+    if r == u64::MAX {
+        return i64::MIN;
     }
-    false
+    m.word as i64
+}
+
+fn await_name(name: &[u8]) -> bool {
+    let r = names_await(name, NO_CAP);
+    if r != 0 {
+        print_line(&[b"   warte auf \"", name, b"\": FEHLER (", if r == -110 { b"Zeitlimit" } else { b"Namensdienst" }, b")\n"]);
+    }
+    r == 0
 }
 
 /// Start the name service and the file server as their own images. Images are
@@ -1948,14 +1969,7 @@ fn services_start() -> bool {
     // Budget moves: the split-off part must be gone from the root.
     let budget_moved = slot_empty(BUDGET_TMP_SLOT);
     // Wait until the file server has published itself.
-    let mut found = false;
-    for _ in 0..1000 {
-        if names_call(NAMES_OP_LOOKUP, b"vfs", NO_CAP, LOOKUP_SLOT) == 0 {
-            found = true;
-            break;
-        }
-        syscall3(SYS_YIELD, 0, 0, 0);
-    }
+    let found = names_await(b"vfs", LOOKUP_SLOT) == 0;
     // The rules, checked from outside:
     let untyped_send = ipc_send(EP_SLOT, 0, UNTYPED_SLOT);
     let missing = names_call(NAMES_OP_LOOKUP, b"gibtsnicht", NO_CAP, NO_CAP);

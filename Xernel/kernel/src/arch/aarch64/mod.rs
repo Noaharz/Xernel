@@ -528,6 +528,16 @@ pub fn set_tls(base: u64) {
 
 /// Let time pass once: unmask IRQs, wait for one, mask again.
 pub fn idle_once() {
+    // A virtual timer that has expired but whose interrupt never arrived
+    // keeps `wfi` from sleeping: the hypervisor sees the timer condition and
+    // returns at once. Under hvf this happened on secondary CPUs (hvf masks
+    // the timer when it fires and unmasks it only when the guest re-arms
+    // it; the PPI itself was lost) — one host core at 100 % while idle,
+    // until 0.57. Such a timer is handled here, as its interrupt would have.
+    if gic::timer_expired() {
+        gic::on_timer();
+        return;
+    }
     // SAFETY: the vector table and GIC are set up; an IRQ at EL1 only ticks.
     unsafe { core::arch::asm!("msr daifclr, #2", "wfi", "msr daifset, #2", options(nomem, nostack)) };
 }
@@ -539,21 +549,66 @@ pub unsafe fn switch_context(save_sp: *mut u64, next_sp: u64) {
     unsafe { trap::switch(save_sp, next_sp) }
 }
 
+/// Stop this CPU for good, without burning it. `wfi` ends as soon as an
+/// interrupt is *pending*, masked or not — and a masked one is never taken,
+/// so it stays pending. Until 0.57 this loop therefore spun at full speed
+/// once the next timer tick came (one host core at 100 % after every
+/// process had ended). Now the CPU switches its timer off, sets the GIC
+/// priority mask to 0 and asks the firmware to power it off (PSCI
+/// `CPU_OFF`) — under hvf even a quiet `wfi` returned at once. Only if the
+/// firmware refuses does it fall back to waiting.
 pub fn halt_forever() -> ! {
+    // SAFETY: masking IRQs, stopping this CPU's virtual timer and masking
+    // every priority at its GIC CPU interface only silence this CPU.
+    unsafe {
+        core::arch::asm!(
+            "msr daifset, #2",
+            "msr cntv_ctl_el0, xzr",
+            "msr S3_0_C4_C6_0, xzr", // ICC_PMR_EL1 = 0: nothing is signalled
+            "isb",
+            options(nomem, nostack)
+        );
+    }
+    psci(PSCI_CPU_OFF);
     loop {
-        // SAFETY: masking IRQs and waiting is always safe.
-        unsafe { core::arch::asm!("msr daifset, #2", "wfi", options(nomem, nostack)) };
+        // SAFETY: waiting for an interrupt that can no longer come.
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     }
 }
 
-/// End the machine. Under QEMU (`-semihosting`) the exit status reaches the
-/// host — 0 on success, 1 on failure; elsewhere this halts.
-pub fn exit(success: bool) -> ! {
-    let block: [u64; 2] = [0x20026, if success { 0 } else { 1 }]; // ADP_Stopped_ApplicationExit
-    // SAFETY: semihosting SYS_EXIT (0x18) reads the two-word block; without a
-    // debugger/semihosting host the HLT traps and we halt below.
+/// PSCI function ids (SMC Calling Convention, 32-bit calls).
+const PSCI_CPU_OFF: u64 = 0x8400_0002;
+const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
+
+/// Call the PSCI firmware interface. QEMU `virt` (without EL2/EL3
+/// firmware, also under hvf/KVM) answers on the `hvc` conduit; a firmware
+/// that does not returns, and the caller halts.
+fn psci(function: u64) {
+    // SAFETY: a PSCI call takes its id in x0 and clobbers x0-x3 at most;
+    // SYSTEM_OFF/RESET do not return when they work.
     unsafe {
-        core::arch::asm!("hlt #0xf000", in("x0") 0x18u64, in("x1") block.as_ptr(), options(nostack));
+        core::arch::asm!("hvc #0", inout("x0") function => _, out("x1") _, out("x2") _, out("x3") _, options(nostack));
     }
+}
+
+/// Switch the machine off (PSCI `SYSTEM_OFF`, since 0.57).
+pub fn power_off() -> ! {
+    psci(PSCI_SYSTEM_OFF);
     halt_forever()
+}
+
+/// Restart the machine (PSCI `SYSTEM_RESET`, since 0.57).
+pub fn reset() -> ! {
+    psci(PSCI_SYSTEM_RESET);
+    halt_forever()
+}
+
+/// End the machine. The verdict is the line the kernel printed before
+/// (`[xernel] boot-test: ok`); PSCI carries no status. Until 0.56 this used
+/// Arm semihosting, which hardware virtualisation (hvf, KVM) does not
+/// offer: the `hlt #0xf000` trapped as an unknown instruction and the
+/// kernel panicked in a loop instead of ending.
+pub fn exit(_success: bool) -> ! {
+    power_off()
 }
