@@ -1,5 +1,5 @@
 diff --git a/src/cmd/dist/build.go b/src/cmd/dist/build.go
-index 78d55bec..fd183c07 100644
+index 78d55be..fd183c0 100644
 --- a/src/cmd/dist/build.go
 +++ b/src/cmd/dist/build.go
 @@ -94,6 +94,7 @@ var okgoos = []string{
@@ -11,7 +11,7 @@ index 78d55bec..fd183c07 100644
  	"android",
  	"solaris",
 diff --git a/src/cmd/internal/obj/x86/asm6.go b/src/cmd/internal/obj/x86/asm6.go
-index 89b64f4e..e84dbe6c 100644
+index 89b64f4..e84dbe6 100644
 --- a/src/cmd/internal/obj/x86/asm6.go
 +++ b/src/cmd/internal/obj/x86/asm6.go
 @@ -2564,7 +2564,8 @@ func prefixof(ctxt *obj.Link, a *obj.Addr) int {
@@ -25,7 +25,7 @@ index 89b64f4e..e84dbe6c 100644
  
  			case objabi.Hdarwin:
 diff --git a/src/cmd/internal/objabi/head.go b/src/cmd/internal/objabi/head.go
-index 3109b5cb..912233b8 100644
+index 3109b5c..912233b 100644
 --- a/src/cmd/internal/objabi/head.go
 +++ b/src/cmd/internal/objabi/head.go
 @@ -49,6 +49,7 @@ const (
@@ -55,7 +55,7 @@ index 3109b5cb..912233b8 100644
  	return fmt.Sprintf("HeadType(%d)", h)
  }
 diff --git a/src/cmd/link/internal/amd64/obj.go b/src/cmd/link/internal/amd64/obj.go
-index 3a6141b9..50c8443e 100644
+index 3a6141b..50c8443 100644
 --- a/src/cmd/link/internal/amd64/obj.go
 +++ b/src/cmd/link/internal/amd64/obj.go
 @@ -118,6 +118,17 @@ func archinit(ctxt *ld.Link) {
@@ -77,7 +77,7 @@ index 3a6141b9..50c8443e 100644
  		// ld.HEADR, ld.FlagTextAddr, ld.FlagRound are set in ld.Peinit
  		return
 diff --git a/src/cmd/link/internal/arm64/obj.go b/src/cmd/link/internal/arm64/obj.go
-index 3d358155..d1c78ed1 100644
+index 3d35815..d1c78ed 100644
 --- a/src/cmd/link/internal/arm64/obj.go
 +++ b/src/cmd/link/internal/arm64/obj.go
 @@ -106,6 +106,17 @@ func archinit(ctxt *ld.Link) {
@@ -99,7 +99,7 @@ index 3d358155..d1c78ed1 100644
  		ld.HEADR = ld.INITIAL_MACHO_HEADR
  		if *ld.FlagRound == -1 {
 diff --git a/src/cmd/link/internal/ld/asmb.go b/src/cmd/link/internal/ld/asmb.go
-index 2088e13b..ae499502 100644
+index 2088e13..ae49950 100644
 --- a/src/cmd/link/internal/ld/asmb.go
 +++ b/src/cmd/link/internal/ld/asmb.go
 @@ -111,7 +111,8 @@ func asmb2(ctxt *Link) {
@@ -113,7 +113,7 @@ index 2088e13b..ae499502 100644
  	}
  
 diff --git a/src/cmd/link/internal/ld/sym.go b/src/cmd/link/internal/ld/sym.go
-index 6ae11060..01446329 100644
+index 6ae1106..0144632 100644
 --- a/src/cmd/link/internal/ld/sym.go
 +++ b/src/cmd/link/internal/ld/sym.go
 @@ -83,7 +83,8 @@ func (ctxt *Link) computeTLSOffset() {
@@ -128,7 +128,7 @@ index 6ae11060..01446329 100644
  		 * Translate 0(FS) and 8(FS) into -16(FS) and -8(FS).
 diff --git a/src/crypto/internal/sysrand/rand_xernel.go b/src/crypto/internal/sysrand/rand_xernel.go
 new file mode 100644
-index 00000000..30393f75
+index 0000000..30393f7
 --- /dev/null
 +++ b/src/crypto/internal/sysrand/rand_xernel.go
 @@ -0,0 +1,13 @@
@@ -146,7 +146,7 @@ index 00000000..30393f75
 +	return syscall.RandomGet(b)
 +}
 diff --git a/src/crypto/x509/root_unix.go b/src/crypto/x509/root_unix.go
-index 3f84b55f..a7e20542 100644
+index 3f84b55..a7e2054 100644
 --- a/src/crypto/x509/root_unix.go
 +++ b/src/crypto/x509/root_unix.go
 @@ -2,7 +2,7 @@
@@ -159,7 +159,7 @@ index 3f84b55f..a7e20542 100644
  package x509
  
 diff --git a/src/internal/filepathlite/path_unix.go b/src/internal/filepathlite/path_unix.go
-index e31f1ae7..5274e5a6 100644
+index e31f1ae..5274e5a 100644
 --- a/src/internal/filepathlite/path_unix.go
 +++ b/src/internal/filepathlite/path_unix.go
 @@ -2,7 +2,7 @@
@@ -172,7 +172,7 @@ index e31f1ae7..5274e5a6 100644
  package filepathlite
  
 diff --git a/src/internal/goos/zgoos_aix.go b/src/internal/goos/zgoos_aix.go
-index 24e05c93..fde70b75 100644
+index 24e05c9..fde70b7 100644
 --- a/src/internal/goos/zgoos_aix.go
 +++ b/src/internal/goos/zgoos_aix.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -183,7 +183,7 @@ index 24e05c93..fde70b75 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_android.go b/src/internal/goos/zgoos_android.go
-index 3c4a3185..22e80b72 100644
+index 3c4a318..22e80b7 100644
 --- a/src/internal/goos/zgoos_android.go
 +++ b/src/internal/goos/zgoos_android.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -194,7 +194,7 @@ index 3c4a3185..22e80b72 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_darwin.go b/src/internal/goos/zgoos_darwin.go
-index 10b14998..61e0226c 100644
+index 10b1499..61e0226 100644
 --- a/src/internal/goos/zgoos_darwin.go
 +++ b/src/internal/goos/zgoos_darwin.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -205,7 +205,7 @@ index 10b14998..61e0226c 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_dragonfly.go b/src/internal/goos/zgoos_dragonfly.go
-index b92d1269..271fea20 100644
+index b92d126..271fea2 100644
 --- a/src/internal/goos/zgoos_dragonfly.go
 +++ b/src/internal/goos/zgoos_dragonfly.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -216,7 +216,7 @@ index b92d1269..271fea20 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_freebsd.go b/src/internal/goos/zgoos_freebsd.go
-index f547591a..321a8b47 100644
+index f547591..321a8b4 100644
 --- a/src/internal/goos/zgoos_freebsd.go
 +++ b/src/internal/goos/zgoos_freebsd.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -227,7 +227,7 @@ index f547591a..321a8b47 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_hurd.go b/src/internal/goos/zgoos_hurd.go
-index 1189d65d..ad4f8457 100644
+index 1189d65..ad4f845 100644
 --- a/src/internal/goos/zgoos_hurd.go
 +++ b/src/internal/goos/zgoos_hurd.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -238,7 +238,7 @@ index 1189d65d..ad4f8457 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_illumos.go b/src/internal/goos/zgoos_illumos.go
-index 4f025408..97bc73ba 100644
+index 4f02540..97bc73b 100644
 --- a/src/internal/goos/zgoos_illumos.go
 +++ b/src/internal/goos/zgoos_illumos.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -249,7 +249,7 @@ index 4f025408..97bc73ba 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_ios.go b/src/internal/goos/zgoos_ios.go
-index 02f3586f..d012ba2a 100644
+index 02f3586..d012ba2 100644
 --- a/src/internal/goos/zgoos_ios.go
 +++ b/src/internal/goos/zgoos_ios.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -260,7 +260,7 @@ index 02f3586f..d012ba2a 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_js.go b/src/internal/goos/zgoos_js.go
-index 48187418..866836bf 100644
+index 4818741..866836b 100644
 --- a/src/internal/goos/zgoos_js.go
 +++ b/src/internal/goos/zgoos_js.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -271,7 +271,7 @@ index 48187418..866836bf 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_linux.go b/src/internal/goos/zgoos_linux.go
-index 6f4d4e07..769484c4 100644
+index 6f4d4e0..769484c 100644
 --- a/src/internal/goos/zgoos_linux.go
 +++ b/src/internal/goos/zgoos_linux.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -282,7 +282,7 @@ index 6f4d4e07..769484c4 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_netbsd.go b/src/internal/goos/zgoos_netbsd.go
-index 948603df..3d8c3a43 100644
+index 948603d..3d8c3a4 100644
 --- a/src/internal/goos/zgoos_netbsd.go
 +++ b/src/internal/goos/zgoos_netbsd.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -293,7 +293,7 @@ index 948603df..3d8c3a43 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_openbsd.go b/src/internal/goos/zgoos_openbsd.go
-index f4b20145..9a91a04b 100644
+index f4b2014..9a91a04 100644
 --- a/src/internal/goos/zgoos_openbsd.go
 +++ b/src/internal/goos/zgoos_openbsd.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 1
@@ -304,7 +304,7 @@ index f4b20145..9a91a04b 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_plan9.go b/src/internal/goos/zgoos_plan9.go
-index 95572dff..b2995013 100644
+index 95572df..b299501 100644
 --- a/src/internal/goos/zgoos_plan9.go
 +++ b/src/internal/goos/zgoos_plan9.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -315,7 +315,7 @@ index 95572dff..b2995013 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_solaris.go b/src/internal/goos/zgoos_solaris.go
-index c7058260..bd1a651b 100644
+index c705826..bd1a651 100644
 --- a/src/internal/goos/zgoos_solaris.go
 +++ b/src/internal/goos/zgoos_solaris.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -326,7 +326,7 @@ index c7058260..bd1a651b 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_wasip1.go b/src/internal/goos/zgoos_wasip1.go
-index ae35eeba..bb0a095c 100644
+index ae35eeb..bb0a095 100644
 --- a/src/internal/goos/zgoos_wasip1.go
 +++ b/src/internal/goos/zgoos_wasip1.go
 @@ -1,6 +1,6 @@
@@ -345,7 +345,7 @@ index ae35eeba..bb0a095c 100644
  const IsWindows = 0
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_windows.go b/src/internal/goos/zgoos_windows.go
-index f89f4cf8..a54ad3b4 100644
+index f89f4cf..a54ad3b 100644
 --- a/src/internal/goos/zgoos_windows.go
 +++ b/src/internal/goos/zgoos_windows.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -357,7 +357,7 @@ index f89f4cf8..a54ad3b4 100644
  const IsZos = 0
 diff --git a/src/internal/goos/zgoos_xernel.go b/src/internal/goos/zgoos_xernel.go
 new file mode 100644
-index 00000000..49ca0337
+index 0000000..49ca033
 --- /dev/null
 +++ b/src/internal/goos/zgoos_xernel.go
 @@ -0,0 +1,27 @@
@@ -389,7 +389,7 @@ index 00000000..49ca0337
 +const IsWindows = 0
 +const IsZos = 0
 diff --git a/src/internal/goos/zgoos_zos.go b/src/internal/goos/zgoos_zos.go
-index 29fb0f8b..5c6066b1 100644
+index 29fb0f8..5c6066b 100644
 --- a/src/internal/goos/zgoos_zos.go
 +++ b/src/internal/goos/zgoos_zos.go
 @@ -22,5 +22,6 @@ const IsOpenbsd = 0
@@ -400,7 +400,7 @@ index 29fb0f8b..5c6066b1 100644
  const IsWindows = 0
  const IsZos = 1
 diff --git a/src/internal/platform/zosarch.go b/src/internal/platform/zosarch.go
-index ec6368e8..6cbd1c5d 100644
+index ec6368e..6cbd1c5 100644
 --- a/src/internal/platform/zosarch.go
 +++ b/src/internal/platform/zosarch.go
 @@ -54,6 +54,8 @@ var List = []OSArch{
@@ -422,7 +422,7 @@ index ec6368e8..6cbd1c5d 100644
  	{"windows", "amd64"}:   {CgoSupported: true, FirstClass: true},
  	{"windows", "arm64"}:   {CgoSupported: true},
 diff --git a/src/internal/poll/errno_unix.go b/src/internal/poll/errno_unix.go
-index d1a18abd..a2de4607 100644
+index d1a18ab..a2de460 100644
 --- a/src/internal/poll/errno_unix.go
 +++ b/src/internal/poll/errno_unix.go
 @@ -2,7 +2,7 @@
@@ -435,7 +435,7 @@ index d1a18abd..a2de4607 100644
  package poll
  
 diff --git a/src/internal/poll/fd_fsync_posix.go b/src/internal/poll/fd_fsync_posix.go
-index 469ca75b..268ace08 100644
+index 469ca75..268ace0 100644
 --- a/src/internal/poll/fd_fsync_posix.go
 +++ b/src/internal/poll/fd_fsync_posix.go
 @@ -2,7 +2,7 @@
@@ -448,7 +448,7 @@ index 469ca75b..268ace08 100644
  package poll
  
 diff --git a/src/internal/poll/fd_poll_runtime.go b/src/internal/poll/fd_poll_runtime.go
-index 2aef1124..3d7bc636 100644
+index 2aef112..3d7bc63 100644
 --- a/src/internal/poll/fd_poll_runtime.go
 +++ b/src/internal/poll/fd_poll_runtime.go
 @@ -2,7 +2,7 @@
@@ -461,7 +461,7 @@ index 2aef1124..3d7bc636 100644
  package poll
  
 diff --git a/src/internal/poll/fd_posix.go b/src/internal/poll/fd_posix.go
-index 12f13864..576b6716 100644
+index 12f1386..576b671 100644
 --- a/src/internal/poll/fd_posix.go
 +++ b/src/internal/poll/fd_posix.go
 @@ -2,7 +2,7 @@
@@ -474,7 +474,7 @@ index 12f13864..576b6716 100644
  package poll
  
 diff --git a/src/internal/poll/fd_unix.go b/src/internal/poll/fd_unix.go
-index bebf01a8..c15f93de 100644
+index bebf01a..c15f93d 100644
 --- a/src/internal/poll/fd_unix.go
 +++ b/src/internal/poll/fd_unix.go
 @@ -2,7 +2,7 @@
@@ -488,7 +488,7 @@ index bebf01a8..c15f93de 100644
  
 diff --git a/src/internal/poll/fd_xernel.go b/src/internal/poll/fd_xernel.go
 new file mode 100644
-index 00000000..4f83d287
+index 0000000..4f83d28
 --- /dev/null
 +++ b/src/internal/poll/fd_xernel.go
 @@ -0,0 +1,236 @@
@@ -729,7 +729,7 @@ index 00000000..4f83d287
 +	}
 +}
 diff --git a/src/internal/poll/fstatat_unix.go b/src/internal/poll/fstatat_unix.go
-index cde8551a..69c60121 100644
+index cde8551..69c6012 100644
 --- a/src/internal/poll/fstatat_unix.go
 +++ b/src/internal/poll/fstatat_unix.go
 @@ -2,7 +2,7 @@
@@ -742,7 +742,7 @@ index cde8551a..69c60121 100644
  package poll
  
 diff --git a/src/internal/poll/hook_unix.go b/src/internal/poll/hook_unix.go
-index b3f4f9eb..21b4e3f8 100644
+index b3f4f9e..21b4e3f 100644
 --- a/src/internal/poll/hook_unix.go
 +++ b/src/internal/poll/hook_unix.go
 @@ -2,7 +2,7 @@
@@ -755,7 +755,7 @@ index b3f4f9eb..21b4e3f8 100644
  package poll
  
 diff --git a/src/internal/poll/sys_cloexec.go b/src/internal/poll/sys_cloexec.go
-index 2c5da7d3..da5f9eaf 100644
+index 2c5da7d..da5f9ea 100644
 --- a/src/internal/poll/sys_cloexec.go
 +++ b/src/internal/poll/sys_cloexec.go
 @@ -5,7 +5,7 @@
@@ -768,7 +768,7 @@ index 2c5da7d3..da5f9eaf 100644
  package poll
  
 diff --git a/src/internal/syscall/unix/at_wasip1.go b/src/internal/syscall/unix/at_wasip1.go
-index dfbb365f..89069b2f 100644
+index dfbb365..89069b2 100644
 --- a/src/internal/syscall/unix/at_wasip1.go
 +++ b/src/internal/syscall/unix/at_wasip1.go
 @@ -2,7 +2,7 @@
@@ -782,7 +782,7 @@ index dfbb365f..89069b2f 100644
  
 diff --git a/src/internal/syscall/unix/at_xernel.go b/src/internal/syscall/unix/at_xernel.go
 new file mode 100644
-index 00000000..b72b806b
+index 0000000..b72b806
 --- /dev/null
 +++ b/src/internal/syscall/unix/at_xernel.go
 @@ -0,0 +1,175 @@
@@ -962,7 +962,7 @@ index 00000000..b72b806b
 +	return errno
 +}
 diff --git a/src/internal/syscall/unix/constants.go b/src/internal/syscall/unix/constants.go
-index 6a78dda7..13145a1b 100644
+index 6a78dda..13145a1 100644
 --- a/src/internal/syscall/unix/constants.go
 +++ b/src/internal/syscall/unix/constants.go
 @@ -2,7 +2,7 @@
@@ -975,7 +975,7 @@ index 6a78dda7..13145a1b 100644
  package unix
  
 diff --git a/src/internal/syscall/unix/fcntl_wasip1.go b/src/internal/syscall/unix/fcntl_wasip1.go
-index e70cd74b..9a4ba2e1 100644
+index e70cd74..9a4ba2e 100644
 --- a/src/internal/syscall/unix/fcntl_wasip1.go
 +++ b/src/internal/syscall/unix/fcntl_wasip1.go
 @@ -2,7 +2,7 @@
@@ -989,7 +989,7 @@ index e70cd74b..9a4ba2e1 100644
  
 diff --git a/src/internal/syscall/unix/fcntl_xernel.go b/src/internal/syscall/unix/fcntl_xernel.go
 new file mode 100644
-index 00000000..46040d43
+index 0000000..46040d4
 --- /dev/null
 +++ b/src/internal/syscall/unix/fcntl_xernel.go
 @@ -0,0 +1,15 @@
@@ -1009,7 +1009,7 @@ index 00000000..46040d43
 +	return 0, syscall.ENOSYS
 +}
 diff --git a/src/internal/syscall/unix/net_wasip1.go b/src/internal/syscall/unix/net_wasip1.go
-index 8a60e8f7..0b4035a6 100644
+index 8a60e8f..0b4035a 100644
 --- a/src/internal/syscall/unix/net_wasip1.go
 +++ b/src/internal/syscall/unix/net_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1023,7 +1023,7 @@ index 8a60e8f7..0b4035a6 100644
  
 diff --git a/src/internal/syscall/unix/net_xernel.go b/src/internal/syscall/unix/net_xernel.go
 new file mode 100644
-index 00000000..52f33b2a
+index 0000000..52f33b2
 --- /dev/null
 +++ b/src/internal/syscall/unix/net_xernel.go
 @@ -0,0 +1,42 @@
@@ -1070,7 +1070,7 @@ index 00000000..52f33b2a
 +	return 0, 0, 0, syscall.ENOSYS
 +}
 diff --git a/src/internal/syscall/unix/nofollow_posix.go b/src/internal/syscall/unix/nofollow_posix.go
-index 3a5e0af0..c22108b1 100644
+index 3a5e0af..c22108b 100644
 --- a/src/internal/syscall/unix/nofollow_posix.go
 +++ b/src/internal/syscall/unix/nofollow_posix.go
 @@ -2,7 +2,7 @@
@@ -1083,7 +1083,7 @@ index 3a5e0af0..c22108b1 100644
  package unix
  
 diff --git a/src/internal/syscall/unix/nonblocking_wasip1.go b/src/internal/syscall/unix/nonblocking_wasip1.go
-index 5b2b53bf..89fc3e8a 100644
+index 5b2b53b..89fc3e8 100644
 --- a/src/internal/syscall/unix/nonblocking_wasip1.go
 +++ b/src/internal/syscall/unix/nonblocking_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1097,7 +1097,7 @@ index 5b2b53bf..89fc3e8a 100644
  
 diff --git a/src/internal/syscall/unix/nonblocking_xernel.go b/src/internal/syscall/unix/nonblocking_xernel.go
 new file mode 100644
-index 00000000..0b4ea4f6
+index 0000000..0b4ea4f
 --- /dev/null
 +++ b/src/internal/syscall/unix/nonblocking_xernel.go
 @@ -0,0 +1,29 @@
@@ -1131,7 +1131,7 @@ index 00000000..0b4ea4f6
 +//go:linkname fd_fdstat_get_flags syscall.fd_fdstat_get_flags
 +func fd_fdstat_get_flags(fd int) (uint32, error)
 diff --git a/src/internal/syscall/unix/utimes.go b/src/internal/syscall/unix/utimes.go
-index 332a4b69..a5789036 100644
+index 332a4b6..a578903 100644
 --- a/src/internal/syscall/unix/utimes.go
 +++ b/src/internal/syscall/unix/utimes.go
 @@ -2,7 +2,7 @@
@@ -1144,7 +1144,7 @@ index 332a4b69..a5789036 100644
  package unix
  
 diff --git a/src/internal/syscall/unix/utimes_wasip1.go b/src/internal/syscall/unix/utimes_wasip1.go
-index a0711b0c..1c2b9444 100644
+index a0711b0..1c2b944 100644
 --- a/src/internal/syscall/unix/utimes_wasip1.go
 +++ b/src/internal/syscall/unix/utimes_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1158,7 +1158,7 @@ index a0711b0c..1c2b9444 100644
  
 diff --git a/src/internal/syscall/unix/utimes_xernel.go b/src/internal/syscall/unix/utimes_xernel.go
 new file mode 100644
-index 00000000..14c01968
+index 0000000..14c0196
 --- /dev/null
 +++ b/src/internal/syscall/unix/utimes_xernel.go
 @@ -0,0 +1,40 @@
@@ -1203,7 +1203,7 @@ index 00000000..14c01968
 +	return errnoErr(errno)
 +}
 diff --git a/src/internal/syslist/syslist.go b/src/internal/syslist/syslist.go
-index 2349b6ea..4e9d8377 100644
+index 2349b6e..4e9d837 100644
 --- a/src/internal/syslist/syslist.go
 +++ b/src/internal/syslist/syslist.go
 @@ -31,6 +31,7 @@ var KnownOS = map[string]bool{
@@ -1215,7 +1215,7 @@ index 2349b6ea..4e9d8377 100644
  	"zos":       true,
  }
 diff --git a/src/internal/testenv/testenv_notunix.go b/src/internal/testenv/testenv_notunix.go
-index a7df5f5d..ceed3df9 100644
+index a7df5f5..ceed3df 100644
 --- a/src/internal/testenv/testenv_notunix.go
 +++ b/src/internal/testenv/testenv_notunix.go
 @@ -2,7 +2,7 @@
@@ -1228,7 +1228,7 @@ index a7df5f5d..ceed3df9 100644
  package testenv
  
 diff --git a/src/mime/type_unix.go b/src/mime/type_unix.go
-index 90414c1a..2b937396 100644
+index 90414c1..2b93739 100644
 --- a/src/mime/type_unix.go
 +++ b/src/mime/type_unix.go
 @@ -2,7 +2,7 @@
@@ -1241,7 +1241,7 @@ index 90414c1a..2b937396 100644
  package mime
  
 diff --git a/src/net/cgo_stub.go b/src/net/cgo_stub.go
-index 640f5a4f..6a73108c 100644
+index 640f5a4..6a73108 100644
 --- a/src/net/cgo_stub.go
 +++ b/src/net/cgo_stub.go
 @@ -9,7 +9,7 @@
@@ -1254,7 +1254,7 @@ index 640f5a4f..6a73108c 100644
  package net
  
 diff --git a/src/net/conf.go b/src/net/conf.go
-index 92c5618d..8a180e43 100644
+index 92c5618..8a180e4 100644
 --- a/src/net/conf.go
 +++ b/src/net/conf.go
 @@ -140,7 +140,7 @@ func initConfVal() {
@@ -1267,7 +1267,7 @@ index 92c5618d..8a180e43 100644
  	}
  
 diff --git a/src/net/error_posix.go b/src/net/error_posix.go
-index 84f80440..be31b044 100644
+index 84f8044..be31b04 100644
 --- a/src/net/error_posix.go
 +++ b/src/net/error_posix.go
 @@ -2,7 +2,7 @@
@@ -1280,7 +1280,7 @@ index 84f80440..be31b044 100644
  package net
  
 diff --git a/src/net/error_unix.go b/src/net/error_unix.go
-index d6948670..1198b64c 100644
+index d694867..1198b64 100644
 --- a/src/net/error_unix.go
 +++ b/src/net/error_unix.go
 @@ -2,7 +2,7 @@
@@ -1293,7 +1293,7 @@ index d6948670..1198b64c 100644
  package net
  
 diff --git a/src/net/fd_fake.go b/src/net/fd_fake.go
-index 946805ab..147722f5 100644
+index 946805a..147722f 100644
 --- a/src/net/fd_fake.go
 +++ b/src/net/fd_fake.go
 @@ -2,7 +2,7 @@
@@ -1306,7 +1306,7 @@ index 946805ab..147722f5 100644
  package net
  
 diff --git a/src/net/fd_wasip1.go b/src/net/fd_wasip1.go
-index d50effc0..c2042e35 100644
+index d50effc..c2042e3 100644
 --- a/src/net/fd_wasip1.go
 +++ b/src/net/fd_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1320,7 +1320,7 @@ index d50effc0..c2042e35 100644
  
 diff --git a/src/net/fd_xernel.go b/src/net/fd_xernel.go
 new file mode 100644
-index 00000000..66229d9f
+index 0000000..66229d9
 --- /dev/null
 +++ b/src/net/fd_xernel.go
 @@ -0,0 +1,23 @@
@@ -1348,7 +1348,7 @@ index 00000000..66229d9f
 +	return fd.shutdown(syscall.SHUT_WR)
 +}
 diff --git a/src/net/file_wasip1.go b/src/net/file_wasip1.go
-index a3624efb..ebae422a 100644
+index a3624ef..ebae422 100644
 --- a/src/net/file_wasip1.go
 +++ b/src/net/file_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1362,7 +1362,7 @@ index a3624efb..ebae422a 100644
  
 diff --git a/src/net/file_xernel.go b/src/net/file_xernel.go
 new file mode 100644
-index 00000000..3394ff01
+index 0000000..3394ff0
 --- /dev/null
 +++ b/src/net/file_xernel.go
 @@ -0,0 +1,100 @@
@@ -1467,7 +1467,7 @@ index 00000000..3394ff01
 +//go:linkname fd_fdstat_get_type syscall.fd_fdstat_get_type
 +func fd_fdstat_get_type(fd int) (uint8, error)
 diff --git a/src/net/hook_unix.go b/src/net/hook_unix.go
-index 69b37559..076cf892 100644
+index 69b3755..076cf89 100644
 --- a/src/net/hook_unix.go
 +++ b/src/net/hook_unix.go
 @@ -2,7 +2,7 @@
@@ -1480,7 +1480,7 @@ index 69b37559..076cf892 100644
  package net
  
 diff --git a/src/net/http/transport_default_wasm.go b/src/net/http/transport_default_wasm.go
-index 3946812d..cdedd9f5 100644
+index 3946812..cdedd9f 100644
 --- a/src/net/http/transport_default_wasm.go
 +++ b/src/net/http/transport_default_wasm.go
 @@ -2,7 +2,7 @@
@@ -1493,7 +1493,7 @@ index 3946812d..cdedd9f5 100644
  package http
  
 diff --git a/src/net/interface_stub.go b/src/net/interface_stub.go
-index 4c280c6f..c07dfbbb 100644
+index 4c280c6..c07dfbb 100644
 --- a/src/net/interface_stub.go
 +++ b/src/net/interface_stub.go
 @@ -2,7 +2,7 @@
@@ -1506,7 +1506,7 @@ index 4c280c6f..c07dfbbb 100644
  package net
  
 diff --git a/src/net/internal/socktest/switch_unix.go b/src/net/internal/socktest/switch_unix.go
-index ff928776..34564a0a 100644
+index ff92877..34564a0 100644
 --- a/src/net/internal/socktest/switch_unix.go
 +++ b/src/net/internal/socktest/switch_unix.go
 @@ -2,7 +2,7 @@
@@ -1519,7 +1519,7 @@ index ff928776..34564a0a 100644
  package socktest
  
 diff --git a/src/net/internal/socktest/sys_unix.go b/src/net/internal/socktest/sys_unix.go
-index 3eef26c7..7b6956bb 100644
+index 3eef26c..7b6956b 100644
 --- a/src/net/internal/socktest/sys_unix.go
 +++ b/src/net/internal/socktest/sys_unix.go
 @@ -2,7 +2,7 @@
@@ -1532,7 +1532,7 @@ index 3eef26c7..7b6956bb 100644
  package socktest
  
 diff --git a/src/net/iprawsock_posix.go b/src/net/iprawsock_posix.go
-index b25cb648..f650945c 100644
+index b25cb64..f650945 100644
 --- a/src/net/iprawsock_posix.go
 +++ b/src/net/iprawsock_posix.go
 @@ -2,7 +2,7 @@
@@ -1545,7 +1545,7 @@ index b25cb648..f650945c 100644
  package net
  
 diff --git a/src/net/ipsock_posix.go b/src/net/ipsock_posix.go
-index 1d5e8ef2..afd0f2f4 100644
+index 1d5e8ef..afd0f2f 100644
 --- a/src/net/ipsock_posix.go
 +++ b/src/net/ipsock_posix.go
 @@ -2,7 +2,7 @@
@@ -1576,7 +1576,7 @@ index 1d5e8ef2..afd0f2f4 100644
  			raddr = raddr.toLocal(net)
  		}
 diff --git a/src/net/lookup_unix.go b/src/net/lookup_unix.go
-index 86108939..7cbd36cf 100644
+index 8610893..7cbd36c 100644
 --- a/src/net/lookup_unix.go
 +++ b/src/net/lookup_unix.go
 @@ -2,7 +2,7 @@
@@ -1589,7 +1589,7 @@ index 86108939..7cbd36cf 100644
  package net
  
 diff --git a/src/net/net_fake.go b/src/net/net_fake.go
-index cc35d90a..4c1441fb 100644
+index cc35d90..67185a9 100644
 --- a/src/net/net_fake.go
 +++ b/src/net/net_fake.go
 @@ -5,7 +5,7 @@
@@ -1601,8 +1601,30 @@ index cc35d90a..4c1441fb 100644
  
  package net
  
+@@ -14,6 +14,7 @@ import (
+ 	"errors"
+ 	"io"
+ 	"os"
++	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+ 	"syscall"
+@@ -43,6 +44,13 @@ func fakeAddr(sa sockaddr) fakeSockAddr {
+ // socket returns a network file descriptor that is ready for
+ // I/O using the fake network.
+ func socket(ctx context.Context, net string, family, sotype, proto int, ipv6only bool, laddr, raddr sockaddr, ctrlCtxFn func(context.Context, string, string, syscall.RawConn) error) (*netFD, error) {
++	// Xernel has a real network (the "net" service), but Go does not use
++	// it yet. The fake in-process network would let Listen succeed and
++	// Dial reach only this process — a server that looks up and is not.
++	// Until Go speaks to the net service, every socket fails clearly.
++	if runtime.GOOS == "xernel" {
++		return nil, os.NewSyscallError("socket", syscall.ENOSYS)
++	}
+ 	if raddr != nil && ctrlCtxFn != nil {
+ 		return nil, os.NewSyscallError("socket", syscall.ENOTSUP)
+ 	}
 diff --git a/src/net/port_unix.go b/src/net/port_unix.go
-index df73dbab..47842d22 100644
+index df73dba..47842d2 100644
 --- a/src/net/port_unix.go
 +++ b/src/net/port_unix.go
 @@ -2,7 +2,7 @@
@@ -1615,7 +1637,7 @@ index df73dbab..47842d22 100644
  // Read system port mappings from /etc/services
  
 diff --git a/src/net/rlimit_unix.go b/src/net/rlimit_unix.go
-index 0094756e..c60f419b 100644
+index 0094756..c60f419 100644
 --- a/src/net/rlimit_unix.go
 +++ b/src/net/rlimit_unix.go
 @@ -2,7 +2,7 @@
@@ -1628,7 +1650,7 @@ index 0094756e..c60f419b 100644
  package net
  
 diff --git a/src/net/sock_stub.go b/src/net/sock_stub.go
-index fd86fa92..2e51de63 100644
+index fd86fa9..2e51de6 100644
 --- a/src/net/sock_stub.go
 +++ b/src/net/sock_stub.go
 @@ -2,7 +2,7 @@
@@ -1641,7 +1663,7 @@ index fd86fa92..2e51de63 100644
  package net
  
 diff --git a/src/net/sockaddr_posix.go b/src/net/sockaddr_posix.go
-index c5604fca..3b5f6c4b 100644
+index c5604fc..3b5f6c4 100644
 --- a/src/net/sockaddr_posix.go
 +++ b/src/net/sockaddr_posix.go
 @@ -2,7 +2,7 @@
@@ -1654,7 +1676,7 @@ index c5604fca..3b5f6c4b 100644
  package net
  
 diff --git a/src/net/sockopt_fake.go b/src/net/sockopt_fake.go
-index 9d9f7ea9..095f8d1e 100644
+index 9d9f7ea..095f8d1 100644
 --- a/src/net/sockopt_fake.go
 +++ b/src/net/sockopt_fake.go
 @@ -2,7 +2,7 @@
@@ -1667,7 +1689,7 @@ index 9d9f7ea9..095f8d1e 100644
  package net
  
 diff --git a/src/net/sockoptip_stub.go b/src/net/sockoptip_stub.go
-index 23891a86..ee21ad00 100644
+index 23891a8..ee21ad0 100644
 --- a/src/net/sockoptip_stub.go
 +++ b/src/net/sockoptip_stub.go
 @@ -2,7 +2,7 @@
@@ -1680,7 +1702,7 @@ index 23891a86..ee21ad00 100644
  package net
  
 diff --git a/src/net/tcpsock_posix.go b/src/net/tcpsock_posix.go
-index 7bca8dca..839e2194 100644
+index 7bca8dc..839e219 100644
 --- a/src/net/tcpsock_posix.go
 +++ b/src/net/tcpsock_posix.go
 @@ -2,7 +2,7 @@
@@ -1693,7 +1715,7 @@ index 7bca8dca..839e2194 100644
  package net
  
 diff --git a/src/net/tcpsockopt_stub.go b/src/net/tcpsockopt_stub.go
-index b789e0ae..a8c99ff9 100644
+index b789e0a..a8c99ff 100644
 --- a/src/net/tcpsockopt_stub.go
 +++ b/src/net/tcpsockopt_stub.go
 @@ -2,7 +2,7 @@
@@ -1706,7 +1728,7 @@ index b789e0ae..a8c99ff9 100644
  package net
  
 diff --git a/src/net/udpsock_posix.go b/src/net/udpsock_posix.go
-index 99e4359e..80db5acc 100644
+index 99e4359..80db5ac 100644
 --- a/src/net/udpsock_posix.go
 +++ b/src/net/udpsock_posix.go
 @@ -2,7 +2,7 @@
@@ -1719,7 +1741,7 @@ index 99e4359e..80db5acc 100644
  package net
  
 diff --git a/src/net/unixsock_posix.go b/src/net/unixsock_posix.go
-index dc01b387..9cbe77f3 100644
+index dc01b38..9cbe77f 100644
 --- a/src/net/unixsock_posix.go
 +++ b/src/net/unixsock_posix.go
 @@ -2,7 +2,7 @@
@@ -1732,7 +1754,7 @@ index dc01b387..9cbe77f3 100644
  package net
  
 diff --git a/src/net/unixsock_readmsg_other.go b/src/net/unixsock_readmsg_other.go
-index 4bef3ee7..2a2ecc96 100644
+index 4bef3ee..2a2ecc9 100644
 --- a/src/net/unixsock_readmsg_other.go
 +++ b/src/net/unixsock_readmsg_other.go
 @@ -2,7 +2,7 @@
@@ -1745,7 +1767,7 @@ index 4bef3ee7..2a2ecc96 100644
  package net
  
 diff --git a/src/os/dir_unix.go b/src/os/dir_unix.go
-index 8f1aabec..364aef3f 100644
+index 8f1aabe..364aef3 100644
 --- a/src/os/dir_unix.go
 +++ b/src/os/dir_unix.go
 @@ -2,7 +2,7 @@
@@ -1767,7 +1789,7 @@ index 8f1aabec..364aef3f 100644
  		}
  		const namoff = uint64(unsafe.Offsetof(syscall.Dirent{}.Name))
 diff --git a/src/os/dirent_wasip1.go b/src/os/dirent_wasip1.go
-index d3f10b2a..44f12a03 100644
+index d3f10b2..44f12a0 100644
 --- a/src/os/dirent_wasip1.go
 +++ b/src/os/dirent_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1781,7 +1803,7 @@ index d3f10b2a..44f12a03 100644
  
 diff --git a/src/os/dirent_xernel.go b/src/os/dirent_xernel.go
 new file mode 100644
-index 00000000..7eb2536a
+index 0000000..7eb2536
 --- /dev/null
 +++ b/src/os/dirent_xernel.go
 @@ -0,0 +1,50 @@
@@ -1836,7 +1858,7 @@ index 00000000..7eb2536a
 +	return ^FileMode(0) // unknown
 +}
 diff --git a/src/os/eloop_other.go b/src/os/eloop_other.go
-index aace57bd..ffbbea97 100644
+index aace57b..ffbbea9 100644
 --- a/src/os/eloop_other.go
 +++ b/src/os/eloop_other.go
 @@ -2,7 +2,7 @@
@@ -1849,7 +1871,7 @@ index aace57bd..ffbbea97 100644
  package os
  
 diff --git a/src/os/exec_posix.go b/src/os/exec_posix.go
-index 9f83db15..9158764a 100644
+index 9f83db1..9158764 100644
 --- a/src/os/exec_posix.go
 +++ b/src/os/exec_posix.go
 @@ -2,7 +2,7 @@
@@ -1862,7 +1884,7 @@ index 9f83db15..9158764a 100644
  package os
  
 diff --git a/src/os/exec_unix.go b/src/os/exec_unix.go
-index d2ceb0ce..efde29c0 100644
+index d2ceb0c..efde29c 100644
 --- a/src/os/exec_unix.go
 +++ b/src/os/exec_unix.go
 @@ -2,7 +2,7 @@
@@ -1876,7 +1898,7 @@ index d2ceb0ce..efde29c0 100644
  
 diff --git a/src/os/executable_xernel.go b/src/os/executable_xernel.go
 new file mode 100644
-index 00000000..920a421b
+index 0000000..920a421
 --- /dev/null
 +++ b/src/os/executable_xernel.go
 @@ -0,0 +1,14 @@
@@ -1895,7 +1917,7 @@ index 00000000..920a421b
 +	return "", errors.New("Executable not implemented for " + runtime.GOOS)
 +}
 diff --git a/src/os/file_open_wasip1.go b/src/os/file_open_wasip1.go
-index f3ef165e..c41aea68 100644
+index f3ef165..c41aea6 100644
 --- a/src/os/file_open_wasip1.go
 +++ b/src/os/file_open_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1909,7 +1931,7 @@ index f3ef165e..c41aea68 100644
  
 diff --git a/src/os/file_open_xernel.go b/src/os/file_open_xernel.go
 new file mode 100644
-index 00000000..21361234
+index 0000000..2136123
 --- /dev/null
 +++ b/src/os/file_open_xernel.go
 @@ -0,0 +1,29 @@
@@ -1943,7 +1965,7 @@ index 00000000..21361234
 +	return fd, poll.SysFile{Path: absPath}, err
 +}
 diff --git a/src/os/file_posix.go b/src/os/file_posix.go
-index 12fc523f..a5ab612c 100644
+index 12fc523..a5ab612 100644
 --- a/src/os/file_posix.go
 +++ b/src/os/file_posix.go
 @@ -2,7 +2,7 @@
@@ -1956,7 +1978,7 @@ index 12fc523f..a5ab612c 100644
  package os
  
 diff --git a/src/os/file_unix.go b/src/os/file_unix.go
-index 6f9cab78..ddc06793 100644
+index 6f9cab7..ddc0679 100644
 --- a/src/os/file_unix.go
 +++ b/src/os/file_unix.go
 @@ -2,7 +2,7 @@
@@ -1978,7 +2000,7 @@ index 6f9cab78..ddc06793 100644
  		}
  		if err != nil {
 diff --git a/src/os/file_wasip1.go b/src/os/file_wasip1.go
-index c9b05b3a..c2a2b077 100644
+index c9b05b3..c2a2b07 100644
 --- a/src/os/file_wasip1.go
 +++ b/src/os/file_wasip1.go
 @@ -2,7 +2,7 @@
@@ -1992,7 +2014,7 @@ index c9b05b3a..c2a2b077 100644
  
 diff --git a/src/os/file_xernel.go b/src/os/file_xernel.go
 new file mode 100644
-index 00000000..9ad7d0ef
+index 0000000..9ad7d0e
 --- /dev/null
 +++ b/src/os/file_xernel.go
 @@ -0,0 +1,20 @@
@@ -2017,7 +2039,7 @@ index 00000000..9ad7d0ef
 +	return &f.pfd
 +}
 diff --git a/src/os/path_unix.go b/src/os/path_unix.go
-index 0189bcd2..7c133204 100644
+index 0189bcd..7c13320 100644
 --- a/src/os/path_unix.go
 +++ b/src/os/path_unix.go
 @@ -2,7 +2,7 @@
@@ -2030,7 +2052,7 @@ index 0189bcd2..7c133204 100644
  package os
  
 diff --git a/src/os/pidfd_other.go b/src/os/pidfd_other.go
-index 7a282307..4f88b39b 100644
+index 7a28230..4f88b39 100644
 --- a/src/os/pidfd_other.go
 +++ b/src/os/pidfd_other.go
 @@ -2,7 +2,7 @@
@@ -2043,7 +2065,7 @@ index 7a282307..4f88b39b 100644
  package os
  
 diff --git a/src/os/removeall_at.go b/src/os/removeall_at.go
-index 9a7cea61..55159e83 100644
+index 9a7cea6..55159e8 100644
 --- a/src/os/removeall_at.go
 +++ b/src/os/removeall_at.go
 @@ -2,7 +2,7 @@
@@ -2056,7 +2078,7 @@ index 9a7cea61..55159e83 100644
  package os
  
 diff --git a/src/os/removeall_unix.go b/src/os/removeall_unix.go
-index 61e848d5..7119a92c 100644
+index 61e848d..7119a92 100644
 --- a/src/os/removeall_unix.go
 +++ b/src/os/removeall_unix.go
 @@ -2,7 +2,7 @@
@@ -2069,7 +2091,7 @@ index 61e848d5..7119a92c 100644
  package os
  
 diff --git a/src/os/root_openat.go b/src/os/root_openat.go
-index ee786176..c53076af 100644
+index ee78617..c53076a 100644
 --- a/src/os/root_openat.go
 +++ b/src/os/root_openat.go
 @@ -2,7 +2,7 @@
@@ -2082,7 +2104,7 @@ index ee786176..c53076af 100644
  package os
  
 diff --git a/src/os/root_unix.go b/src/os/root_unix.go
-index 36db082e..b4256633 100644
+index 36db082..b425663 100644
 --- a/src/os/root_unix.go
 +++ b/src/os/root_unix.go
 @@ -2,7 +2,7 @@
@@ -2095,7 +2117,7 @@ index 36db082e..b4256633 100644
  package os
  
 diff --git a/src/os/signal/signal_unix.go b/src/os/signal/signal_unix.go
-index 21dfa416..b3b15eb7 100644
+index 21dfa41..b3b15eb 100644
 --- a/src/os/signal/signal_unix.go
 +++ b/src/os/signal/signal_unix.go
 @@ -2,7 +2,7 @@
@@ -2108,7 +2130,7 @@ index 21dfa416..b3b15eb7 100644
  package signal
  
 diff --git a/src/os/stat_unix.go b/src/os/stat_unix.go
-index 9a1f2121..09c4330c 100644
+index 9a1f212..09c4330 100644
 --- a/src/os/stat_unix.go
 +++ b/src/os/stat_unix.go
 @@ -2,7 +2,7 @@
@@ -2121,7 +2143,7 @@ index 9a1f2121..09c4330c 100644
  package os
  
 diff --git a/src/os/stat_wasip1.go b/src/os/stat_wasip1.go
-index dcf2e38d..608a6180 100644
+index dcf2e38..608a618 100644
 --- a/src/os/stat_wasip1.go
 +++ b/src/os/stat_wasip1.go
 @@ -2,7 +2,7 @@
@@ -2135,7 +2157,7 @@ index dcf2e38d..608a6180 100644
  
 diff --git a/src/os/stat_xernel.go b/src/os/stat_xernel.go
 new file mode 100644
-index 00000000..3a245ca7
+index 0000000..3a245ca
 --- /dev/null
 +++ b/src/os/stat_xernel.go
 @@ -0,0 +1,47 @@
@@ -2187,7 +2209,7 @@ index 00000000..3a245ca7
 +	return time.Unix(0, int64(st.Atime))
 +}
 diff --git a/src/os/statat_unix.go b/src/os/statat_unix.go
-index 8552e490..099a878c 100644
+index 8552e49..099a878 100644
 --- a/src/os/statat_unix.go
 +++ b/src/os/statat_unix.go
 @@ -2,7 +2,7 @@
@@ -2200,7 +2222,7 @@ index 8552e490..099a878c 100644
  package os
  
 diff --git a/src/os/sticky_bsd.go b/src/os/sticky_bsd.go
-index a6d93395..28d2728f 100644
+index a6d9339..28d2728 100644
 --- a/src/os/sticky_bsd.go
 +++ b/src/os/sticky_bsd.go
 @@ -2,7 +2,7 @@
@@ -2213,7 +2235,7 @@ index a6d93395..28d2728f 100644
  package os
  
 diff --git a/src/os/sticky_notbsd.go b/src/os/sticky_notbsd.go
-index 1d289b0f..4d25d765 100644
+index 1d289b0..4d25d76 100644
 --- a/src/os/sticky_notbsd.go
 +++ b/src/os/sticky_notbsd.go
 @@ -2,7 +2,7 @@
@@ -2226,7 +2248,7 @@ index 1d289b0f..4d25d765 100644
  package os
  
 diff --git a/src/os/sys_bsd.go b/src/os/sys_bsd.go
-index 63120fb9..c8c40b00 100644
+index 63120fb..c8c40b0 100644
 --- a/src/os/sys_bsd.go
 +++ b/src/os/sys_bsd.go
 @@ -2,7 +2,7 @@
@@ -2239,7 +2261,7 @@ index 63120fb9..c8c40b00 100644
  package os
  
 diff --git a/src/os/sys_wasip1.go b/src/os/sys_wasip1.go
-index 5a29aa53..5dae3559 100644
+index 5a29aa5..5dae355 100644
 --- a/src/os/sys_wasip1.go
 +++ b/src/os/sys_wasip1.go
 @@ -2,7 +2,7 @@
@@ -2253,7 +2275,7 @@ index 5a29aa53..5dae3559 100644
  
 diff --git a/src/os/sys_xernel.go b/src/os/sys_xernel.go
 new file mode 100644
-index 00000000..bcfadf47
+index 0000000..bcfadf4
 --- /dev/null
 +++ b/src/os/sys_xernel.go
 @@ -0,0 +1,9 @@
@@ -2267,7 +2289,7 @@ index 00000000..bcfadf47
 +// O_CLOEXEC flag.
 +const supportsCloseOnExec = false
 diff --git a/src/os/user/listgroups_unix.go b/src/os/user/listgroups_unix.go
-index f370ec19..17d24efe 100644
+index f370ec1..17d24ef 100644
 --- a/src/os/user/listgroups_unix.go
 +++ b/src/os/user/listgroups_unix.go
 @@ -2,7 +2,7 @@
@@ -2280,7 +2302,7 @@ index f370ec19..17d24efe 100644
  package user
  
 diff --git a/src/os/user/lookup_unix.go b/src/os/user/lookup_unix.go
-index a4308269..e8ac1ba3 100644
+index a430826..e8ac1ba 100644
 --- a/src/os/user/lookup_unix.go
 +++ b/src/os/user/lookup_unix.go
 @@ -2,7 +2,7 @@
@@ -2293,7 +2315,7 @@ index a4308269..e8ac1ba3 100644
  package user
  
 diff --git a/src/os/wait_unimp.go b/src/os/wait_unimp.go
-index 810e35da..52300495 100644
+index 810e35d..5230049 100644
 --- a/src/os/wait_unimp.go
 +++ b/src/os/wait_unimp.go
 @@ -5,7 +5,7 @@
@@ -2306,7 +2328,7 @@ index 810e35da..52300495 100644
  package os
  
 diff --git a/src/os/zero_copy_posix.go b/src/os/zero_copy_posix.go
-index 161144fe..edc8018a 100644
+index 161144f..edc8018 100644
 --- a/src/os/zero_copy_posix.go
 +++ b/src/os/zero_copy_posix.go
 @@ -2,7 +2,7 @@
@@ -2319,7 +2341,7 @@ index 161144fe..edc8018a 100644
  package os
  
 diff --git a/src/path/filepath/path_unix.go b/src/path/filepath/path_unix.go
-index 6bc974db..b1b14999 100644
+index 6bc974d..b1b1499 100644
 --- a/src/path/filepath/path_unix.go
 +++ b/src/path/filepath/path_unix.go
 @@ -2,7 +2,7 @@
@@ -2332,7 +2354,7 @@ index 6bc974db..b1b14999 100644
  package filepath
  
 diff --git a/src/runtime/lock_futex.go b/src/runtime/lock_futex.go
-index 1cf146b4..8df503c7 100644
+index 1cf146b..8df503c 100644
 --- a/src/runtime/lock_futex.go
 +++ b/src/runtime/lock_futex.go
 @@ -2,7 +2,7 @@
@@ -2345,7 +2367,7 @@ index 1cf146b4..8df503c7 100644
  package runtime
  
 diff --git a/src/runtime/malloc.go b/src/runtime/malloc.go
-index 8c5ec383..3f0aef1e 100644
+index 8c5ec38..3f0aef1 100644
 --- a/src/runtime/malloc.go
 +++ b/src/runtime/malloc.go
 @@ -210,7 +210,7 @@ const (
@@ -2376,7 +2398,7 @@ index 8c5ec383..3f0aef1e 100644
  	arenaBaseOffsetUintptr = uintptr(arenaBaseOffset)
  
 diff --git a/src/runtime/mem_nonsbrk.go b/src/runtime/mem_nonsbrk.go
-index 41b7260e..1911d311 100644
+index 41b7260..1911d31 100644
 --- a/src/runtime/mem_nonsbrk.go
 +++ b/src/runtime/mem_nonsbrk.go
 @@ -2,7 +2,7 @@
@@ -2389,7 +2411,7 @@ index 41b7260e..1911d311 100644
  package runtime
  
 diff --git a/src/runtime/mem_plan9.go b/src/runtime/mem_plan9.go
-index 9b18a291..d7454d5e 100644
+index 9b18a29..d7454d5 100644
 --- a/src/runtime/mem_plan9.go
 +++ b/src/runtime/mem_plan9.go
 @@ -19,3 +19,8 @@ func sbrk(n uintptr) unsafe.Pointer {
@@ -2402,7 +2424,7 @@ index 9b18a291..d7454d5e 100644
 +	return firstmoduledata.end
 +}
 diff --git a/src/runtime/mem_sbrk.go b/src/runtime/mem_sbrk.go
-index b8a2a752..a3b5a0e2 100644
+index b8a2a75..a3b5a0e 100644
 --- a/src/runtime/mem_sbrk.go
 +++ b/src/runtime/mem_sbrk.go
 @@ -2,7 +2,7 @@
@@ -2424,7 +2446,7 @@ index b8a2a752..a3b5a0e2 100644
  }
  
 diff --git a/src/runtime/mem_wasm.go b/src/runtime/mem_wasm.go
-index 76de88ac..e3e706b7 100644
+index 76de88a..e3e706b 100644
 --- a/src/runtime/mem_wasm.go
 +++ b/src/runtime/mem_wasm.go
 @@ -25,3 +25,8 @@ func sbrk(n uintptr) unsafe.Pointer {
@@ -2438,7 +2460,7 @@ index 76de88ac..e3e706b7 100644
 +}
 diff --git a/src/runtime/mem_xernel.go b/src/runtime/mem_xernel.go
 new file mode 100644
-index 00000000..24deff47
+index 0000000..24deff4
 --- /dev/null
 +++ b/src/runtime/mem_xernel.go
 @@ -0,0 +1,27 @@
@@ -2470,7 +2492,7 @@ index 00000000..24deff47
 +	return unsafe.Pointer(bl)
 +}
 diff --git a/src/runtime/mmap.go b/src/runtime/mmap.go
-index 9a7b2985..a6c37279 100644
+index 9a7b298..a6c3727 100644
 --- a/src/runtime/mmap.go
 +++ b/src/runtime/mmap.go
 @@ -2,7 +2,7 @@
@@ -2483,7 +2505,7 @@ index 9a7b2985..a6c37279 100644
  package runtime
  
 diff --git a/src/runtime/mpagealloc_32bit.go b/src/runtime/mpagealloc_32bit.go
-index 44c7beec..1c1d7cd1 100644
+index 44c7bee..1c1d7cd 100644
 --- a/src/runtime/mpagealloc_32bit.go
 +++ b/src/runtime/mpagealloc_32bit.go
 @@ -2,7 +2,7 @@
@@ -2496,7 +2518,7 @@ index 44c7beec..1c1d7cd1 100644
  // wasm is a treated as a 32-bit architecture for the purposes of the page
  // allocator, even though it has 64-bit pointers. This is because any wasm
 diff --git a/src/runtime/mpagealloc_64bit.go b/src/runtime/mpagealloc_64bit.go
-index 2e364300..4bd27ad5 100644
+index 2e36430..4bd27ad 100644
 --- a/src/runtime/mpagealloc_64bit.go
 +++ b/src/runtime/mpagealloc_64bit.go
 @@ -2,7 +2,7 @@
@@ -2509,7 +2531,7 @@ index 2e364300..4bd27ad5 100644
  package runtime
  
 diff --git a/src/runtime/netpoll.go b/src/runtime/netpoll.go
-index fab921e2..8fcbe219 100644
+index fab921e..8fcbe21 100644
 --- a/src/runtime/netpoll.go
 +++ b/src/runtime/netpoll.go
 @@ -2,7 +2,7 @@
@@ -2523,7 +2545,7 @@ index fab921e2..8fcbe219 100644
  
 diff --git a/src/runtime/netpoll_xernel.go b/src/runtime/netpoll_xernel.go
 new file mode 100644
-index 00000000..aebf4124
+index 0000000..aebf412
 --- /dev/null
 +++ b/src/runtime/netpoll_xernel.go
 @@ -0,0 +1,58 @@
@@ -2587,7 +2609,7 @@ index 00000000..aebf4124
 +}
 diff --git a/src/runtime/os_xernel.go b/src/runtime/os_xernel.go
 new file mode 100644
-index 00000000..14cd7189
+index 0000000..14cd718
 --- /dev/null
 +++ b/src/runtime/os_xernel.go
 @@ -0,0 +1,260 @@
@@ -2853,7 +2875,7 @@ index 00000000..14cd7189
 +}
 diff --git a/src/runtime/os_xernel_amd64.go b/src/runtime/os_xernel_amd64.go
 new file mode 100644
-index 00000000..01e2d8e9
+index 0000000..01e2d8e
 --- /dev/null
 +++ b/src/runtime/os_xernel_amd64.go
 @@ -0,0 +1,8 @@
@@ -2867,7 +2889,7 @@ index 00000000..01e2d8e9
 +const xernelEntrySPAdjust = 8
 diff --git a/src/runtime/os_xernel_arm64.go b/src/runtime/os_xernel_arm64.go
 new file mode 100644
-index 00000000..e21623d5
+index 0000000..e21623d
 --- /dev/null
 +++ b/src/runtime/os_xernel_arm64.go
 @@ -0,0 +1,15 @@
@@ -2888,7 +2910,7 @@ index 00000000..e21623d5
 +}
 diff --git a/src/runtime/rt0_xernel_amd64.s b/src/runtime/rt0_xernel_amd64.s
 new file mode 100644
-index 00000000..70870486
+index 0000000..7087048
 --- /dev/null
 +++ b/src/runtime/rt0_xernel_amd64.s
 @@ -0,0 +1,19 @@
@@ -2913,7 +2935,7 @@ index 00000000..70870486
 +	JMP	_rt0_amd64(SB)
 diff --git a/src/runtime/rt0_xernel_arm64.s b/src/runtime/rt0_xernel_arm64.s
 new file mode 100644
-index 00000000..985e0010
+index 0000000..985e001
 --- /dev/null
 +++ b/src/runtime/rt0_xernel_arm64.s
 @@ -0,0 +1,19 @@
@@ -2937,7 +2959,7 @@ index 00000000..985e0010
 +	MOVD	ZR, 24(RSP)
 +	JMP	_rt0_arm64(SB)
 diff --git a/src/runtime/stubs2.go b/src/runtime/stubs2.go
-index 39bde15b..e1adf96e 100644
+index 39bde15..e1adf96 100644
 --- a/src/runtime/stubs2.go
 +++ b/src/runtime/stubs2.go
 @@ -2,7 +2,7 @@
@@ -2950,7 +2972,7 @@ index 39bde15b..e1adf96e 100644
  package runtime
  
 diff --git a/src/runtime/stubs3.go b/src/runtime/stubs3.go
-index c3749f34..f27472a7 100644
+index c3749f3..f27472a 100644
 --- a/src/runtime/stubs3.go
 +++ b/src/runtime/stubs3.go
 @@ -2,7 +2,7 @@
@@ -2964,7 +2986,7 @@ index c3749f34..f27472a7 100644
  
 diff --git a/src/runtime/sys_xernel_amd64.s b/src/runtime/sys_xernel_amd64.s
 new file mode 100644
-index 00000000..f0cf6550
+index 0000000..f0cf655
 --- /dev/null
 +++ b/src/runtime/sys_xernel_amd64.s
 @@ -0,0 +1,61 @@
@@ -3031,7 +3053,7 @@ index 00000000..f0cf6550
 +	JMP	0(PC)
 diff --git a/src/runtime/sys_xernel_arm64.s b/src/runtime/sys_xernel_arm64.s
 new file mode 100644
-index 00000000..0febd9c9
+index 0000000..0febd9c
 --- /dev/null
 +++ b/src/runtime/sys_xernel_arm64.s
 @@ -0,0 +1,48 @@
@@ -3084,7 +3106,7 @@ index 00000000..0febd9c9
 +	MOVD	$0, R0
 +	MOVD	R0, (R0)	// not reached
 diff --git a/src/runtime/timestub2.go b/src/runtime/timestub2.go
-index 336bac4b..13b672fd 100644
+index 336bac4..13b672f 100644
 --- a/src/runtime/timestub2.go
 +++ b/src/runtime/timestub2.go
 @@ -2,7 +2,7 @@
@@ -3097,7 +3119,7 @@ index 336bac4b..13b672fd 100644
  package runtime
  
 diff --git a/src/runtime/tls_arm64.h b/src/runtime/tls_arm64.h
-index 3aa8c63d..1f480390 100644
+index 3aa8c63..1f48039 100644
 --- a/src/runtime/tls_arm64.h
 +++ b/src/runtime/tls_arm64.h
 @@ -36,6 +36,10 @@
@@ -3113,7 +3135,7 @@ index 3aa8c63d..1f480390 100644
  #endif
 diff --git a/src/syscall/asm_xernel_amd64.s b/src/syscall/asm_xernel_amd64.s
 new file mode 100644
-index 00000000..ba30434c
+index 0000000..ba30434
 --- /dev/null
 +++ b/src/syscall/asm_xernel_amd64.s
 @@ -0,0 +1,15 @@
@@ -3134,7 +3156,7 @@ index 00000000..ba30434c
 +	RET
 diff --git a/src/syscall/asm_xernel_arm64.s b/src/syscall/asm_xernel_arm64.s
 new file mode 100644
-index 00000000..cc94a2a0
+index 0000000..cc94a2a
 --- /dev/null
 +++ b/src/syscall/asm_xernel_arm64.s
 @@ -0,0 +1,15 @@
@@ -3154,7 +3176,7 @@ index 00000000..cc94a2a0
 +	MOVD	R0, ret+32(FP)
 +	RET
 diff --git a/src/syscall/dirent.go b/src/syscall/dirent.go
-index 00946412..c65c50fb 100644
+index 0094641..c65c50f 100644
 --- a/src/syscall/dirent.go
 +++ b/src/syscall/dirent.go
 @@ -2,7 +2,7 @@
@@ -3176,7 +3198,7 @@ index 00946412..c65c50fb 100644
  		}
  		const namoff = uint64(unsafe.Offsetof(Dirent{}.Name))
 diff --git a/src/syscall/env_unix.go b/src/syscall/env_unix.go
-index e1d7e213..f0980811 100644
+index e1d7e21..f098081 100644
 --- a/src/syscall/env_unix.go
 +++ b/src/syscall/env_unix.go
 @@ -2,7 +2,7 @@
@@ -3189,7 +3211,7 @@ index e1d7e213..f0980811 100644
  // Unix environment variables.
  
 diff --git a/src/syscall/fs_wasip1.go b/src/syscall/fs_wasip1.go
-index 2be32b24..688d8c92 100644
+index 2be32b2..688d8c9 100644
 --- a/src/syscall/fs_wasip1.go
 +++ b/src/syscall/fs_wasip1.go
 @@ -2,7 +2,7 @@
@@ -3203,7 +3225,7 @@ index 2be32b24..688d8c92 100644
  
 diff --git a/src/syscall/fs_xernel.go b/src/syscall/fs_xernel.go
 new file mode 100644
-index 00000000..ad547302
+index 0000000..ad54730
 --- /dev/null
 +++ b/src/syscall/fs_xernel.go
 @@ -0,0 +1,853 @@
@@ -4062,7 +4084,7 @@ index 00000000..ad547302
 +}
 diff --git a/src/syscall/host_xernel.go b/src/syscall/host_xernel.go
 new file mode 100644
-index 00000000..d8b28e68
+index 0000000..d8b28e6
 --- /dev/null
 +++ b/src/syscall/host_xernel.go
 @@ -0,0 +1,199 @@
@@ -4266,7 +4288,7 @@ index 00000000..d8b28e68
 +
 +func sock_shutdown(fd int32, flags sdflags) Errno { return ENOSYS }
 diff --git a/src/syscall/net_fake.go b/src/syscall/net_fake.go
-index 549f2bec..41750e73 100644
+index 549f2be..41750e7 100644
 --- a/src/syscall/net_fake.go
 +++ b/src/syscall/net_fake.go
 @@ -4,7 +4,7 @@
@@ -4279,7 +4301,7 @@ index 549f2bec..41750e73 100644
  package syscall
  
 diff --git a/src/syscall/net_wasip1.go b/src/syscall/net_wasip1.go
-index fefd939a..e28984a3 100644
+index fefd939..e28984a 100644
 --- a/src/syscall/net_wasip1.go
 +++ b/src/syscall/net_wasip1.go
 @@ -2,7 +2,7 @@
@@ -4293,7 +4315,7 @@ index fefd939a..e28984a3 100644
  
 diff --git a/src/syscall/net_xernel.go b/src/syscall/net_xernel.go
 new file mode 100644
-index 00000000..4d004083
+index 0000000..4d00408
 --- /dev/null
 +++ b/src/syscall/net_xernel.go
 @@ -0,0 +1,76 @@
@@ -4375,7 +4397,7 @@ index 00000000..4d004083
 +}
 diff --git a/src/syscall/os_xernel.go b/src/syscall/os_xernel.go
 new file mode 100644
-index 00000000..ed663897
+index 0000000..ed66389
 --- /dev/null
 +++ b/src/syscall/os_xernel.go
 @@ -0,0 +1,5 @@
@@ -4385,7 +4407,7 @@ index 00000000..ed663897
 +
 +package syscall
 diff --git a/src/syscall/syscall_wasip1.go b/src/syscall/syscall_wasip1.go
-index 9b5f502e..6d97378f 100644
+index 9b5f502..6d97378 100644
 --- a/src/syscall/syscall_wasip1.go
 +++ b/src/syscall/syscall_wasip1.go
 @@ -2,7 +2,7 @@
@@ -4399,7 +4421,7 @@ index 9b5f502e..6d97378f 100644
  
 diff --git a/src/syscall/syscall_xernel.go b/src/syscall/syscall_xernel.go
 new file mode 100644
-index 00000000..59f3e089
+index 0000000..59f3e08
 --- /dev/null
 +++ b/src/syscall/syscall_xernel.go
 @@ -0,0 +1,489 @@
@@ -4893,7 +4915,7 @@ index 00000000..59f3e089
 +	return ENOSYS
 +}
 diff --git a/src/syscall/tables_wasip1.go b/src/syscall/tables_wasip1.go
-index be178c1c..c0bfb3aa 100644
+index be178c1..c0bfb3a 100644
 --- a/src/syscall/tables_wasip1.go
 +++ b/src/syscall/tables_wasip1.go
 @@ -2,7 +2,7 @@
@@ -4907,7 +4929,7 @@ index be178c1c..c0bfb3aa 100644
  
 diff --git a/src/syscall/tables_xernel.go b/src/syscall/tables_xernel.go
 new file mode 100644
-index 00000000..b4305c9e
+index 0000000..b4305c9
 --- /dev/null
 +++ b/src/syscall/tables_xernel.go
 @@ -0,0 +1,204 @@
@@ -5116,7 +5138,7 @@ index 00000000..b4305c9e
 +	return e
 +}
 diff --git a/src/syscall/timestruct.go b/src/syscall/timestruct.go
-index b1d03ef2..7ccfa5bc 100644
+index b1d03ef..7ccfa5b 100644
 --- a/src/syscall/timestruct.go
 +++ b/src/syscall/timestruct.go
 @@ -2,7 +2,7 @@
@@ -5129,7 +5151,7 @@ index b1d03ef2..7ccfa5bc 100644
  package syscall
  
 diff --git a/src/testing/run_example.go b/src/testing/run_example.go
-index b2c5c3d1..adea1a96 100644
+index b2c5c3d..adea1a9 100644
 --- a/src/testing/run_example.go
 +++ b/src/testing/run_example.go
 @@ -2,7 +2,7 @@
@@ -5142,7 +5164,7 @@ index b2c5c3d1..adea1a96 100644
  // TODO(@musiol, @odeke-em): re-unify this entire file back into
  // example.go when js/wasm gets an os.Pipe implementation
 diff --git a/src/testing/run_example_wasm.go b/src/testing/run_example_wasm.go
-index b815fcdb..ec9569c1 100644
+index b815fcd..ec9569c 100644
 --- a/src/testing/run_example_wasm.go
 +++ b/src/testing/run_example_wasm.go
 @@ -2,7 +2,7 @@
@@ -5155,7 +5177,7 @@ index b815fcdb..ec9569c1 100644
  package testing
  
 diff --git a/src/time/sys_unix.go b/src/time/sys_unix.go
-index 63634ace..fd891b46 100644
+index 63634ac..fd891b4 100644
 --- a/src/time/sys_unix.go
 +++ b/src/time/sys_unix.go
 @@ -2,7 +2,7 @@
@@ -5178,7 +5200,7 @@ index 63634ace..fd891b46 100644
  }
 diff --git a/src/time/zoneinfo_xernel.go b/src/time/zoneinfo_xernel.go
 new file mode 100644
-index 00000000..b6c8bbc3
+index 0000000..b6c8bbc
 --- /dev/null
 +++ b/src/time/zoneinfo_xernel.go
 @@ -0,0 +1,12 @@

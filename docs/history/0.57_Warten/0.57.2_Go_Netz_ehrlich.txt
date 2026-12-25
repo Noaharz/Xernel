@@ -1,0 +1,69 @@
+==============================================================================
+0.57.2 — GO-SOCKETS SCHEITERN SICHTBAR STATT SCHEINBAR ZU GELINGEN
+==============================================================================
+
+Zeitraum:   2026-12-25
+Ergebnis:   net.Listen und net.Dial in Go-Programmen auf Xernel liefern
+            einen klaren Fehler (ENOSYS, errors.ErrUnsupported), statt
+            Erfolg zu melden, waehrend nichts von aussen erreichbar ist.
+            Das ist A5 aus der Liste offener Punkte in der Form "bis dahin
+            ein klarer Fehler"; echte Sockets kommen mit B8.
+
+--- WARUM ---
+
+Der Go-Port (0.55) folgt dem wasip1-Muster, und wasip1 hat kein Netz: dort
+ersetzt net_fake.go das Netz durch eines im Prozess (fuer die Tests anderer
+Pakete). Der Port nahm "xernel" in dessen Build-Bedingung auf. Folge: ein
+Go-Server auf Xernel lauschte scheinbar, net.Listen gab nil zurueck, aber
+kein Paket erreichte ihn je. go.md behauptete seit 0.55 "Sockets liefern
+ENOSYS" — das war falsch. Ein Fehler, der wie Erfolg aussieht, ist
+schlimmer als ein ehrlicher Fehler.
+
+--- DER MECHANISMUS ---
+
+ports/go/go1.27.3-xernel.patch, src/net/net_fake.go: socket() gibt auf
+GOOS=xernel sofort os.NewSyscallError("socket", syscall.ENOSYS) zurueck.
+Meldung: "listen tcp 127.0.0.1:0: socket: Not implemented on xernel".
+Errno.Is ordnet ENOSYS errors.ErrUnsupported zu. net.Pipe bleibt (reiner
+Speicher).
+userland/gotest: zwei Pruefungen (Listen, Dial), jetzt 19.
+
+Patch-Arbeitsablauf wie in AGENTS.md: target/go-dev aus Go 1.27.3, Patch
+angewandt (vorher geprueft: der Patch laesst sich identisch neu erzeugen),
+Aenderung, git diff --cached -- src > Patch. Der neue Patch unterscheidet
+sich vom alten nur in dieser Aenderung und in den index-Zeilen.
+
+--- DER BEWEIS ---
+
+    [gotest] 19/19 Pruefungen bestanden
+
+Gegenprobe (alter Patch, Fake-Netz):
+    [gotest] FEHLER: net.Listen ohne echte Sockets -> klarer Fehler (<nil>)
+    [gotest] FEHLER: net.Dial ohne echte Sockets -> klarer Fehler (dial tcp
+             127.0.0.1:9: address 127.0.0.1:9: connect: Connection refused)
+    [gotest] 2 von 19 Pruefungen FEHLGESCHLAGEN
+    Error: boot-test FAILED (qemu exit code Some(35), Start 1)
+
+Matrix: x86 standard/hybrid/minimal, Arm hvf, Arm TCG hybrid PASSED,
+gotest 19/19. Der allererste x86-standard-Lauf (direkt nach dem Neubau der
+Go-Werkzeugkette) war rot (exit 35, Start 1) bei gotest 19/19; der Log war
+ueberschrieben, bevor ich ihn las. Danach 8 von 8 x86-standard-Laeufen
+PASSED. Ursache offen; zusammen mit dem einen x86-hybrid-Haenger aus 0.57.0
+der zweite nicht reproduzierte Ausfall in diesen Phasen.
+
+--- GRENZEN ---
+
+- Go hat damit KEIN Netz, nur einen ehrlichen Fehler. Echte Sockets
+  brauchen in der Host-Schicht (syscall/host_xernel.go) das Protokoll des
+  Dienstes "net" (Sitzungen, geteilte Frames, Gruppen) und eine Anbindung
+  an Gos Netpoller (heute blockiert jeder Aufruf seinen Thread). Das ist
+  eine eigene Phase, zusammen mit net/http (B8).
+- DNS (net.LookupHost) geht ebenfalls nicht.
+
+--- BETEILIGTE DATEIEN ---
+
+Xernel/ports/go/go1.27.3-xernel.patch  net_fake.go: socket() -> ENOSYS auf xernel
+Xernel/userland/gotest/main.go         Pruefungen net.Listen / net.Dial
+Xernel/kernel/src/syscall.rs           KERNEL_VERSION 0.57.2
+docs/book/src/go.md                    Grenze richtiggestellt
+docs/book/src/status.md

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"runtime/pprof"
@@ -167,6 +168,17 @@ func main() {
 	var target *os.PathError
 	_, err := os.Open("/data/boots")
 	check(err != nil && errors.As(err, &target), "os.Open ohne Dateisystem -> Fehler statt Absturz")
+
+	// Network (0.57.1): Go does not speak to Xernel's net service yet.
+	// Until then sockets must fail clearly — Go's fake in-process network
+	// let Listen "succeed" with nobody able to connect from outside.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if ln != nil {
+		ln.Close()
+	}
+	check(ln == nil && errors.Is(err, errors.ErrUnsupported), fmt.Sprintf("net.Listen ohne echte Sockets -> klarer Fehler (%v)", err))
+	_, err = net.Dial("tcp", "127.0.0.1:9")
+	check(err != nil && errors.Is(err, errors.ErrUnsupported), fmt.Sprintf("net.Dial ohne echte Sockets -> klarer Fehler (%v)", err))
 
 	// Library.
 	xs := []int{5, 3, 9, 1}

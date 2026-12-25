@@ -52,8 +52,15 @@ Wechsel (`fxsave`). Auf Arm liest Go den virtuellen Zähler direkt
 - **Keine Dateien:** es gibt noch keine vorab geöffneten Verzeichnisse;
   `os.Open` & Co. liefern `ENOSYS`. Der nächste Schritt ist, den Datei-Server
   (`vfs`) als Preopen `/` anzubinden.
-- **Kein Netz:** `net` übersetzt, Sockets liefern `ENOSYS` (Netz-Server fehlt
-  in der Host-Schicht).
+- **Kein Netz:** `net` übersetzt, jeder Socket (`net.Listen`, `net.Dial`, …)
+  scheitert mit `ENOSYS` („socket: Not implemented on xernel“,
+  `errors.Is(err, errors.ErrUnsupported)`), weil die Host-Schicht den
+  Netz-Server noch nicht anspricht. **Bis 0.57.1 stand das hier, stimmte aber
+  nicht:** der Port übernahm Gos In-Prozess-Fake-Netz von wasip1 —
+  `net.Listen` meldete Erfolg, erreichbar war der Server nur aus demselben
+  Prozess. Seit 0.57.2 schlägt es sichtbar fehl (gotest prüft es). Echte
+  Sockets über den Dienst `"net"` sind der nächste Schritt (mit `net/http`,
+  B8). `net.Pipe` (rein im Speicher) funktioniert.
 - **Keine Zufallsquelle:** `crypto/rand` scheitert mit `ENOSYS`; die
   Laufzeit selbst nimmt einen Startwert aus der Uhr.
 - **Keine Signale:** keine asynchrone Verdrängung (Goroutinen wechseln an
