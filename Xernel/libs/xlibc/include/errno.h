@@ -38,6 +38,7 @@ int *__errno_location(void);
 #define EAFNOSUPPORT 97
 #define EADDRINUSE   98
 #define EADDRNOTAVAIL 99
+#define ENETUNREACH 101 /* since 0.57.3 */
 #define ECONNRESET  104
 #define EISCONN     106
 #define ENOTCONN    107

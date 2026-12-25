@@ -1940,7 +1940,7 @@ fn await_name(name: &[u8]) -> bool {
 /// Start the name service and the file server as their own images. Images are
 /// found by NAME (IMAGE_FIND), budget is SPLIT and MOVED, never copied; the
 /// file server publishes itself — the root wires nothing but the name service.
-fn services_start() -> bool {
+fn services_start(checks: bool) -> bool {
     let names_img = image(b"names.elf");
     let vfs_img = image(b"vfs.elf");
     print(" Dienste: names.elf = Image ");
@@ -1978,6 +1978,10 @@ fn services_start() -> bool {
     let budget_moved = slot_empty(BUDGET_TMP_SLOT);
     // Wait until the file server has published itself.
     let found = names_await(b"vfs", LOOKUP_SLOT) == 0;
+    if !checks {
+        print(if found { "   vfs - bereit\n" } else { "   vfs - FEHLER\n" });
+        return found && crashd_start();
+    }
     // The rules, checked from outside:
     let untyped_send = ipc_send(EP_SLOT, 0, UNTYPED_SLOT);
     let missing = names_call(NAMES_OP_LOOKUP, b"gibtsnicht", NO_CAP, NO_CAP);
@@ -1999,13 +2003,17 @@ fn services_start() -> bool {
     let ok = budget_moved && untyped_send == u64::MAX && found && missing == -2 && dup == -17 && steal == -1;
     print(if ok { "   Namensdienst — ok\n" } else { "   Namensdienst — FEHLER\n" });
     let ok = ok && names_bench();
-    // The crash-report service (a C program); it needs the file server.
+    ok && crashd_start()
+}
+
+/// The crash-report service (a C program); it needs the file server.
+fn crashd_start() -> bool {
     let crashd_img = image(b"crashd.elf");
     let crashd_ok = crashd_img != u64::MAX
         && start_child(crashd_img, b"XERNEL_NAMES=6\0\0", CRASHD_PROC_SLOT, CRASHD_NAMES_BADGE, CRASHD_BUDGET)
         && await_name(b"crashd");
     print(if crashd_ok { "   crashd — gestartet\n" } else { "   crashd — FEHLER\n" });
-    ok && crashd_ok
+    crashd_ok
 }
 
 /// Start a device-server image for the `nth` virtio device with `devid`.
@@ -2062,7 +2070,10 @@ fn driver_start(label: &str, img_name: &[u8], extra_env: &[u8], devid: u16, nth:
 /// The block driver for the DATA disk (the second virtio-blk device; the
 /// first is the root's own demo disk), then the network server for the NIC.
 fn drivers_start() -> bool {
-    driver_start("Blocktreiber (virtio.elf)", b"virtio.elf", b"", 0x1001, 1, BLK_PROC_SLOT, BLK_NAMES_BADGE, BLK_BUDGET, b"blk")
+    // The data disk: behind the demo disk in a self-test boot, the only
+    // virtio-blk device otherwise (0.57.3).
+    let data_nth = if selftest() { 1 } else { 0 };
+    driver_start("Blocktreiber (virtio.elf)", b"virtio.elf", b"", 0x1001, data_nth, BLK_PROC_SLOT, BLK_NAMES_BADGE, BLK_BUDGET, b"blk")
         && driver_start("Netz-Server (netstack.elf)", b"netstack.elf", net_env(&mut [0u8; 32]), 0x1000, 0, NET_PROC_SLOT, NET_NAMES_BADGE, NET_BUDGET, b"net")
         && gpu_start()
         && snd_start()
@@ -2358,6 +2369,37 @@ const INFO_STR_KERNEL_MODULES: u64 = 3;
 /// The kernel command line (`xabi::nr::info_str::CMDLINE`).
 const INFO_STR_CMDLINE: u64 = 2;
 
+/// Whether this boot runs the self-tests: the word `selbsttest` on the
+/// kernel command line (`xtask run --test` sets it). Without it init only
+/// starts the services and the apps (0.57.3) — until then every boot ran
+/// all demos and checks, needed a second, empty demo disk and waited for
+/// the test network (75 s in a foreign network).
+fn selftest() -> bool {
+    let mut line = [0u8; 256];
+    let n = syscall3(SYS_SYSINFO_STR, INFO_STR_CMDLINE, line.as_mut_ptr() as u64, line.len() as u64);
+    let line = if n == u64::MAX { &line[..0] } else { &line[..(n as usize).min(line.len())] };
+    line.split(|&c| c == b' ').any(|w| w == b"selbsttest")
+}
+
+/// A normal boot: the services, then the apps; the services keep running.
+fn normal_boot() -> ! {
+    print(" Normalstart: Dienste und Apps (Selbsttests nur mit `xtask run --test`)\n");
+    if !services_start(false) {
+        print_line(&[b" Dienste: FEHLER - Start abgebrochen\n"]);
+        exit(1);
+    }
+    let apps_ok = run_apps();
+    print_line(&[
+        if apps_ok { &b" Apps beendet"[..] } else { &b" Apps: FEHLER"[..] },
+        b" - die Dienste laufen weiter\n",
+    ]);
+    // Nothing left for the root to do: it waits for the name service, which
+    // runs as long as the system does.
+    let _ = wait_pid(NAMES_PROC_SLOT);
+    print(" Namensdienst beendet - Root endet\n");
+    exit(if apps_ok { 0 } else { 1 });
+}
+
 /// Environment for the network server. Packet loss is injected only when
 /// the boot parameters ask for it (`net_drop=N` on the kernel command
 /// line; `xtask run --test` sets 7): then the TCP test passes only if
@@ -2499,6 +2541,10 @@ pub extern "C" fn _start() -> ! {
     print(" | |\\/| |/ _ \\ '__| '_ \\/ -_) |   Xernel OS\n");
     print(" |_|  |_|\\___/_|  |_| |_\\___|_|\n");
 
+    if !selftest() {
+        normal_boot();
+    }
+
     fb_demo();
     pci_scan();
     let bdev = pci_find_virtio(0x1001); // virtio-blk
@@ -2595,7 +2641,7 @@ pub extern "C" fn _start() -> ! {
             }
             // Always stop a started server, even if the test failed — a
             // server left running would hang the boot test instead of failing it.
-            let up = services_start();
+            let up = services_start(true);
             let gpu_ok = up && gpu_demo() && snd_demo() && irq_check();
             let libc_ok = up && gpu_ok && libc_demo();
             let apps_ok = up && run_apps();

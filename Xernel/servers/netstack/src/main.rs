@@ -460,12 +460,21 @@ impl Stack {
     }
 
     fn next_hop(&self, ip: [u8; 4]) -> [u8; 4] {
-        let same = (0..4).all(|i| ip[i] & self.mask[i] == self.ip[i] & self.mask[i]);
-        if same {
+        if self.on_link(ip) {
             ip
         } else {
             self.gw
         }
+    }
+
+    fn on_link(&self, ip: [u8; 4]) -> bool {
+        (0..4).all(|i| ip[i] & self.mask[i] == self.ip[i] & self.mask[i])
+    }
+
+    /// Nowhere to send `ip`: outside our network, and no gateway (0.57.3).
+    /// Loopback, our own address and broadcast are always reachable.
+    fn unroutable(&self, ip: [u8; 4]) -> bool {
+        !self.is_local(ip) && ip != [255; 4] && !self.on_link(ip) && self.gw == [0; 4]
     }
 
     fn is_local(&self, ip: [u8; 4]) -> bool {
@@ -1534,13 +1543,21 @@ impl Stack {
             if let Some(m) = dhcp_opt(&ack, 1).filter(|o| o.len() == 4) {
                 self.mask.copy_from_slice(m);
             }
-            if let Some(g) = dhcp_opt(&ack, 3).filter(|o| o.len() >= 4) {
-                self.gw.copy_from_slice(&g[..4]);
-            }
             if let Some(d) = dhcp_opt(&ack, 6).filter(|o| o.len() >= 4) {
                 self.dns.copy_from_slice(&d[..4]);
             }
             self.ip = [ack[16], ack[17], ack[18], ack[19]];
+            // A router must be another host on our own network. A DHCP
+            // server without one (host-only networks) may send nothing, or
+            // — as seen with macOS vmnet — something unusable such as our
+            // own address. Then there is no gateway: targets outside the
+            // network fail at once with ENETUNREACH (0.57.3).
+            if let Some(g) = dhcp_opt(&ack, 3).filter(|o| o.len() >= 4) {
+                let g = [g[0], g[1], g[2], g[3]];
+                if g != [0; 4] && g != self.ip && self.on_link(g) {
+                    self.gw = g;
+                }
+            }
             return true;
         }
         false
@@ -1736,6 +1753,9 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
             if st.socks[i].st != St::Fresh {
                 return Some(-nerr::EISCONN);
             }
+            if st.unroutable(ip) {
+                return Some(-nerr::ENETUNREACH);
+            }
             st.socks[i].rip = ip;
             st.socks[i].rport = y as u16;
             let r = defer(st, i, Pend { op: net::OP_CONNECT, sess: b, deadline: u64::MAX, max: 0, len: 0 });
@@ -1761,6 +1781,9 @@ fn request(st: &mut Stack, b: usize, m: &Msg) -> Option<i64> {
             };
             if port == 0 {
                 return Some(-nerr::EDESTADDRREQ);
+            }
+            if st.unroutable(ip) {
+                return Some(-nerr::ENETUNREACH);
             }
             let len = x as usize;
             if len > net::UDP_MAX {
@@ -1974,7 +1997,12 @@ pub extern "C" fn _start() -> ! {
     let sleeps = st.nic.w.notification().is_some_and(|n| ipc::bind(SERVICE_EP, n, REQ_BIT).is_ok());
     // One write: init prints the next driver's start at the same time.
     let mut line = io::Line::new();
-    line.str("[net] bereit als \"net\": IP ").ip(st.ip).str(" per DHCP, Gateway ").ip(st.gw);
+    line.str("[net] bereit als \"net\": IP ").ip(st.ip).str(" per DHCP, Gateway ");
+    if st.gw == [0; 4] {
+        line.str("keins (nur das eigene Netz)");
+    } else {
+        line.ip(st.gw);
+    }
     line.str(", DNS ").ip(st.dns).str(", nur eigene Ports");
     match st.nic.w.line {
         Some(l) if sleeps => line.str(", Interrupt Leitung ").num(u64::from(l)),

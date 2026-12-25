@@ -154,6 +154,15 @@ Hinweise:
   hänge kein `timeout` davor.
 - Pipe durch `| tail -60` oder `| grep`, die Ausgabe ist lang.
 - Ohne `--test` läuft QEMU interaktiv weiter (für manuelles Ausprobieren).
+  **Seit 0.57.3 ist das ein Normalstart:** init startet nur die Dienste
+  und die `--app`-Programme, die Dienste laufen danach weiter; keine
+  Selbsttests, kein gotest, keine Demo-Platte (`disk.img`), nur die
+  Daten-Platte. Die Selbsttests laufen nur mit dem Kommandozeilen-Wort
+  `selbsttest` (`TEST_CMDLINE`, setzt `--test`). Wer einen neuen Test in
+  init einbaut, gehört in den `selftest()`-Zweig; wer einen Dienst
+  hinzufügt, muss ihn in `services_start` für BEIDE Wege starten. Achtung:
+  die Daten-Platte ist im Testlauf die zweite virtio-blk-Platte, im
+  Normalstart die erste.
 - **`PASSED` heißt seit 0.30:** alle Prozesse haben geendet **und** der Root
   (pid 0) hat mit Exit-Code 0 beendet. Eine Selbstprüfung im Root, die
   fehlschlägt, soll den Root mit ≠ 0 beenden lassen — dann wird der Test rot.

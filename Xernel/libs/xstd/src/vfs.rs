@@ -128,6 +128,9 @@ pub mod err {
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
     pub const EADDRNOTAVAIL: i64 = 99;
+    /// No route: the target is outside our network and there is no
+    /// gateway (since 0.57.3).
+    pub const ENETUNREACH: i64 = 101;
     pub const ECONNRESET: i64 = 104;
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;

@@ -59,6 +59,7 @@ errnos! {
     EAFNOSUPPORT = "Address family not supported by protocol",
     EADDRINUSE = "Address already in use",
     EADDRNOTAVAIL = "Cannot assign requested address",
+    ENETUNREACH = "Network is unreachable",
     ECONNRESET = "Connection reset by peer",
     EISCONN = "Transport endpoint is already connected",
     ENOTCONN = "Transport endpoint is not connected",

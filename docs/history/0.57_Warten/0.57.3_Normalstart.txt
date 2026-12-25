@@ -1,0 +1,117 @@
+==============================================================================
+0.57.3 — EIN NORMALER START STARTET NUR DIENSTE UND APPS
+==============================================================================
+
+Zeitraum:   2026-12-25
+Ergebnis:   Ohne --test startet init die Dienste (Namensdienst, Treiber,
+            vfs, crashd), dann die mitgegebenen Apps, und laesst die Dienste
+            weiterlaufen. Selbsttests, Demos und gotest laufen nur noch im
+            Testlauf. Ein normaler Start braucht nur die Daten-Platte und
+            wartet nicht mehr auf das Testnetz. Ohne brauchbares Gateway
+            scheitern Ziele ausserhalb des eigenen Netzes sofort mit
+            ENETUNREACH.
+
+Anlass (gemeldet, Arm unter hvf mit -netdev vmnet-host statt SLIRP): der
+Start dauerte ueber 75 s statt ~8 s, weil libctest auch im Normalbetrieb
+lief und auf den Echo-Server 10.0.2.100:9 wartete (11 FEHLER-Zeilen, Exit
+12); der Normalstart brauchte eine zweite, leere Platte; der Netz-Server
+meldete "IP 192.168.128.2, Gateway 192.168.128.2".
+
+--- WARUM ---
+
+Ein Betriebssystem, das bei jedem Start seine eigene Testsuite faehrt,
+verhaelt sich im Einsatz anders als gedacht: es braucht die Testumgebung
+(eine leere Demo-Platte, einen Echo-Server, SLIRP-Adressen), es ist
+langsam, und sein Exit-Code sagt etwas ueber Tests statt ueber den Betrieb.
+Tests gehoeren in den Testlauf, und der Testlauf sagt das auf der
+Kommandozeile — wie schon net_drop=7 (0.50.1).
+
+--- DER MECHANISMUS ---
+
+xtask: TEST_CMDLINE = "net_drop=7 selbsttest". Die Demo-Platte disk.img
+haengt nur noch im Testlauf an QEMU; gotest kommt nur im Testlauf als
+erste App dazu.
+
+init (userland/init/src/main.rs):
+  selftest(): das Wort "selbsttest" auf der Kernel-Kommandozeile
+  (SYSINFO_STR(2)).
+  _start: nach dem Banner, ohne selbsttest -> normal_boot():
+    services_start(false) — Namensdienst, Treiber, vfs, crashd, ohne die
+      Regelpruefungen und die Namensdienst-Messung;
+    run_apps();
+    "Apps beendet - die Dienste laufen weiter", dann wait_pid auf den
+      Namensdienst (der so lange laeuft wie das System).
+    Scheitern die Dienste: Exit 1.
+  Die Daten-Platte ist im Testlauf die zweite virtio-blk-Platte (hinter
+  der Demo-Platte), im Normalstart die erste (data_nth).
+  Der Testlauf ist unveraendert (services_start(true)).
+
+netstack: die Router-Option (3) aus DHCP wird nur angenommen, wenn sie ein
+anderer Rechner im eigenen Netz ist (nicht 0.0.0.0, nicht die eigene
+Adresse, im Netz laut Maske). Sonst kein Gateway. unroutable(ip): weder
+lokal noch Broadcast noch im eigenen Netz und kein Gateway -> connect und
+UDP sendto liefern sofort ENETUNREACH. Startmeldung: "Gateway keins (nur
+das eigene Netz)".
+ENETUNREACH = 101 (wie Linux) in xstd::vfs::err, xstd::net::err, xlibc
+errno.h und strerror ("Network is unreachable").
+
+Woher das falsche Gateway kam: im Code gab es keinen Ersatzwert; das
+Gateway kam nur aus der Router-Option. Der DHCP-Server von vmnet hat also
+die eigene Adresse geschickt — nachstellen konnte ich vmnet nicht (braucht
+Root). Darum die Pruefung der Angabe statt einer Vermutung ueber den
+Server.
+
+--- DER BEWEIS ---
+
+Normalstart Arm hvf, App = C-HTTP-Server:
+    Normalstart: Dienste und Apps (Selbsttests nur mit `xtask run --test`)
+    [vfs] bereit als "vfs": Ramdisk mit /bin /home /tmp /etc, /data auf Platte
+       vfs - bereit
+       crashd — gestartet
+    [httpd] bereit auf Port 80
+  (kein libctest, kein gotest; QEMU mit nur einer Platte, disk1)
+Normalstart Arm hvf, App = Go-Programm, das 60 s schlaeft:
+    app beendet, Exit-Code 0
+     Apps beendet - die Dienste laufen weiter
+    Host-CPU danach 0,2 % (kein DEADLOCK, kein Halt)
+Normalstart x86 (TCG): dieselben Zeilen, Host-CPU danach 2 %.
+
+Gateway (einmalig: netstack so veraendert, dass DHCP die eigene Adresse als
+Router meldet, wie bei vmnet; C-App misst):
+    [net] bereit als "net": IP 10.0.2.15 per DHCP, Gateway keins (nur das eigene Netz), ...
+    [route] connect 192.0.2.1: -1, errno 101 (Network is unreachable), 0 ms
+    [route] connect 10.0.2.77: -1, errno 113 (No route to host), 1224 ms
+    [route] sendto 192.0.2.1: -1, errno 101 (Network is unreachable)
+  Die zweite Zeile beantwortet Punkt 4 der Meldung: nach 3 ARP-Versuchen
+  (je 400 ms) endet connect mit EHOSTUNREACH.
+
+Testlauf, alle PASSED: x86 standard/hybrid/minimal, Arm hvf, Arm TCG hybrid,
+XERNEL_CPUS=4 auf x86 und Arm hvf.
+
+Verworfen: eine Kernel-Aenderung, nach der ein System, dessen Treiber auf
+Geraete-Interrupts warten, nicht als beendet gilt. Gegenprobe ohne sie:
+auch dann kein DEADLOCK — der netstack hat wegen seines Lebenszeichen-
+Takts (100 ms) immer eine Frist. Ohne Bedarf keine Aenderung; sollte der
+Takt einmal wegfallen, muss sie kommen (cpu_loop prueft nur Fristen).
+
+--- GRENZEN ---
+
+- Der Normalstart haelt nie von selbst an; Ausschalten (B11) fehlt noch,
+  QEMU muss von aussen beendet werden.
+- Die Gateway-Pruefung ist mit simulierter DHCP-Antwort gezeigt, nicht mit
+  vmnet selbst.
+- Im Normalstart prueft niemand die Regeln des Namensdienstes; das tut nur
+  der Testlauf.
+
+--- BETEILIGTE DATEIEN ---
+
+Xernel/userland/init/src/main.rs      selftest, normal_boot, services_start(checks),
+                                      crashd_start, data_nth
+Xernel/xtask/src/main.rs              TEST_CMDLINE mit selbsttest, disk.img und
+                                      gotest nur im Testlauf
+Xernel/servers/netstack/src/main.rs   Router-Pruefung, unroutable, ENETUNREACH,
+                                      Startmeldung
+Xernel/libs/xstd/src/{vfs,net}.rs     ENETUNREACH
+Xernel/libs/xlibc/include/errno.h, src/errno.rs   ENETUNREACH
+Xernel/kernel/src/syscall.rs          KERNEL_VERSION 0.57.3
+AGENTS.md, docs/book/src/{status,xlibc}.md

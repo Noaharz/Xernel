@@ -434,7 +434,9 @@ fn build_go_program(workspace: &Path, arch: Arch, dir: &str) -> Result<PathBuf> 
 }
 
 /// Kernel command line of a test boot (see `build_iso`).
-const TEST_CMDLINE: &str = "net_drop=7";
+/// `selbsttest` (0.57.3): init runs its self-tests only then; a normal boot
+/// starts just the services and the apps.
+const TEST_CMDLINE: &str = "net_drop=7 selbsttest";
 /// What the network server prints when that loss is active.
 const TEST_NET_DROP_LINE: &str = "Fehlerinjektion: jedes 7. Datensegment geht verloren";
 
@@ -472,11 +474,12 @@ fn build_iso(
             bail!("--app path does not exist: {}", app.display());
         }
     }
-    // The Go test (since 0.55) runs first among the apps.
+    // The Go test (since 0.55) runs first among the apps — in a test boot
+    // only (0.57.3): a normal boot runs just the apps it was given.
     let mut apps = apps.to_vec();
-    if cfg.pos("go") == Pos::Prozess {
+    if test && cfg.pos("go") == Pos::Prozess {
         apps.insert(0, build_go_program(workspace, arch, "gotest")?);
-    } else {
+    } else if test {
         println!("xtask: Modul go = aus — kein Go-Test");
     }
     let limine_dir = workspace.join("boot").join("limine");
@@ -946,27 +949,27 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
     };
     let qemu = which::which(qemu).with_context(|| format!("{qemu} not in PATH"))?;
     let mut cmd = Command::new(qemu);
-    // The data disk: a second virtio-blk device, served by the block driver
-    // process (since 0.41). It comes after disk0, so it is the second
-    // virtio-blk function on the bus.
+    // The data disk: served by the block driver process (since 0.41). In a
+    // test boot it comes after the demo disk disk0 (init's own virtio-blk
+    // self-test), so it is the second virtio-blk function on the bus; a
+    // normal boot has no demo disk (0.57.3).
     let data_drive = format!("file={},if=none,id=disk1,format=raw", data.display());
     // CPUs: 2 by default (since 0.48 all of them run processes);
     // `XERNEL_CPUS=<n>` for more (Xernel drives up to 8).
     let cpus = std::env::var("XERNEL_CPUS").unwrap_or_else(|_| "2".into());
     match arch {
         Arch::X86_64 => {
-            let disk = ensure_disk(workspace)?;
             cmd.args(["-M", "q35", "-m", "512M", "-smp", &cpus, "-cdrom"])
                 .arg(iso)
-                .args(["-serial", "stdio", "-no-reboot"])
-                // A virtio-blk disk for the user-space block driver to discover.
-                .arg("-drive")
-                .arg(format!(
-                    "file={},if=none,id=disk0,format=raw",
-                    disk.display()
-                ))
-                .args(["-device", "virtio-blk-pci,drive=disk0"])
-                .arg("-drive")
+                .args(["-serial", "stdio", "-no-reboot"]);
+            if test {
+                // The demo disk for init's virtio-blk self-test.
+                let disk = ensure_disk(workspace)?;
+                cmd.arg("-drive")
+                    .arg(format!("file={},if=none,id=disk0,format=raw", disk.display()))
+                    .args(["-device", "virtio-blk-pci,drive=disk0"]);
+            }
+            cmd.arg("-drive")
                 .arg(&data_drive)
                 .args(["-device", "virtio-blk-pci,drive=disk1"])
                 // A virtio-net NIC on QEMU's user-mode (SLIRP) network, for the
@@ -1002,18 +1005,21 @@ fn qemu_command(workspace: &Path, arch: Arch, iso: &Path, data: &Path, gdb: bool
             // `highmem=off` keeps the PCIe ECAM in the low 1 GiB the kernel
             // maps as device memory. Disk and NIC as on x86 (virtio-pci).
             let firmware = find_aarch64_firmware()?;
-            let disk = ensure_disk(workspace)?;
             cmd.args(["-M", "virt,gic-version=3,highmem=off", "-cpu", "cortex-a72", "-m", "512M", "-smp", &cpus])
                 .arg("-bios")
                 .arg(&firmware)
                 .args(["-device", "virtio-scsi-pci,id=scsi0"])
                 .arg("-drive")
                 .arg(format!("file={},if=none,id=cd0,format=raw,media=cdrom,readonly=on", iso.display()))
-                .args(["-device", "scsi-cd,drive=cd0,bus=scsi0.0"])
-                .arg("-drive")
-                .arg(format!("file={},if=none,id=disk0,format=raw", disk.display()))
-                .args(["-device", "virtio-blk-pci,drive=disk0"])
-                .arg("-drive")
+                .args(["-device", "scsi-cd,drive=cd0,bus=scsi0.0"]);
+            if test {
+                // The demo disk for init's virtio-blk self-test.
+                let disk = ensure_disk(workspace)?;
+                cmd.arg("-drive")
+                    .arg(format!("file={},if=none,id=disk0,format=raw", disk.display()))
+                    .args(["-device", "virtio-blk-pci,drive=disk0"]);
+            }
+            cmd.arg("-drive")
                 .arg(&data_drive)
                 .args(["-device", "virtio-blk-pci,drive=disk1"])
                 .args(["-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:9-cmd:cat"])
